@@ -584,9 +584,121 @@ def _read_guide(store: Path) -> str:
 
 def guide() -> str:
     """המדריך לפרומפט התרגום. קריאת קובץ, בלי שום חישוב."""
-    return _read_guide(guide_path())
+    return rules_text() + _read_guide(guide_path())
 
 
 def gender_guide() -> str:
     """דוגמאות הפנייה לפרומפט התאמת המגדר. גם כאן רק קריאה."""
     return _read_guide(gender_path())
+
+
+# ── כללים: "במקום X כתוב Y", מכל קבצי האולפן מול כל הפלט שלנו ──────
+RULES_MAX = 40
+
+
+def rules_path() -> Path:
+    return Path(config.MEMORY_PATH).parent / "style-rules.json"
+
+
+def _rules_print(data: dict) -> str:
+    import hashlib
+    raw = json.dumps([data.get("ours", [])[:RULES_MAX],
+                      data.get("studio", [])[:RULES_MAX]], ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def rules_stale() -> bool:
+    """צריך לבנות מחדש: אין כללים, או שההשוואה השתנתה מאז שנבנו."""
+    data = cached_compare()
+    if not data:
+        return False
+    try:
+        saved = json.loads(rules_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return saved.get("fingerprint") != _rules_print(data)
+
+
+def _examples(lines: list[str], gram: str, most: int) -> list[str]:
+    hits = [line for line in lines if gram in line]
+    return hits[:most]
+
+
+RULES_SYSTEM = """אתה עורך ראשי של כתוביות בעברית באולפן מקצועי. תקבל שתי
+רשימות שנמדדו מעשרות אלפי שורות:
+א. ביטויים שהמתרגם האוטומטי שלנו משתמש בהם הרבה יותר מאולפן — עם דוגמאות
+   מהפלט שלו. הרבה מהם הם תרגום מילולי מאנגלית ("אני הולך ל...",
+   "זה בסדר", "מה לעזאזל").
+ב. ביטויים שמתרגמי אולפן משתמשים בהם והמתרגם שלנו לא — עם דוגמאות אמיתיות.
+
+כתוב כללים קונקרטיים למתרגם: מה לא לכתוב, ומה כן — בעברית קולנועית טבעית,
+כמו שמדברים בפה. כלל טוב הוא ספציפי ("I'm going to" על פעולה מיידית —
+'אני אנקה', לא 'אני הולכת לנקות'), ולא כללי ("כתוב טבעי"). אם ביטוי ברשימה
+א' תקין לגמרי — דלג עליו. אל תמציא: כל כלל צריך להישען על הדוגמאות.
+החזר JSON בלבד:
+{"rules": [{"avoid": "...", "use": "...", "when": "מתי", "example": "שורת אולפן"}]}"""
+
+
+async def build_rules() -> int:
+    """בונה את הכללים מכל הקורפוס, בקריאת מודל אחת. מחזיר כמה כללים."""
+    from . import gemini
+    data = cached_compare()
+    if not data:
+        return 0
+    mine, theirs = load_ours(), studio_lines()
+    ours_part = "\n".join(
+        f"· {row['gram']} — דוגמאות: " + " | ".join(_examples(mine, row["gram"], 3))
+        for row in data.get("ours", [])[:RULES_MAX])
+    studio_part = "\n".join(
+        f"· {row['gram']} — דוגמאות: " + " | ".join(_examples(theirs, row["gram"], 2))
+        for row in data.get("studio", [])[:RULES_MAX])
+    schema = {"type": "object", "properties": {"rules": {"type": "array", "items": {
+        "type": "object", "properties": {
+            "avoid": {"type": "string"}, "use": {"type": "string"},
+            "when": {"type": "string"}, "example": {"type": "string"}},
+        "required": ["avoid", "use"]}}}, "required": ["rules"]}
+    answer = await gemini.ask_json(
+        RULES_SYSTEM,
+        f"א. אצלנו הרבה יותר מאשר באולפן:\n{ours_part}\n\n"
+        f"ב. אצל האולפן הרבה יותר מאשר אצלנו:\n{studio_part}",
+        schema=schema, temperature=0.2)
+    rows = answer.get("rules", []) if isinstance(answer, dict) else []
+    rules = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        avoid, use = str(row.get("avoid", "")).strip(), str(row.get("use", "")).strip()
+        if avoid and use and avoid != use:
+            rules.append({"avoid": avoid[:80], "use": use[:80],
+                          "when": str(row.get("when", "")).strip()[:100],
+                          "example": str(row.get("example", "")).strip()[:120]})
+    rules = rules[:RULES_MAX]
+    rules_path().parent.mkdir(parents=True, exist_ok=True)
+    rules_path().write_text(json.dumps(
+        {"fingerprint": _rules_print(data), "rules": rules},
+        ensure_ascii=False, indent=1), encoding="utf-8")
+    log.info("כללי סגנון נבנו מכל הקורפוס: %d כללים (%d שורות אולפן, %d שלנו)",
+             len(rules), len(theirs), len(mine))
+    return len(rules)
+
+
+def rules_text() -> str:
+    """הכללים לפרומפט התרגום. קריאת קובץ בלבד."""
+    if not config.IDIOM_GUIDE:
+        return ""
+    try:
+        rules = json.loads(rules_path().read_text(encoding="utf-8")).get("rules", [])
+    except (OSError, ValueError):
+        return ""
+    if not rules:
+        return ""
+    rows = []
+    for rule in rules:
+        line = f"· במקום \"{rule['avoid']}\" ← \"{rule['use']}\""
+        if rule.get("when"):
+            line += f" ({rule['when']})"
+        if rule.get("example"):
+            line += f" — כמו באולפן: {rule['example']}"
+        rows.append(line)
+    return ("כללי ניסוח שנלמדו מכל קבצי האולפן מול התרגומים הקודמים שלנו — "
+            "החל אותם כשההקשר מתאים:\n" + "\n".join(rows) + "\n")

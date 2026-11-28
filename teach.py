@@ -5,6 +5,7 @@
     /opt/zovexsub/venv/bin/python bot/teach.py --shelf
     /opt/zovexsub/venv/bin/python bot/teach.py --idiom
     /opt/zovexsub/venv/bin/python bot/teach.py --guide
+    /opt/zovexsub/venv/bin/python bot/teach.py --rules   כללי ניסוח מכל הקורפוס, עכשיו
 
 מסלול שורת הפקודה. מהטלפון עדיף לשלוח את הקבצים לבוט עצמו, או
 חבילת ZIP אחת — אותו מנוע בדיוק רץ בשני המקרים.
@@ -47,6 +48,16 @@ def main() -> int:
         print()
         print(idiom.gender_guide() or "אין עוד דוגמאות פנייה")
         print(f"\n({chars} תווים + {gender} תווים של פנייה)")
+        return 0
+
+    if args[0] == "--rules":
+        # כללי "במקום X כתוב Y" מכל קבצי האולפן מול כל הפלט שלנו — עכשיו,
+        # בלי לחכות לזמן מת. קריאת מודל אחת
+        import asyncio
+        idiom.build_guide()
+        count = asyncio.run(idiom.build_rules())
+        print(idiom.rules_text() or "לא נבנו כללים (צריך מספיק שורות משני הצדדים)")
+        print(f"\n({count} כללים)")
         return 0
 
     if args[0] == "--shelf":

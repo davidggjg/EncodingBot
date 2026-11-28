@@ -5811,6 +5811,33 @@ def _():
     assert multisub.refs_dir(moved).is_dir()
 
 
+@check("כללי סגנון מכל הקורפוס: נבנים פעם אחת, נשמרים, ומגיעים לפרומפט התרגום")
+def _():
+    import tempfile
+    from zovexsub import idiom, gemini
+    saved_path, saved_ask, saved_cmp = config.MEMORY_PATH, gemini.ask_json, idiom.cached_compare
+    config.MEMORY_PATH = str(Path(tempfile.mkdtemp()) / "memory.jsonl")
+    idiom.cached_compare = lambda: {"ours": [{"gram": "אני הולכת ל"}],
+                                    "studio": [{"gram": "אני אנקה"}]}
+    asked = {}
+
+    async def fake(system, prompt, **kw):
+        asked["prompt"] = prompt
+        return {"rules": [{"avoid": "אני הולכת לנקות", "use": "אני אנקה",
+                           "when": "פעולה מיידית", "example": "אני אנקה את זה."},
+                          "שבור", {"avoid": "x", "use": "x"}]}
+    gemini.ask_json = fake
+    try:
+        assert idiom.rules_stale()
+        assert asyncio.run(idiom.build_rules()) == 1
+        assert not idiom.rules_stale()                 # לא נבנה שוב בלי שינוי
+        text = idiom.guide()
+        assert "במקום \"אני הולכת לנקות\" ← \"אני אנקה\"" in text, text
+        assert "אני הולכת ל" in asked["prompt"]
+    finally:
+        config.MEMORY_PATH, gemini.ask_json, idiom.cached_compare = saved_path, saved_ask, saved_cmp
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

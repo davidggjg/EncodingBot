@@ -128,6 +128,17 @@ async def tick(busy: bool) -> int:
     """סבב אחד: לומד קטע אחד אם מותר. מחזיר כמה זוגות נוספו."""
     if not config.IDLE_LEARN or not quiet(busy) or not _budget():
         return 0
+    # כללי הסגנון מכל הקורפוס קודמים ללמידת קטעים: קריאה אחת שמשפיעה על
+    # כל תרגום, ונבנית מחדש רק כשהספרייה או הפלט שלנו השתנו
+    from . import idiom
+    if idiom.rules_stale():
+        try:
+            await asyncio.wait_for(idiom.build_rules(), timeout=300)
+            _state["done_today"] += 1
+        except Exception as exc:  # noqa: BLE001
+            _state["pause_until"] = time.monotonic() + config.IDLE_BACKOFF * 60
+            log.warning("בניית כללי הסגנון נכשלה (%s) — ננסה שוב בהמשך", exc)
+        return 0
     todo = pending()
     if not todo:
         return 0
