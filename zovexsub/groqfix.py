@@ -65,7 +65,11 @@ async def fix(items: list[tuple[int, str, str]]) -> dict[int, str]:
                     continue
                 answer.raise_for_status()
                 body = answer.json()["choices"][0]["message"]["content"]
-                for row in json.loads(body).get("lines", []):
+                parsed = json.loads(body)
+                rows = parsed.get("lines", []) if isinstance(parsed, dict) else []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
                     index, text = int(row.get("i", -1)), str(row.get("he", ""))
                     if any(index == i for i, _, _ in items) and _accept(text):
                         fixed[index] = text.strip()
@@ -113,7 +117,8 @@ async def _ask(model: str, key: str, system: str, listing: str) -> list[dict]:
         raise RuntimeError(f"{model}: {answer.status_code}")
     answer.raise_for_status()
     body = answer.json()["choices"][0]["message"]["content"]
-    return json.loads(body).get("lines", [])
+    parsed = json.loads(body)
+    return parsed.get("lines", []) if isinstance(parsed, dict) else []
 
 
 async def proofread(lines: list[str], sources: list[str]) -> dict[int, str]:
@@ -142,6 +147,8 @@ async def proofread(lines: list[str], sources: list[str]) -> dict[int, str]:
                     await asyncio.sleep(2)
                     continue
                 for row in rows:
+                    if not isinstance(row, dict):
+                        continue
                     index, text = int(row.get("i", -1)), str(row.get("he", "")).strip()
                     if (index in indices and text != lines[index]
                             and _accept(text) and _close(lines[index], text)):

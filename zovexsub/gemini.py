@@ -382,11 +382,26 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
 
 
 def _text_of(payload: dict) -> str:
+    """הטקסט שבתשובה. סובלני לכל מבנה — תשובה חריגה היא ריקה, לא קריסה.
+
+    נמדד אצל המשתמש: "'str' object has no attribute 'get'" הפיל תרגום
+    שלם באמצע. תשובה שאינה במבנה הצפוי צריכה להיחשב כישלון של אותה
+    בקשה (שתנוסה שוב במפתח אחר), ולא להפיל את כל העבודה
+    """
     out = []
-    for cand in payload.get("candidates", []):
-        for part in cand.get("content", {}).get("parts", []):
-            if isinstance(part.get("text"), str):
+    if not isinstance(payload, dict):
+        return payload.strip() if isinstance(payload, str) else ""
+    for cand in payload.get("candidates") or []:
+        if not isinstance(cand, dict):
+            continue
+        content = cand.get("content")
+        if not isinstance(content, dict):
+            continue
+        for part in content.get("parts") or []:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
                 out.append(part["text"])
+            elif isinstance(part, str):
+                out.append(part)
     return "".join(out).strip()
 
 

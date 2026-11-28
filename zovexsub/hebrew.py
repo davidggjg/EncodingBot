@@ -1571,6 +1571,10 @@ async def speaker_genders(segments: list[Segment], language: str,
     rows, sure = [], True
     unresolved: set[str] = set()
     for item in (answer or {}).get("speakers", []) if isinstance(answer, dict) else []:
+        # המודל מחזיר לפעמים רשימת מחרוזות במקום אובייקטים. נמדד אצל
+        # המשתמש: "'str' object has no attribute 'get'" הפיל תרגום שלם
+        if not isinstance(item, dict):
+            continue
         who = str(item.get("id", "")).strip()
         mine = str(item.get("gender", "")).strip()
         theirs = str(item.get("addressee", "")).strip()
