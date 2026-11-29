@@ -49,6 +49,11 @@ def expand(url: str) -> str:
     """פורש קישור מקוצר לכתובת המלאה שאליה הוא מפנה. כישלון = הקישור כמו שהוא."""
     if not any(s in url for s in SHORTENERS) or "youtu.be/" in url:
         return url
+    # אתר שעובר בפרוקסי — לא פורשים ישירות מהשרת: נמדד אצל המשתמש שטיקטוק
+    # מפנה כתובת של שרת ל-"/hk/about" במקום לסרטון. yt-dlp יפרוש בעצמו,
+    # דרך הפרוקסי
+    if proxied(url):
+        return url
     import urllib.request
     request = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": "Mozilla/5.0"})
@@ -57,6 +62,14 @@ def expand(url: str) -> str:
             final = answer.geturl()
     except Exception as exc:  # noqa: BLE001
         log.info("פריסת קישור מקוצר נכשלה (%s) — ממשיכים עם המקורי", exc)
+        return url
+    # הפניה לדף כללי (about, login, הדף הראשי) ולא לתוכן — האתר חוסם את
+    # הכתובת שלנו. אז עדיף הקישור המקורי מאשר להוריד את הדף הלא נכון
+    path = urllib.parse.urlsplit(final or "").path.rstrip("/")
+    if not path or re.search(r"/(about|login|signup|explore)$", path) \
+            or ("tiktok.com" in final and "/video/" not in final):
+        log.warning("הקישור המקוצר הפנה לדף כללי (%s) — כנראה חסימה; "
+                    "ממשיכים עם המקורי", final)
         return url
     if final and final != url:
         log.info("קישור מקוצר נפרש: %s ← %s", final[:120], url)
