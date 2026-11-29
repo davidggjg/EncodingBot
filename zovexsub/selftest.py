@@ -150,7 +150,7 @@ async def check_keys() -> None:
             try:
                 r = await http.get(
                     "https://generativelanguage.googleapis.com/v1beta/models",
-                    params={"key": key})
+                    headers={"x-goog-api-key": key})
                 alive += r.status_code == 200
             except httpx.HTTPError:
                 pass

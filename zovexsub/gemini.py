@@ -81,8 +81,10 @@ async def client() -> "httpx.AsyncClient":
 
 async def _list_models(key: str) -> list[str]:
     async with httpx.AsyncClient() as client:
-        resp = await client.get(f"{BASE}", params={"key": key, "pageSize": 200},
-                                timeout=60.0)
+        # המפתח בכותרת ולא בכתובת: כתובת נרשמת ללוג (httpx INFO), ונמדד
+        # אצל המשתמש — המפתחות הופיעו בלוג בטקסט גלוי
+        resp = await client.get(f"{BASE}", params={"pageSize": 200},
+                                headers={"x-goog-api-key": key}, timeout=60.0)
     resp.raise_for_status()
     names = []
     for item in resp.json().get("models", []):
@@ -279,7 +281,7 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
             try:
                 resp = await web.post(
                     f"{BASE}/{name}:generateContent",
-                    params={"key": key}, json=body,
+                    headers={"x-goog-api-key": key}, json=body,
                     timeout=httpx.Timeout(timeout, connect=30.0),
                 )
             except httpx.HTTPError as exc:

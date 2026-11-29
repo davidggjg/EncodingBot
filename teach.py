@@ -30,6 +30,8 @@ def _plain(text: str) -> str:
 def main() -> int:
     logging.basicConfig(level=logging.INFO,
                         format="%(levelname)s %(message)s")
+    # בלי שורת לוג לכל בקשת רשת — הן הציפו את המסך
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     args = [a for a in sys.argv[1:] if a]
     if not args or args[0] in ("-h", "--help"):
         print(__doc__)
@@ -55,7 +57,13 @@ def main() -> int:
         # בלי לחכות לזמן מת. קריאת מודל אחת
         import asyncio
         idiom.build_guide()
-        count = asyncio.run(idiom.build_rules())
+        try:
+            count = asyncio.run(asyncio.wait_for(idiom.build_rules(), 240))
+        except Exception as exc:  # noqa: BLE001
+            print(f"❌ לא הצלחתי לבנות עכשיו ({type(exc).__name__}). כנראה כל "
+                  "המפתחות במכסה — נסה שוב בעוד כמה דקות. הבוט ינסה גם לבד "
+                  "בזמן שאין עבודה.")
+            return 1
         print(idiom.rules_text() or "לא נבנו כללים (צריך מספיק שורות משני הצדדים)")
         print(f"\n({count} כללים)")
         return 0
