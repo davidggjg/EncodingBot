@@ -360,6 +360,8 @@ async def greet_link(chat_id, url: str) -> None:
     # בדרייב אין מה לבחור: הקובץ הוא אחד, ואנחנו ממילא כופים את
     # תבנית source. שאלת האיכות שם היא לחיצה מיותרת על שאלה שאין לה
     # תשובה, ו"בודק אילו איכויות זמינות" הוא גם משפט לא נכון
+    if not torrent.is_torrent(url):
+        url = await asyncio.to_thread(fetch.expand, url)
     single = fetch._is_drive(url) or torrent.is_torrent(url)
     sent = await localbot.say(
         chat_id, "🔎 קורא את הקישור…" if single

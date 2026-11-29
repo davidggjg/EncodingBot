@@ -160,6 +160,26 @@ else
   fi
 fi
 
+# ── 2a0. yt-dlp — תמיד הגרסה האחרונה ─────────────────────────
+# אתרים משתנים כל שבוע, ו-yt-dlp ישן מפסיק לעבוד איתם בשקט. נמדד אצל
+# המשתמש: קישור טיקטוק מקוצר חזר "Unsupported URL" מהשרת, ועבד בגרסה עדכנית
+head_ "yt-dlp"
+if [[ -x "$PIP" ]]; then
+  BEFORE=$("$PY" -m yt_dlp --version 2>/dev/null || echo "?")
+  if [[ $MODE != check ]]; then
+    "$PIP" install -q -U yt-dlp >/dev/null 2>&1
+    AFTER=$("$PY" -m yt_dlp --version 2>/dev/null || echo "?")
+    if [[ "$BEFORE" != "$AFTER" ]]; then
+      ok "yt-dlp עודכן: $BEFORE ← $AFTER"
+      NEED_RESTART=1
+    else
+      ok "yt-dlp עדכני ($AFTER)"
+    fi
+  else
+    echo "   גרסה: $BEFORE"
+  fi
+fi
+
 # ── 2a. aria2c: הורדות מהירות וטורנט ─────────────────────────
 head_ "aria2c"
 if command -v aria2c >/dev/null; then

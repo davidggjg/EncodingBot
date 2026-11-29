@@ -39,6 +39,31 @@ class StalePlayer(FetchError):
     """
 
 
+# מקצרי קישורים: yt-dlp ישן אינו מכיר אותם ("Unsupported URL"), ואילו
+# הכתובת המלאה שאליה הם מפנים נתמכת. נמדד אצל המשתמש: vt.tiktok.com
+SHORTENERS = ("vt.tiktok.com", "vm.tiktok.com", "tiktok.com/t/", "youtu.be/",
+              "fb.watch", "instagr.am", "t.co/", "bit.ly/", "pin.it/")
+
+
+def expand(url: str) -> str:
+    """פורש קישור מקוצר לכתובת המלאה שאליה הוא מפנה. כישלון = הקישור כמו שהוא."""
+    if not any(s in url for s in SHORTENERS) or "youtu.be/" in url:
+        return url
+    import urllib.request
+    request = urllib.request.Request(url, method="GET",
+                                     headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as answer:
+            final = answer.geturl()
+    except Exception as exc:  # noqa: BLE001
+        log.info("פריסת קישור מקוצר נכשלה (%s) — ממשיכים עם המקורי", exc)
+        return url
+    if final and final != url:
+        log.info("קישור מקוצר נפרש: %s ← %s", final[:120], url)
+        return final
+    return url
+
+
 def find_url(text: str) -> str | None:
     match = URL_PATTERN.search(text or "")
     return match.group(0) if match else None
