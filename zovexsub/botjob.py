@@ -1435,6 +1435,70 @@ async def _deliver_raw(chat_id, source: Path, work: Path, screen,
     await screen.show("✅ הועלה", force=True)
 
 
+async def send_file(chat_id, raw_path: str) -> None:
+    """/sendfile נתיב — מעלה קובץ מוכן מהשרת, למנהל בלבד.
+
+    בודק שהאורך תקין ומתקן בלי קידוד אם לא, ומעלה עם פוסטר: תמונה בשם
+    cover/poster/full באותה תיקייה, אחרת פריים מהסרטון
+    """
+    path = Path(raw_path.strip().strip("'\"")).expanduser()
+    if not path.is_file():
+        await localbot.say(chat_id, "❌ לא נמצא קובץ:\n" + localbot.code(str(path)))
+        return
+    note = await localbot.say(chat_id, f"📦 בודק את {localbot.code(path.name)}…")
+    screen = Screen(chat_id, note.get("message_id", 0))
+    claim(chat_id)
+    work = config.WORK_DIR / f"send-{uuid.uuid4().hex[:8]}"
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        info = await media.probe(path)
+        listed = float(info.get("format", {}).get("duration", 0) or 0)
+        real = await media.real_length(path)
+        if real > 0 and abs(listed - real) > max(2.0, real * 0.01):
+            await screen.show(f"🔧 האורך בקובץ {listed / 60:.0f} דק׳ במקום "
+                              f"{real / 60:.0f} — מתקן בלי קידוד…", force=True)
+            fixed = path.with_name(path.stem + ".fixed.mp4")
+            if not await media.repair_length(path, fixed, real):
+                raise RuntimeError("תיקון האורך לא הצליח — הקובץ לא נשלח")
+            path = fixed
+            info = await media.probe(path)
+        stream = next((s for s in info.get("streams", [])
+                       if s.get("codec_type") == "video"), {})
+        pictures = sorted(p for p in path.parent.iterdir()
+                          if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+                          and p.stem.lower().startswith(("cover", "poster", "full")))
+        full_cover = pictures[0] if pictures else None
+        poster = (await media.thumb_from_image(full_cover, work)
+                  if full_cover else None) or await media.poster(path, work)
+        size_gb = path.stat().st_size / 1024 ** 3
+        await screen.show(f"📤 מעלה {size_gb:.2f}GB"
+                          + (" עם הפוסטר שלך" if full_cover else ""), force=True)
+        caption = "🔥 וידאו עם כתוביות צרובות"
+        relayed = await _relay_video(chat_id, path, info, stream, poster,
+                                     screen, full_cover=full_cover,
+                                     caption=caption)
+        if not relayed:
+            if path.stat().st_size > localbot.MAX_BYTES:
+                raise RuntimeError(f"{size_gb:.2f}GB מעל תקרת הבוט, והמסירה "
+                                   "דרך ערוץ האחסון לא זמינה.")
+            await localbot.send_video(
+                chat_id, path, caption=caption,
+                duration=int(float(info.get("format", {}).get("duration", 0) or 0)),
+                width=int(stream.get("width", 0) or 0),
+                height=int(stream.get("height", 0) or 0), thumb=poster,
+                cover=full_cover)
+        await screen.show("✅ הועלה", force=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("שליחת קובץ מהשרת נכשלה")
+        await screen.show(f"❌ {localbot.escape(str(exc))}", force=True)
+    finally:
+        release(chat_id)
+        # רק תיקיית העבודה הזמנית. הקובץ עצמו והתיקון נשארים בשרת
+        shutil.rmtree(work, ignore_errors=True)
+
+
 async def _relay_video(chat_id, dst: Path, info: dict, stream: dict,
                        thumb, screen: "Screen", full_cover=None,
                        caption: str = "🔥 וידאו עם כתוביות צרובות") -> bool:
@@ -1595,3 +1659,4 @@ def install() -> None:
     botmenu.on_audio = take_audio
     botmenu.on_live_cover = take_live_cover
     botmenu.on_wanting_audio = wanting_audio
+    botmenu.on_sendfile = send_file

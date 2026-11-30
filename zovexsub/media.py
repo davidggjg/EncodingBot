@@ -1592,9 +1592,29 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             await on_progress(1.0, "בודק")
         await _verify(dst, duration, fps)
 
+    async def repaired() -> None:
+        """קודם כל תיקון אורך בלי קידוד — דקות, לא צריבה של שעה."""
+        fixed = dst.with_name(dst.stem + ".fixed.mp4")
+        if not await repair_length(dst, fixed, duration):
+            fixed.unlink(missing_ok=True)
+            raise FFmpegError("תיקון האורך לא עזר")
+        fixed.replace(dst)
+        await _verify(dst, duration, fps)
+
     try:
         await assemble_and_check(demuxer)
     except (FFmpegError, OSError) as exc:
+        log.warning("ההרכבה לא עברה בדיקה (%s) — מתקן אורך בלי קידוד", exc)
+        try:
+            await repaired()
+        except (FFmpegError, OSError) as again:
+            log.warning("תיקון האורך נכשל (%s)", again)
+        else:
+            await _check_codec(dst, config.BURN_CODEC or settings["codec"])
+            shutil.rmtree(work, ignore_errors=True)
+            log.info("הצריבה המקבילית הסתיימה אחרי תיקון אורך: %.0fMB",
+                     dst.stat().st_size / 1024 ** 2)
+            return dst
         # הקטעים נצרבו ותקינים. ליפול מכאן לתהליך יחיד פירושו לצרוב
         # את כל הסרט מחדש — ארבעים דקות — בגלל שלב חיבור שנמשך דקות.
         # לכן מנסים דרך חיבור שנייה לפני שמוותרים
@@ -1606,6 +1626,49 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
     shutil.rmtree(work, ignore_errors=True)
     log.info("הצריבה המקבילית הסתיימה: %.0fMB", dst.stat().st_size / 1024 ** 2)
     return dst
+
+
+async def real_length(video: Path) -> float:
+    """האורך האמיתי של הווידאו: מספר הפריימים חלקי הקצב.
+
+    לא format.duration — זה בדיוק הנתון שמשתבש. נמדד אצל המשתמש: קובץ
+    של שעה ו-46 דקות שהכותרת שלו אמרה 30000 שניות (8:20 בגלריה), בזמן
+    שהנגן, שסופר פריימים, הראה 1:46:16
+    """
+    info = await probe(video)
+    stream = next((s for s in info.get("streams", [])
+                   if s.get("codec_type") == "video"), {})
+    frames = int(stream.get("nb_frames") or 0)
+    rate = str(stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "0/1")
+    top, _, bottom = rate.partition("/")
+    try:
+        fps = float(top) / float(bottom or 1)
+    except (ValueError, ZeroDivisionError):
+        fps = 0.0
+    if frames > 0 and fps > 0:
+        return frames / fps
+    return float(stream.get("duration") or 0)
+
+
+async def repair_length(src: Path, dst: Path, expected: float = 0.0) -> bool:
+    """מתקן אורך משובש בלי קידוד: העתקה (‎-c copy‎) עד הסוף האמיתי.
+
+    מה שאחרי הסוף האמיתי הוא חבילה בודדת עם חותמת זמן שגויה, לא תמונה
+    או קול. מחזיר True כשהאורך אחרי התיקון תואם
+    """
+    expected = expected or await real_length(src)
+    if expected <= 0:
+        return False
+    await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src),
+                "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+                "-t", f"{expected:.3f}", "-movflags", "+faststart", str(dst)],
+               timeout=3600)
+    info = await probe(dst)
+    got = float(info.get("format", {}).get("duration", 0) or 0)
+    ok = abs(got - expected) <= max(2.0, expected * 0.01)
+    log.info("תיקון אורך: %.1f ← צפוי %.1f (%s)", got, expected,
+             "תקין" if ok else "עדיין שגוי")
+    return ok
 
 
 async def poster(video: Path, work: Path) -> Path | None:

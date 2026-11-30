@@ -5949,6 +5949,28 @@ def _():
     assert args[args.index("-pix_fmt") + 1] == "yuv420p", args
 
 
+@check("אורך משובש בכותרת (8:20 במקום 1:46) מתוקן בלי קידוד, לפי ספירת פריימים")
+def _():
+    import shutil, subprocess, tempfile
+    from zovexsub import media, botmenu
+    if not shutil.which("ffmpeg"):
+        return
+    root = Path(tempfile.mkdtemp())
+    bad, fixed = root / "bad.mp4", root / "fixed.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x120:r=24:d=4", "-f", "lavfi", "-i",
+                    "sine=d=30", "-c:v", "libx264", "-c:a", "aac", str(bad)],
+                   check=True)
+    listed = float(asyncio.run(media.probe(bad))["format"]["duration"])
+    assert listed > 25, listed                      # הכותרת "מתארכת"
+    real = asyncio.run(media.real_length(bad))
+    assert abs(real - 4) < 0.1, real
+    assert asyncio.run(media.repair_length(bad, fixed))
+    got = float(asyncio.run(media.probe(fixed))["format"]["duration"])
+    assert abs(got - 4) < 0.3, got
+    assert hasattr(botmenu, "on_sendfile")
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:
