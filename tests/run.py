@@ -710,9 +710,14 @@ def _subtitle_size():
     """
     from zovexsub import media
 
+    # נובמבר 2026: המשתמש השווה מול ערוץ אחר — שם הכתובית מודגשת וגדולה
+    # בכרבע (גובה אות 5.8% מגובה התמונה מול 4.7% אצלנו). בקשה מפורשת
+    # שלו גוברת על המדידה הישנה של 22
     small = media.SUB_SIZES["קטן"]
-    assert small["font"] == 22, (
-        f"קטן הוא {small['font']} ולא 22 — המדידה נתנה 21.6")
+    assert small["font"] == 26, f"קטן הוא {small['font']} ולא 26"
+    assert "Bold=1" in media.sub_style("קטן", "", "קו")
+    box = media.sub_style("גדול", "", "קופסה")
+    assert "BorderStyle=3" in box and "Outline=7.5" in box, box
     # הסולם עולה, וקו המתאר עולה איתו
     fonts = [media.SUB_SIZES[k]["font"] for k in ("קטן", "בינוני", "גדול")]
     assert fonts == sorted(fonts) and len(set(fonts)) == 3, fonts
@@ -726,7 +731,7 @@ def _subtitle_size():
 
     # והערכים באמת מגיעים ל-force_style
     style = media.sub_style("קטן", "dejavu", "קו")
-    assert "FontSize=22" in style and "MarginV=20" in style, style
+    assert "FontSize=26" in style and "MarginV=20" in style, style
 
 
 

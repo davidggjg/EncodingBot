@@ -673,9 +673,12 @@ def credit_file(work: Path, top: float = 0.0) -> Path | None:
 # אינטרפולציה נותנת 21.6, ולכן 22. ‏MarginV ירד מ-28 ל-20 כי 28 הרחיק
 # את הכתוביות לעשרה אחוזים מהתחתית — הן ישבו גבוה מדי על המסך
 SUB_SIZES = {
-    "קטן": {"font": 22, "outline": 2.2, "margin": 20},
-    "בינוני": {"font": 26, "outline": 2.6, "margin": 20},
-    "גדול": {"font": 30, "outline": 3.0, "margin": 20},
+    # עודכן אחרי השוואה של המשתמש מול ערוץ אחר (נובמבר 2026): אצלנו
+    # האותיות היו דקות וקטנות, והקופסה נצמדה אליהן. שם הכתובית מודגשת,
+    # גדולה בכרבע ועם קו עבה. ‏22 → 26 בקטן, וכל הסולם עלה איתו
+    "קטן": {"font": 26, "outline": 2.8, "margin": 20},
+    "בינוני": {"font": 30, "outline": 3.2, "margin": 20},
+    "גדול": {"font": 34, "outline": 3.6, "margin": 20},
 }
 
 # גופנים שאפשר לבחור. הערך הריק פירושו "מה שמוגדר ב-SUB_FONT"
@@ -708,19 +711,21 @@ def sub_style(size: str = "", font: str = "", look: str = "") -> str:
     look = look or config.SUB_LOOK
 
     if look == "קופסה":
-        # רקע שחור אטום מאחורי המילים. Outline קטן משמש כאן כמרווח
-        # פנימי של הקופסה ולא כקו מתאר
+        # רקע שחור אטום עם מרווח נדיב סביב המילים —
+        # לא פס צר שנצמד לאותיות. ב-BorderStyle=3 ה-Outline הוא המרווח
+        pad = round(values["font"] * 0.22, 1)
         shape = ("OutlineColour=&H00000000,BackColour=&H00000000,"
-                 "BorderStyle=3,Outline=1.2,Shadow=0")
+                 f"BorderStyle=3,Outline={pad},Shadow=0")
     elif look == "לבן":
         # אותיות בלבן בלבד. בלי קו ובלי צל — נקי, אבל על רקע בהיר
         # הכתובית עלולה להיעלם, וזו בחירה של המשתמש
         shape = "OutlineColour=&H00000000,BorderStyle=1,Outline=0,Shadow=0"
     else:
-        shape = ("OutlineColour=&H00000000,BorderStyle=1,"
-                 f"Outline={values['outline']},Shadow=0")
+        # קו שחור עבה וצל רך מתחתיו — קריא גם על שמיים לבנים
+        shape = ("OutlineColour=&H00000000,BackColour=&H80000000,"
+                 f"BorderStyle=1,Outline={values['outline']},Shadow=0.7")
 
-    return (f"FontName={name},FontSize={values['font']},"
+    return (f"FontName={name},FontSize={values['font']},Bold=1,"
             f"PrimaryColour=&H00FFFFFF,{shape},"
             f"Alignment=2,MarginV={values['margin']}")
 
