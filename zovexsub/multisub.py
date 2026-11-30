@@ -31,7 +31,10 @@ _TAGS = {
     "ar": ("ar", "ara", "arabic"), "he": ("he", "heb", "hebrew", "iw"),
     "tr": ("tr", "tur", "turkish"), "de": ("de", "ger", "deu", "german"),
     "it": ("it", "ita", "italian"), "pt": ("pt", "por", "portuguese", "br"),
-    "ru": ("ru", "rus", "russian"),
+    "ru": ("ru", "rus", "russian"), "pl": ("pl", "pol", "polish"),
+    "nl": ("nl", "dut", "nld", "dutch"), "da": ("da", "dan", "danish"),
+    "sv": ("sv", "swe", "swedish"), "no": ("no", "nob", "nor", "norwegian"),
+    "fi": ("fi", "fin", "finnish"), "ja": ("ja", "jpn", "japanese"),
 }
 # מילים נפוצות, לשפה שלא סומנה בשם הקובץ
 _COMMON = {
@@ -45,7 +48,13 @@ _COMMON = {
 }
 NAMES = {"en": "אנגלית", "fr": "צרפתית", "es": "ספרדית", "ar": "ערבית",
          "he": "עברית", "tr": "טורקית", "de": "גרמנית", "it": "איטלקית",
-         "pt": "פורטוגזית", "ru": "רוסית"}
+         "pt": "פורטוגזית", "ru": "רוסית", "pl": "פולנית", "nl": "הולנדית",
+         "da": "דנית", "sv": "שוודית", "no": "נורווגית", "fi": "פינית",
+         "ja": "יפנית"}
+# הגרסאות שהכי עוזרות למגדר: שפות שבהן התואר והפועל מסמנים זכר/נקבה. יותר
+# מ-REFS_MAX מנפח כל בקשה למודל בלי תועלת — 15 שפות ב-ZIP אמיתי
+GENDER_ORDER = ("fr", "es", "it", "pt", "pl", "ar", "ru", "de")
+REFS_MAX = 4
 # סדר העדפה למקור שמתורגם: אנגלית קודם, כי התרגום הכי מכויל אליה
 PRIMARY_ORDER = ("en", "fr", "es", "tr", "de", "it", "pt", "ru", "ar")
 
@@ -102,9 +111,14 @@ def unpack(bundle: Path, target: Path) -> dict[str, int]:
                     found.append((language(out, text), out, len(cues)))
         if not found:
             raise ValueError("ב-ZIP אין קובצי כתוביות שאפשר לקרוא")
-        # מקור: לפי סדר ההעדפה, ובתוך אותה שפה — הקובץ עם הכי הרבה כתוביות
+        # מקור: לפי סדר ההעדפה. בתוך אותה שפה — לא SDH/forced (תיאורי צליל
+        # או רק שלטים), ואז הקובץ עם הכי הרבה כתוביות
         rank = {code: n for n, code in enumerate(PRIMARY_ORDER)}
-        found.sort(key=lambda f: (rank.get(f[0], 99), -f[2]))
+
+        def special(path: Path) -> int:
+            name = path.name.lower()
+            return int(any(t in name for t in ("sdh", "_cc", ".cc", "forced", "hi.")))
+        found.sort(key=lambda f: (rank.get(f[0], 99), special(f[1]), -f[2]))
         primary = found[0]
         srt.normalize(primary[1], target)
         folder = refs_dir(target)
@@ -112,9 +126,14 @@ def unpack(bundle: Path, target: Path) -> dict[str, int]:
         folder.mkdir(parents=True)
         summary = {"*": primary[0]}
         used: set[str] = set()
-        for code, path, count in found[1:]:
-            if code in used or code == primary[0]:
+        gender_rank = {code: n for n, code in enumerate(GENDER_ORDER)}
+        rest = sorted(found[1:], key=lambda f: (gender_rank.get(f[0], 99),
+                                                special(f[1]), -f[2]))
+        for code, path, count in rest:
+            if code in used or code == primary[0] or code in ("xx", "he"):
                 continue           # שפה אחת לגרסה — הראשונה (הכי מלאה)
+            if len(used) >= REFS_MAX:
+                break
             used.add(code)
             srt.normalize(path, folder / f"{code}.srt")
             summary[code] = count

@@ -131,6 +131,12 @@ GROQ_PROOFREAD = os.getenv("GROQ_PROOFREAD", "1") != "0"
 GROQ_PROOF_BATCH = _int("GROQ_PROOF_BATCH", 100)
 GROQ_PROOF_MIN_SIMILARITY = float(os.getenv("GROQ_PROOF_MIN_SIMILARITY") or 0.7)
 GROQ_PROOF_TIMEOUT = float(os.getenv("GROQ_PROOF_TIMEOUT") or 180)
+# מעבר עריכה: משמעות שגויה, עברית לא טבעית, דקדוק שבור — מותר לנסח מחדש,
+# אבל לא יותר מחלק קטן מכל מנה
+GROQ_EDIT = os.getenv("GROQ_EDIT", "1") != "0"
+GROQ_EDIT_BATCH = _int("GROQ_EDIT_BATCH", 60)
+GROQ_EDIT_MAX_SHARE = float(os.getenv("GROQ_EDIT_MAX_SHARE") or 0.25)
+GROQ_EDIT_TIMEOUT = float(os.getenv("GROQ_EDIT_TIMEOUT") or 360)
 GROQ_FIX_MODELS = [m.strip() for m in (os.getenv("GROQ_FIX_MODELS")
                    or "openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",")
                    if m.strip()]

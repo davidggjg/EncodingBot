@@ -939,6 +939,21 @@ async def build_hebrew(segments: list[Segment], language: str,
             log.warning("הגהת Groq עברה %.0f שניות — ממשיכים בלעדיה",
                         config.GROQ_PROOF_TIMEOUT)
 
+    # מעבר עריכה: מה שההגהה אינה תופסת כי כל המילים בו תקינות — משמעות
+    # שגויה, תרגום מילולי של ביטוי, עברית שאיש לא היה אומר
+    if groqfix.available() and config.GROQ_EDIT:
+        if on_step:
+            await on_step("עריכה: Groq בודק משמעות וטבעיות", QUALITY_TO)
+        try:
+            edits = await asyncio.wait_for(
+                groqfix.edit(lines, [s.text for s in segments]),
+                timeout=config.GROQ_EDIT_TIMEOUT)
+            for index, text in edits.items():
+                lines[index] = text
+        except asyncio.TimeoutError:
+            log.warning("עריכת Groq עברה %.0f שניות — ממשיכים בלעדיה",
+                        config.GROQ_EDIT_TIMEOUT)
+
     # בדיקה אחרונה לפני כל קובץ: כל שורה שעדיין יש בה אות זרה — ערבית,
     # סינית, יפנית, רוסית — נשלחת ל-Groq. שירות נפרד עם מכסה משלו, ולכן
     # הוא מתקן גם כשהמכסה של ג'ימיני נגמרה, וזה בדיוק מה שהשאיר ערבית בקבצים

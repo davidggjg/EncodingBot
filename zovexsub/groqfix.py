@@ -164,3 +164,79 @@ async def proofread(lines: list[str], sources: list[str]) -> dict[int, str]:
     else:
         log.info("הגהת Groq: %d שורות, אין תיקונים", len(lines))
     return fixed
+
+
+EDIT_SYSTEM = """אתה עורך ראשי של כתוביות עבריות באולפן מקצועי. תקבל שורות
+ממוספרות: לכל שורה המשפט המקורי והתרגום לעברית, לפי סדר הסצנה.
+
+מצא רק שורות שבהן יש בעיה אמיתית, ותקן אותן:
+1. המשמעות שגויה או אבדה (תרגום מילולי של ביטוי: "spit me out" ← לא "להקיא
+   אותי החוצה" אלא "לפלוט אותי"; "What do you say" ← לא "מה נגיד על" אלא "מה אתה אומר")
+2. עברית לא טבעית שאף אחד לא היה אומר בפה, או דקדוק שבור ("החרא הזו",
+   "על אתה ואני", מילה משובשת כמו "לששת")
+3. התאמת מין שבורה בתוך השורה (שם עצם זכר עם כינוי נקבה וכו')
+
+אל תיגע בשורה תקינה, גם אם היית מנסח אחרת. שמור על הסלנג, הקללות והמשלב
+של המקור. מונחים מקצועיים תקינים ("ווסת" בצלילה) — אל תשנה. אל תשנה פנייה
+בזכר/נקבה בין שורות — רק בתוך שורה. שורה קצרה, כמו כתובית.
+החזר JSON בלבד: {"lines": [{"i": <מספר>, "he": "<השורה המתוקנת>", "why": "<קצר>"}]}
+אם הכל תקין: {"lines": []}"""
+
+
+async def edit(lines: list[str], sources: list[str]) -> dict[int, str]:
+    """מעבר עריכה: משמעות, טבעיות ודקדוק — לא רק שגיאות כתיב.
+
+    שלא כמו proofread, כאן מותר לנסח שורה מחדש. ההגנות אחרות: תיקון חייב
+    להיות עברית נקייה, לא ארוך בהרבה מהמקור, ולא יותר מחלק קטן מכל מנה —
+    עורך שמשנה חצי מהשורות אינו מתקן, הוא מתרגם מחדש
+    """
+    if not lines or not available() or not config.GROQ_EDIT:
+        return {}
+    import asyncio
+    size = max(20, config.GROQ_EDIT_BATCH)
+    batches = [list(range(i, min(i + size, len(lines))))
+               for i in range(0, len(lines), size)]
+    gate = asyncio.Semaphore(max(1, len(config.GROQ_API_KEYS)))
+    fixed: dict[int, str] = {}
+    reasons: dict[int, str] = {}
+
+    async def one(number: int, indices: list[int]) -> None:
+        listing = "\n".join(f"[{i}] מקור: {sources[i]}\n[{i}] עברית: {lines[i]}"
+                            for i in indices)
+        keys = config.GROQ_API_KEYS
+        async with gate:
+            for attempt in range(len(config.GROQ_FIX_MODELS) * len(keys) * 2):
+                model = config.GROQ_FIX_MODELS[(attempt // len(keys)) % len(config.GROQ_FIX_MODELS)]
+                key = keys[(number + attempt) % len(keys)]
+                try:
+                    rows = await _ask(model, key, EDIT_SYSTEM, listing)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("עריכת Groq: %s", str(exc)[:100])
+                    await asyncio.sleep(3 + attempt)
+                    continue
+                mine = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    index = int(row.get("i", -1)) if str(row.get("i", "")).lstrip("-").isdigit() else -1
+                    text = str(row.get("he", "")).strip()
+                    old = lines[index] if index in indices else ""
+                    if (old and text != old and _accept(text)
+                            and len(text) <= max(len(old) * 1.6, len(old) + 12)):
+                        mine[index] = text
+                        reasons[index] = str(row.get("why", ""))[:60]
+                # תקרה למנה: יותר מדי שינויים = תרגום מחדש, לא עריכה
+                if len(mine) <= max(3, int(len(indices) * config.GROQ_EDIT_MAX_SHARE)):
+                    fixed.update(mine)
+                else:
+                    log.warning("עריכת Groq רצתה לשנות %d מתוך %d שורות במנה — "
+                                "נדחה (זו לא עריכה)", len(mine), len(indices))
+                return
+
+    await asyncio.gather(*(one(n, b) for n, b in enumerate(batches)))
+    if fixed:
+        sample = " · ".join(f"{lines[i][:22]} ← {fixed[i][:22]} ({reasons.get(i, '')})"
+                            for i in list(fixed)[:6])
+        log.info("עריכת Groq: %d שורות תוקנו מתוך %d (%s)", len(fixed),
+                 len(lines), sample)
+    return fixed
