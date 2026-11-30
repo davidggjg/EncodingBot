@@ -196,7 +196,9 @@ BURN_MAX_MINUTES = _int("BURN_MAX_MINUTES", 300)
 #   AV1 svt preset 8       50s  10580KB   (איטי וגדול יותר)
 # קצב הסיביות של רצועת השמע אחרי המרה. 192k ב-AAC הוא שקוף כמעט
 # לחלוטין לדיבור ולמוזיקה בסטריאו, ושווה בערך לשליש ממה ש-EAC3 תפס
-AUDIO_BITRATE = os.getenv("AUDIO_BITRATE") or "192k"
+# 256k: גבוה מספיק שגם מוזיקה ואפקטים יישארו מלאים. שמע AAC/MP3 במקור לא
+# מומר בכלל — נשאר בקצב המקורי שלו
+AUDIO_BITRATE = os.getenv("AUDIO_BITRATE") or "256k"
 
 PROFILES = {
     # קידוד מהיר ככל האפשר, לסרטונים קצרים בלבד. נמדד על מקור גרעיני:
@@ -269,6 +271,14 @@ BURN_PROBE_MARGIN = float(os.getenv("BURN_PROBE_MARGIN") or 0.90)
 # BURN_PROFILE מפורש או ALLOW_X264=1, כדי שאפשר יהיה לחזור אליו בלי
 # לשכתב כלום
 LADDER = ("fast265", "balanced", "small")
+# סולם אחר מה-.env, למשל BURN_LADDER=quality,balanced,small: מנסים קודם
+# איכות גבוהה (CRF 20, בלי תקרה), והמדידה יורדת דרגה רק אם הפלט לא נכנס
+# ב-4GB. כך "לא להגביל" ועדיין לא להיתקע עם קובץ שטלגרם לא מקבל
+_ladder = [x.strip() for x in os.getenv("BURN_LADDER", "").split(",")
+           if x.strip() in PROFILES]
+LADDER_CUSTOM = bool(_ladder)
+if _ladder:
+    LADDER = tuple(_ladder)
 # 1 מחזיר את x264 לסולם האוטומטי. 0 = HEVC בלבד, וגם _verify יאכוף זאת
 ALLOW_X264 = _int("ALLOW_X264", 0)
 
@@ -285,14 +295,17 @@ def profile_for(source_bytes: int, duration: float = 0.0,
         return PROFILES.get(BURN_PROFILE, PROFILES["balanced"])
 
     megabytes = source_bytes / 1024 ** 2
-    if megabytes <= QUICK_UNDER_MB:
+    if LADDER_CUSTOM:
+        start = 0
+    elif megabytes <= QUICK_UNDER_MB:
         start = 0
     elif SMALL_OVER_MB and megabytes >= SMALL_OVER_MB:
         start = 2
     else:
         start = 1
 
-    ladder = (("quick", "fast") + LADDER) if ALLOW_X264 else LADDER
+    ladder = (("quick", "fast") + LADDER) if ALLOW_X264 and not LADDER_CUSTOM \
+        else LADDER
     start = min(start, len(ladder) - 1)
     for name in ladder[start:]:
         settings = PROFILES[name]

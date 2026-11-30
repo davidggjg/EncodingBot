@@ -5924,6 +5924,31 @@ def _():
     assert not (folder / "sdh.tmp.srt").exists()
 
 
+@check("צריבה שומרת צבעים: מקור 10 ביט/HDR יוצא 10 ביט עם תגי הצבע, 8 ביט נשאר 8")
+def _():
+    import shutil, subprocess, tempfile
+    from zovexsub import media
+    assert config.AUDIO_BITRATE == "256k" or os.getenv("AUDIO_BITRATE")
+    if not shutil.which("ffmpeg"):
+        return
+    root = Path(tempfile.mkdtemp())
+    deep, plain = root / "d.mkv", root / "p.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x120:d=1", "-pix_fmt", "yuv420p10le",
+                    "-c:v", "libx265", "-x265-params", "log-level=error",
+                    "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+                    "-colorspace", "bt2020nc", str(deep)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x120:d=1", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", str(plain)], check=True)
+    for path in (deep, plain):
+        asyncio.run(media._remember_colors(path))
+    args = media._encoder_args(config.PROFILES["balanced"], 1, 1, deep)
+    assert "yuv420p10le" in args and "smpte2084" in args, args
+    args = media._encoder_args(config.PROFILES["balanced"], 1, 1, plain)
+    assert args[args.index("-pix_fmt") + 1] == "yuv420p", args
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

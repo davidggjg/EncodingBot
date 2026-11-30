@@ -866,11 +866,52 @@ def _video_filters(srt: Path, credit: Path | None,
     return ",".join(filters)
 
 
-def _encoder_args(settings: dict, threads: int, duration: float) -> list[str]:
+# צבעים של המקור, לפי נתיב: עומק (8/10 ביט) ותגי צבע. נמדד פעם אחת לפני
+# הצריבה (_settings_for) ונקרא בכל קטע
+_COLORS: dict[str, dict] = {}
+
+
+async def _remember_colors(video: Path) -> dict:
+    """עומק הצבע ותגי הצבע של המקור — כדי שהפלט לא ידהה ולא יקבל פסים.
+
+    מקור 10 ביט (HDR או סרט WEB/BluRay מודרני) שנצרב ל-8 ביט מקבל פסים
+    בשמיים ובחושך, וסרט HDR שמאבד את תגי הצבע נראה דהוי ואפור. לכן
+    מקור 10 ביט יוצא 10 ביט (HEVC Main10 — כל טלפון מהשנים האחרונות),
+    ותגי הצבע עוברים כמו שהם. מקור 8 ביט (H.264 רגיל) נשאר 8 ביט
+    """
+    key = str(video)
+    if key in _COLORS:
+        return _COLORS[key]
+    found: dict = {}
+    try:
+        info = await probe(video)
+        stream = next((s for s in info.get("streams", [])
+                       if s.get("codec_type") == "video"), {})
+        pix = str(stream.get("pix_fmt") or "")
+        found["deep"] = bool(re.search(r"p1[02]", pix))
+        for tag, flag in (("color_primaries", "-color_primaries"),
+                          ("color_transfer", "-color_trc"),
+                          ("color_space", "-colorspace")):
+            value = str(stream.get(tag) or "")
+            if value and value not in ("unknown", "reserved", "unspecified"):
+                found[flag] = value
+    except Exception as exc:  # noqa: BLE001 — בלי מידע: ברירת המחדל
+        log.warning("לא ניתן לקרוא את הצבעים של המקור (%s)", exc)
+    if found.get("deep") or len(found) > 1:
+        log.info("צבעי המקור: %s", found)
+    _COLORS[key] = found
+    return found
+
+
+def _encoder_args(settings: dict, threads: int, duration: float,
+                  video: Path | None = None) -> list[str]:
     codec = config.BURN_CODEC or settings["codec"]
     preset = config.BURN_PRESET or settings["preset"]
     crf = config.BURN_CRF or str(settings["crf"])
     pix_fmt = config.BURN_PIX_FMT or settings["pix_fmt"]
+    colors = _COLORS.get(str(video), {}) if video is not None else {}
+    if colors.get("deep") and codec == "libx265" and not config.BURN_PIX_FMT:
+        pix_fmt = "yuv420p10le"
     tune = config.BURN_TUNE or settings["tune"]
 
     # בלי זה ffmpeg נופל על "Too many packets buffered" בקבצים שבהם
@@ -879,6 +920,9 @@ def _encoder_args(settings: dict, threads: int, duration: float) -> list[str]:
             "-c:v", codec, "-preset", preset, "-crf", str(crf), "-pix_fmt", pix_fmt]
     if tune:
         args += ["-tune", tune]
+    for flag in ("-color_primaries", "-color_trc", "-colorspace"):
+        if colors.get(flag):
+            args += [flag, colors[flag]]
     if codec == "libx265":
         # hvc1 מאפשר ניגון בנגנים של אפל ובטלגרם; pools מגביל את הליבות
         # hvc1 מאפשר ניגון באפל ובטלגרם. frame-threads=2 מגדיל throughput
@@ -1125,6 +1169,7 @@ async def _settings_for(video: Path, duration: float, height: int,
     שההערכה נתנה לו 1.8GB ויצא 3.8GB. לכן מקודדים כמה דגימות קצרות
     מפוזרות לאורך הסרט, ומזה מחשבים את גודל הפלט האמיתי
     """
+    await _remember_colors(video)
     if profile and profile in config.PROFILES:
         log.info("פרופיל נבחר ידנית: %s", profile)
         return config.PROFILES[profile]
@@ -1169,7 +1214,8 @@ async def _probe_size(video: Path, settings: dict, duration: float) -> float:
             cmd = (["ffmpeg", "-nostdin", "-v", "error", "-y",
                     "-ss", f"{max(0.0, at - length / 2):.2f}", "-i", str(video),
                     "-t", f"{length:.2f}", "-an", "-sn", "-vf", scale]
-                   + _encoder_args(settings, config.BURN_SEGMENT_THREADS, duration)
+                   + _encoder_args(settings, config.BURN_SEGMENT_THREADS, duration,
+                                    video)
                    + ["-f", "matroska", str(out)])
             await _run(cmd, timeout=240)
             return out.stat().st_size
@@ -1198,7 +1244,7 @@ async def _burn_single(video: Path, srt: Path, dst: Path, duration: float,
         # לתוכנה בלי להיכשל
         "-hwaccel", "auto",
         "-i", str(video), "-vf", _video_filters(marked, credit, style),
-    ] + _encoder_args(settings, threads, duration)
+    ] + _encoder_args(settings, threads, duration, video)
     cmd += await _audio_args(video, track)
     cmd += ["-movflags", "+faststart", str(dst)]
 
@@ -1406,7 +1452,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             "-ss", f"{begin:.3f}", "-t", f"{length + 2 * step:.3f}",
             "-threads", str(threads), "-hwaccel", "auto", "-i", str(video),
             "-vf", filters,
-        ] + _encoder_args(settings, threads, duration)
+        ] + _encoder_args(settings, threads, duration, video)
         # בלי faststart: הקטע הוא קובץ ביניים שאיש לא מנגן, והדגל מכריח
         # סיבוב נוסף על כל הקובץ. נמדד כ-1.9 שניות מבוזבזות לכל קטע
         # קצב קבוע לכל קטע, תמיד — לא רק למקור VFR. ההנחה הקודמת
