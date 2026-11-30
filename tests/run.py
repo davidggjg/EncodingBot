@@ -5838,6 +5838,92 @@ def _():
         config.MEMORY_PATH, gemini.ask_json, idiom.cached_compare = saved_path, saved_ask, saved_cmp
 
 
+@check("מגדר ודאי מפולנית/רוסית, שמות דוברים מ-SDH, ופולנית נבחרת ראשונה")
+def _():
+    import tempfile, zipfile
+    from zovexsub import multisub, srt, hebrew
+    from zovexsub.stt import Segment
+    assert multisub.speaker_tag("[mom] He had just slipped") == "mom"
+    assert multisub.speaker_tag("[sister 1] Wait, you") == "sister 1"
+    assert multisub.speaker_tag("MITT: Come on") == "Mitt"
+    for sound in ("[exhales] You sure", "[in Spanish] Hola", "[breathes deeply]",
+                  "- [sisters and mom laughing]"):
+        assert multisub.speaker_tag(sound) == "", sound
+    hint = multisub.gender_hint
+    assert hint({"pl": "Nie poszedłeś z nią?"}) == "פונים אל: זכר"
+    assert hint({"pl": "Wiesz, co? Jesteś powolna."}) == "פונים אל: נקבה"
+    assert hint({"pl": "Nie nosiłem warkoczyków."}) == "הדובר: זכר"
+    assert hint({"pl": "Byłam tam. Jesteś na miejscu?"}) == "הדובר: נקבה"
+    assert hint({"ru": "Ты сделала это?"}) == "פונים אל: נקבה"
+    assert hint({"pl": "Masz dzieci?"}) == ""
+    assert hint({"pl": "Zrobiłeś? / Zrobiłaś?"}) == ""     # סותר — בלי רמז
+    root = Path(tempfile.mkdtemp())
+    line = "{n}\n00:00:{a:02d},000 --> 00:00:{b:02d},000\n{t}\n\n"
+    def make(rows):
+        return "".join(line.format(n=i + 1, a=i * 2, b=i * 2 + 2, t=t)
+                       for i, t in enumerate(rows))
+    en = ["Hey, buddy."] * 3 + ["You lose."] * 3
+    files = {"M_eng.srt": make(en),
+             "M_eng_SDH.srt": make(["[Jay] Hey, buddy."] * 3 + ["[mom] You lose."] * 3),
+             "M_fre.srt": make(["Hé, mon amie."] * 3 + ["T'as perdu."] * 3),
+             "M_spa.srt": make(["Hola, amiguita."] * 6), "M_ita.srt": make(["Ehi."] * 6),
+             "M_por.srt": make(["Olá, amigo."] * 6), "M_ger.srt": make(["Hey."] * 6),
+             "M_pol.srt": make(["Cześć, kolego."] * 3 + ["Przegrałaś."] * 3)}
+    bundle = root / "b.zip"
+    with zipfile.ZipFile(bundle, "w") as z:
+        for name, text in files.items():
+            z.writestr(name, text)
+    target = root / "given.srt"
+    summary = multisub.unpack(bundle, target)
+    assert summary["*"] == "en" and "pl" in summary and summary.get("who") == 6, summary
+    cues = srt.parse(srt.read_subtitle(target))
+    segs = [Segment(index=i, start=c.start, end=c.end, text=c.text)
+            for i, c in enumerate(cues)]
+    multisub.attach(segs, target)
+    assert segs[4].refs.get("who") == "mom" and segs[0].refs.get("who") == "Jay"
+    assert segs[4].refs.get("מגדר") == "פונים אל: נקבה", segs[4].refs
+    listing = hebrew._numbered(segs)
+    assert "מגדר: פונים אל: נקבה" in listing and "who: mom" in listing
+    assert "מין דקדוקי" in hebrew.REFS_NOTE and "buddy" in hebrew.TRANSLATE_SYSTEM
+
+
+@check("רצועות כתוביות נוספות בתוך MKV הופכות לגרסאות — בלי ZIP")
+def _():
+    import shutil, subprocess, tempfile
+    from zovexsub import multisub, media, srt
+    if not shutil.which("ffmpeg"):
+        return
+    root = Path(tempfile.mkdtemp())
+    rows = lambda t: "".join(f"{i+1}\n00:00:{i:02d},000 --> 00:00:{i:02d},800\n{t}\n\n"
+                             for i in range(40))
+    tracks = {"eng": "You did it.", "pol": "Zrobiłaś to.", "fre": "Tu l'as fait.",
+              "jpn": "やった", "eng_sdh": "[mom] You did it."}
+    args = ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i",
+            "color=black:s=64x64:d=41"]
+    for name, text in tracks.items():
+        path = root / f"{name}.srt"
+        path.write_text(rows(text), encoding="utf-8")
+        args += ["-i", str(path)]
+    args += ["-map", "0:v"]
+    for n in range(len(tracks)):
+        args += ["-map", f"{n + 1}:s"]
+    for n, name in enumerate(tracks):
+        args += [f"-metadata:s:s:{n}", f"language={name[:3]}"]
+    args += ["-disposition:s:4", "hearing_impaired", "-c:v", "libx264",
+             "-c:s", "srt", str(root / "m.mkv")]
+    subprocess.run(args, check=True, capture_output=True)
+    streams = asyncio.run(media.subtitle_streams(root / "m.mkv"))
+    best = media.best_subtitle(streams)
+    assert best["language"] == "eng" and not best["sdh"], streams
+    given = root / "embedded.srt"
+    got = asyncio.run(multisub.from_streams(root / "m.mkv", streams, best, given))
+    assert got[0] == "pl" and "fr" in got and "who" in got and "ja" not in got, got
+    folder = multisub.refs_dir(given)
+    assert "Zrobiłaś" in srt.read_subtitle(folder / "pl.srt")
+    assert "mom" in srt.read_subtitle(folder / "who.srt")
+    assert not (folder / "sdh.tmp.srt").exists()
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

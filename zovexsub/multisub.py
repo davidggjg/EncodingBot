@@ -53,10 +53,123 @@ NAMES = {"en": "אנגלית", "fr": "צרפתית", "es": "ספרדית", "ar":
          "ja": "יפנית"}
 # הגרסאות שהכי עוזרות למגדר: שפות שבהן התואר והפועל מסמנים זכר/נקבה. יותר
 # מ-REFS_MAX מנפח כל בקשה למודל בלי תועלת — 15 שפות ב-ZIP אמיתי
-GENDER_ORDER = ("fr", "es", "it", "pt", "pl", "ar", "ru", "de")
-REFS_MAX = 4
+# פולנית ראשונה: צורת העבר שלה מסמנת מגדר גם של הדובר וגם של מי שפונים
+# אליו ("zrobiłeś" לגבר, "zrobiłaś" לאישה, "zrobiłem"/"zrobiłam" על עצמו),
+# ולא רק תארים. נמדד ב-Whalefall: בכל 900+ השורות הפולנית לא טעתה, וגם
+# הכריעה מקרה שבו הצרפתית, הספרדית והאיטלקית נגררו אחרי המין הדקדוקי של
+# המילה "מדוזה" ופנו לחבר של הגיבור בנקבה
+GENDER_ORDER = ("pl", "fr", "es", "pt", "it", "ru", "ar", "de")
+REFS_MAX = 5
 # סדר העדפה למקור שמתורגם: אנגלית קודם, כי התרגום הכי מכויל אליה
 PRIMARY_ORDER = ("en", "fr", "es", "tr", "de", "it", "pt", "ru", "ar")
+
+
+def code_of(tag: str) -> str:
+    """קוד שפה בן שתי אותיות מתג של רצועה ("fre", "pol", "pt-BR")."""
+    tag = re.split(r"[^a-z]", (tag or "").lower())[0]
+    for code, tags in _TAGS.items():
+        if tag == code or tag in tags:
+            return code
+    return tag[:2] or "xx"
+
+
+# ---------- שמות דוברים מכתוביות SDH ----------
+# "[mom] He had just slipped" / "[sister 1] Yes" / "MITT: Come on" — כתוביות
+# לכבדי שמיעה כותבות מי מדבר. זה המידע הכי ישיר שיש על מגדר הדובר, והוא
+# נמחק כשמנקים את ה-SDH. לכן שומרים אותו לפני הניקוי.
+_ROLES = {
+    "mom", "mother", "mum", "dad", "father", "sister", "brother", "man",
+    "woman", "boy", "girl", "son", "daughter", "wife", "husband", "grandma",
+    "grandpa", "grandmother", "grandfather", "aunt", "uncle", "doctor",
+    "nurse", "officer", "guard", "teacher", "kid", "child", "lady", "guy",
+    "captain", "driver", "narrator", "announcer", "reporter", "pilot",
+    "operator", "voice", "old", "young", "both", "all", "and", "on", "radio",
+    "phone", "tv", "pa", "over", "mr", "mrs", "ms", "miss", "dr", "the",
+}
+_NOT_NAMES = {"spanish", "french", "english", "hebrew", "arabic", "german",
+              "italian", "russian", "japanese", "chinese", "korean",
+              "portuguese", "turkish", "latin", "music", "song", "in",
+              "speaking", "continues", "indistinct", "distant", "muffled"}
+_BRACKET = re.compile(r"^\s*-?\s*[\[(]([^\])]{1,32})[\])]\s*:?\s*(?=[^\s\[(])")
+_CAPS = re.compile(r"^\s*-?\s*([A-Z][A-Z .'\-]{1,24}):\s+\S")
+
+
+def speaker_tag(text: str) -> str:
+    """שמות הדוברים שכתוביות SDH מציינות בשורה, או מחרוזת ריקה.
+
+    "[exhales] You sure" אינו שם — זה תיאור צליל. שם מתקבל רק כשכל מילה
+    בו היא שם פרטי (אות גדולה), תפקיד מוכר (mom, sister) או מספר
+    """
+    names = []
+    for row in (text or "").split("\n"):
+        found = _BRACKET.match(row)
+        name = found.group(1).strip() if found else ""
+        if found:
+            words = name.replace("#", " ").split()
+            if not words or any(
+                    w.lower().strip(".'") in _NOT_NAMES or not (
+                        w[0].isupper() or w.isdigit()
+                        or w.lower().strip(".'") in _ROLES)
+                    for w in words):
+                name = ""
+        if not name:
+            caps = _CAPS.match(row)
+            if caps and caps.group(1).strip().lower() not in _NOT_NAMES:
+                name = caps.group(1).strip().title()
+        if name and name not in names:
+            names.append(name)
+    return " / ".join(names)
+
+
+def _write_who(source: Path, target: Path) -> int:
+    """מקובץ SDH: קובץ כתוביות שבו הטקסט הוא רק שם הדובר."""
+    cues = srt.parse(srt.read_subtitle(source))
+    kept = []
+    for cue in cues:
+        tag = speaker_tag(cue.text or "")
+        if tag:
+            cue.text = tag
+            kept.append(cue)
+    if len(kept) < 5:          # כמה שמות בודדים — לא שווה להעמיס
+        return 0
+    target.write_text(srt.render(kept), encoding="utf-8")
+    return len(kept)
+
+
+# ---------- רמז מגדר ודאי מהפולנית ומהרוסית ----------
+_PL_YOU_F = re.compile(r"\w(?:łaś|łabyś)\b|\bjesteś\s+(?:taka\s+|bardzo\s+)?\w{3,}a\b", re.I)
+_PL_YOU_M = re.compile(r"\w(?:łeś|łbyś)\b|\bjesteś\s+(?:taki\s+|bardzo\s+)?\w{3,}[yi]\b", re.I)
+_PL_ME_F = re.compile(r"\w(?:łam|łabym)\b|\bjestem\s+(?:taka\s+|bardzo\s+)?\w{3,}a\b", re.I)
+_PL_ME_M = re.compile(r"\w(?:łem|łbym)\b|\bjestem\s+(?:taki\s+|bardzo\s+)?\w{3,}[yi]\b", re.I)
+_RU_YOU_F = re.compile(r"\bты\s+(?:не\s+)?\w+ла(?:сь)?\b", re.I)
+_RU_YOU_M = re.compile(r"\bты\s+(?:не\s+)?\w+л(?:ся)?\b", re.I)
+_RU_ME_F = re.compile(r"\bя\s+(?:не\s+)?\w+ла(?:сь)?\b", re.I)
+_RU_ME_M = re.compile(r"\bя\s+(?:не\s+)?\w+л(?:ся)?\b", re.I)
+
+
+def gender_hint(refs: dict) -> str:
+    """מה שהפולנית/הרוסית אומרות בוודאות על מגדר הדובר והנמען."""
+    you, me = set(), set()
+    for code, f_you, m_you, f_me, m_me in (
+            ("pl", _PL_YOU_F, _PL_YOU_M, _PL_ME_F, _PL_ME_M),
+            ("ru", _RU_YOU_F, _RU_YOU_M, _RU_ME_F, _RU_ME_M)):
+        text = refs.get(code, "")
+        if not text:
+            continue
+        if f_you.search(text):
+            you.add("נקבה")
+        if m_you.search(text):
+            you.add("זכר")
+        if f_me.search(text):
+            me.add("נקבה")
+        if m_me.search(text):
+            me.add("זכר")
+    parts = []
+    if len(me) == 1:
+        parts.append(f"הדובר: {me.pop()}")
+    if len(you) == 1:
+        parts.append(f"פונים אל: {you.pop()}")
+    return "; ".join(parts)
 
 
 def is_zip(path: Path) -> bool:
@@ -137,6 +250,13 @@ def unpack(bundle: Path, target: Path) -> dict[str, int]:
             used.add(code)
             srt.normalize(path, folder / f"{code}.srt")
             summary[code] = count
+        # SDH באותה שפה כמו המקור — לא כגרסה, אלא בשביל שמות הדוברים
+        for code, path, count in found:
+            if path != primary[1] and code == primary[0] and special(path):
+                names = _write_who(path, folder / "who.srt")
+                if names:
+                    summary["who"] = names
+                    break
         summary[primary[0]] = primary[2]
     log.info("ZIP כתוביות: מקור %s, גרסאות %s", primary[0],
              ", ".join(c for c in summary if c not in ("*", primary[0])) or "אין")
@@ -172,7 +292,77 @@ def attach(segments: list, srt_path: Path) -> int:
                 if overlap >= 0.4 * min(span, max(0.2, cue.end - cue.start)):
                     texts.append(" ".join((cue.text or "").split()))
             if texts:
-                seg.refs[ref.stem] = " / ".join(texts)[:240]
+                seg.refs[ref.stem] = " / ".join(dict.fromkeys(texts))[:240]
                 attached += 1
-    log.info("גרסאות בשפות אחרות הוצמדו: %d צמדים", attached)
+    hinted = 0
+    for seg in segments:
+        hint = gender_hint(seg.refs)
+        if hint:
+            seg.refs["מגדר"] = hint
+            hinted += 1
+    log.info("גרסאות בשפות אחרות הוצמדו: %d צמדים, רמזי מגדר ודאיים: %d",
+             attached, hinted)
     return attached
+
+
+async def from_streams(source: Path, streams: list[dict], best: dict,
+                       srt_path: Path) -> list[str]:
+    """רצועות הכתוביות האחרות שבתוך הקובץ — כגרסאות, בלי שהמשתמש ישלח ZIP.
+
+    MKV של סרט נושא לרוב 10–30 רצועות. שולפים את כולן בהרצה אחת של
+    ffmpeg (קריאה אחת של הקובץ), ובוחרים כמו ב-ZIP: שפות שמסמנות מגדר
+    קודם, ו-SDH באותה שפה בשביל שמות הדוברים
+    """
+    main = code_of(best.get("language", ""))
+    rank = {code: n for n, code in enumerate(GENDER_ORDER)}
+    picked: list[tuple[str, dict]] = []
+    seen = {main, "he", "xx", "un"}
+    for stream in sorted(
+            (s for s in streams if s is not best and not s.get("forced")),
+            key=lambda s: (rank.get(code_of(s.get("language", "")), 99),
+                           bool(s.get("sdh")))):
+        code = code_of(stream.get("language", ""))
+        if code in seen or code not in rank or len(picked) >= REFS_MAX:
+            continue
+        seen.add(code)
+        picked.append((code, stream))
+    sdh = None
+    if not best.get("sdh"):
+        sdh = next((s for s in streams if s is not best and s.get("sdh")
+                    and code_of(s.get("language", "")) == main), None)
+    if not picked and sdh is None:
+        return []
+    folder = refs_dir(srt_path)
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    jobs = [(f"{code}.srt", stream) for code, stream in picked]
+    if sdh is not None:
+        jobs.append(("sdh.tmp.srt", sdh))
+    command = ["ffmpeg", "-nostdin", "-y", "-i", str(source)]
+    for name, stream in jobs:
+        command += ["-map", f"0:s:{stream['index']}", "-c:s", "srt",
+                    str(folder / name)]
+    from . import media
+    try:
+        await media._run(command, nice=False, timeout=600)
+    except Exception as exc:  # noqa: BLE001 — בלי גרסאות התרגום עדיין רץ
+        log.warning("שליפת רצועות הכתוביות הנוספות נכשלה (%s)", exc)
+        shutil.rmtree(folder, ignore_errors=True)
+        return []
+    got = []
+    for name, _ in jobs:
+        path = folder / name
+        try:
+            ok = path.is_file() and len(srt.parse(srt.read_subtitle(path))) >= 30
+        except Exception:  # noqa: BLE001
+            ok = False
+        if name == "sdh.tmp.srt":
+            if ok and _write_who(path, folder / "who.srt"):
+                got.append("who")
+            path.unlink(missing_ok=True)
+        elif ok:
+            got.append(path.stem)
+        else:
+            path.unlink(missing_ok=True)
+    log.info("רצועות כתוביות נוספות מהקובץ: %s", ", ".join(got) or "אין")
+    return got

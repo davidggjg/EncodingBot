@@ -930,7 +930,8 @@ async def _unpack_bundle(chat_id, found: Path, target: Path) -> bool:
                            + localbot.code(str(exc)))
         raise
     main = summary.pop("*")
-    extra = [multisub.NAMES.get(c, c) for c in summary if c != main]
+    extra = ["שמות דוברים מ-SDH" if c == "who" else multisub.NAMES.get(c, c)
+             for c in summary if c != main]
     await localbot.say(
         chat_id,
         f"📦 ZIP: מתרגם מ<b>{multisub.NAMES.get(main, main)}</b> "
@@ -1036,7 +1037,8 @@ async def _from_embedded(chat_id, source: Path, work: Path, screen,
     if not config.EMBEDDED_SUBS:
         return False
     try:
-        best = media.best_subtitle(await media.subtitle_streams(source))
+        streams = await media.subtitle_streams(source)
+        best = media.best_subtitle(streams)
         if best is None:
             return False
         given = await media.extract_subtitle(
@@ -1050,6 +1052,15 @@ async def _from_embedded(chat_id, source: Path, work: Path, screen,
         log.info("רצועת הכתוביות שבקובץ קצרה מדי (%d) — מתמלל", len(cues))
         return False
     hebrew = best["language"][:2] in ("he", "iw")
+    refs: list[str] = []
+    if not hebrew and len(streams) > 1:
+        # שאר הרצועות שבקובץ — גרסאות לאותו תרגום, בעיקר בשביל זכר ונקבה.
+        # בלי ZIP מהמשתמש: MKV של סרט נושא לרוב עשרות רצועות
+        from . import multisub
+        try:
+            refs = await multisub.from_streams(source, streams, best, given)
+        except Exception as exc:  # noqa: BLE001 — בלי גרסאות התרגום עדיין רץ
+            log.warning("גרסאות מהרצועות הנוספות נכשלו (%s)", exc)
     log.info("נמצאו כתוביות בתוך הקובץ: %s, %d שורות%s", best["name"],
              len(cues), " (SDH)" if best["sdh"] else "")
     await screen.show(
@@ -1058,13 +1069,22 @@ async def _from_embedded(chat_id, source: Path, work: Path, screen,
         + ("הן כבר בעברית — ממשיך איתן כמו שהן."
            if hebrew else
            "מתרגם אותן לעברית במקום לתמלל: הטקסט והתזמון שלהן "
-           "מדויקים יותר מכל תמלול."), force=True)
+           "מדויקים יותר מכל תמלול.")
+        + (f"\n🌍 נעזר גם ב-{len(refs)} רצועות נוספות מהקובץ "
+           f"({_refs_names(refs)}) לזכר ונקבה." if refs else ""),
+        force=True)
     if hebrew:
         _translating.discard(int(chat_id))
     else:
         _translating.add(int(chat_id))
     await _after_subtitle(chat_id, source, given, work, track)
     return True
+
+
+def _refs_names(refs: list[str]) -> str:
+    from . import multisub
+    return ", ".join("שמות דוברים" if code == "who"
+                     else multisub.NAMES.get(code, code) for code in refs)
 
 
 async def _make_subtitles(chat_id, source: Path, work: Path, screen,

@@ -293,6 +293,10 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
             await on_progress(text)
 
     cues = srt.parse(srt.read_subtitle(srt_path))
+    # שמות הדוברים שכתוביות SDH מציינות ("[mom] ...") — נשמרים לפני הניקוי,
+    # שמוחק אותם: זה המידע הכי ישיר על מגדר הדובר
+    from . import multisub
+    tags = {id(cue): multisub.speaker_tag(cue.text or "") for cue in cues}
     if cues and config.SDH_STRIP:
         cleaned = srt.strip_sdh(cues)
         if cleaned:
@@ -306,8 +310,11 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
     segments = [Segment(index=i, start=cue.start, end=cue.end,
                         text=" ".join((cue.text or "").split()))
                 for i, cue in enumerate(cues)]
-    # גרסאות בשפות אחרות, אם המשתמש שלח ZIP — מוצמדות לכל שורה לפי זמן
-    from . import multisub
+    for segment, cue in zip(segments, cues):
+        if tags.get(id(cue)):
+            segment.refs["who"] = tags[id(cue)]
+    # גרסאות בשפות אחרות (ZIP, או רצועות נוספות בתוך הקובץ) — מוצמדות
+    # לכל שורה לפי זמן
     multisub.attach(segments, srt_path)
 
     # סריקת האודיו — רק לדוברים. כשל כאן אינו מפיל את העבודה: בלי
