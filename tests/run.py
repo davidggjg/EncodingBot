@@ -5887,6 +5887,50 @@ def _():
     assert "series_note" in inspect.getsource(hebrew.build_hebrew)
 
 
+@check("טיקטוק דרך פרוקסי מתנדנד: 403 חולף מקבל עוד סבב אחרי הפסקה, 404 לא")
+def _():
+    import tempfile
+    from zovexsub import fetch
+    calls = []
+
+    async def ladder(url, work, on_progress=None, fmt=""):
+        calls.append(url)
+        if len(calls) < 2:
+            raise fetch.FetchError("האתר חוסם את הבקשה (403), גם דרך הפרוקסי")
+        return work / "source.mp4"
+
+    saved = (fetch._ytdlp_ladder, fetch.PROXY_PAUSE, config.FETCH_PROXY,
+             config.FETCH_PROXY_HOSTS)
+    fetch._ytdlp_ladder, fetch.PROXY_PAUSE = ladder, 0
+    config.FETCH_PROXY, config.FETCH_PROXY_HOSTS = "socks5://127.0.0.1:1", ["tiktok.com"]
+    try:
+        w = Path(tempfile.mkdtemp())
+        got = asyncio.run(fetch._ytdlp("https://vt.tiktok.com/x/", w))
+        assert got.name == "source.mp4" and len(calls) == 2
+        calls.clear()
+
+        async def gone(url, work, on_progress=None, fmt=""):
+            calls.append(url)
+            raise fetch.FetchError("HTTP Error 404: Not Found")
+        fetch._ytdlp_ladder = gone
+        try:
+            asyncio.run(fetch._ytdlp("https://vt.tiktok.com/x/", w))
+            raise AssertionError("404 עבר")
+        except fetch.FetchError:
+            pass
+        assert len(calls) == 1                    # 404 אינו נדנוד — אין סבב נוסף
+        calls.clear()
+        fetch._ytdlp_ladder = ladder
+        calls.append("x")                         # כאילו כבר נכשל פעם
+        try:
+            asyncio.run(fetch._ytdlp("https://example.com/v.mp4", w))
+        except fetch.FetchError:
+            pass
+    finally:
+        (fetch._ytdlp_ladder, fetch.PROXY_PAUSE, config.FETCH_PROXY,
+         config.FETCH_PROXY_HOSTS) = saved
+
+
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")
 def _():
     import json as _json

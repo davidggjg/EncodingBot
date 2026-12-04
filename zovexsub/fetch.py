@@ -713,8 +713,45 @@ def _note_success() -> None:
     _blocked_until = 0.0
 
 
+# כמה סבבים נוספים לקישור שעובר בפרוקסי, ובאיזה מרווח. נמדד אצל המשתמש
+# (4/12): טיקטוק דרך WARP נכשל ב-403 ו-"Connection refused", ואותו קישור
+# בדיוק ירד דקות אחר כך בלי שום שינוי — הפרוקסי החינמי פשוט מתנדנד
+PROXY_ROUNDS = 2
+PROXY_PAUSE = 20.0
+
+
+def _flaky(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in ("403", "forbidden", "connection refused",
+                                  "timed out", "connection reset",
+                                  "giving up after"))
+
+
 async def _ytdlp(url: str, work: Path, on_progress=None,
                  fmt: str = "") -> Path:
+    """כמו _ytdlp_ladder, ובקישור שעובר בפרוקסי — עוד סבב אחרי הפסקה."""
+    rounds = 1 + (PROXY_ROUNDS if proxied(url) else 0)
+    for turn in range(rounds):
+        try:
+            return await _ytdlp_ladder(url, work, on_progress, fmt)
+        except FetchError as exc:
+            if turn == rounds - 1 or not _flaky(str(exc)):
+                raise
+            log.warning("הורדה דרך הפרוקסי נכשלה (%s) — ניסיון נוסף בעוד "
+                        "%.0f שניות", str(exc)[:80], PROXY_PAUSE)
+            for leftover in work.glob("source.*"):
+                leftover.unlink(missing_ok=True)
+            if on_progress:
+                try:
+                    await on_progress(0, 0, 0.0, "🔁 הפרוקסי התנדנד — מנסה שוב…")
+                except Exception:  # noqa: BLE001
+                    pass
+            await asyncio.sleep(PROXY_PAUSE)
+    raise FetchError("ההורדה נכשלה")
+
+
+async def _ytdlp_ladder(url: str, work: Path, on_progress=None,
+                        fmt: str = "") -> Path:
     """מוריד, ואחרי 403 מנסה שוב עם כותרות אחרות. ראו HEADER_LADDER."""
     ladder = ("origin",) if _is_youtube(url) else HEADER_LADDER
     for step, mode in enumerate(ladder):
