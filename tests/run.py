@@ -412,7 +412,7 @@ def _speed_choice():
     sent = {data.split(":", 1)[1] for row in keys for _, data in row}
     assert sent == {"מהיר", "איכותי"}, sent
 
-    body = inspect.getsource(botjob._burn)
+    body = inspect.getsource(botjob._burn_now)
     for value in sent:
         assert f'"{value}"' in body, f"{value} לא ממופה לפרופיל"
     assert "profile=profile" in body, "הבחירה לא מועברת ל-media.burn"
@@ -613,7 +613,7 @@ def _upload_heartbeat():
 
     from zovexsub import botjob
 
-    body = inspect.getsource(botjob._burn)
+    body = inspect.getsource(botjob._burn_now)
     assert "שולח {megabytes:.0f}MB" in body, "הגודל אינו מוצג"
     assert body.count("async def beat") == 1, "אין דופק בשליחה"
     assert "pulse.cancel()" in body, "הדופק אינו נעצר"
@@ -1283,7 +1283,7 @@ def _large_output_relay():
 
     assert hasattr(botjob, "_relay_video"), "אין מסירה דרך האחסון"
 
-    burn = inspect.getsource(botjob._burn)
+    burn = inspect.getsource(botjob._burn_now)
     assert "localbot.MAX_BYTES" in burn, "אינו בודק את תקרת הבוט"
     assert "_relay_video" in burn, "אינו עובר לאחסון מעל התקרה"
     # והקטנים ממשיכים בדרך הזולה, דרך השרת המקומי
@@ -1560,9 +1560,9 @@ def _custom_cover():
     assert config.THUMB_BYTES < 200_000, "מעל התקרה של טלגרם"
 
     # התמונה שהתקבלה גוברת על הפריים מהסרטון, ואינה זולגת לעבודה הבאה
-    burn = inspect.getsource(botjob._burn)
-    assert "_cover.pop(" in burn, "אינו משתמש בתמונה שהתקבלה"
-    assert burn.index("_cover.pop(") < burn.index("media.poster("), \
+    burn = inspect.getsource(botjob._burn_now)
+    assert "_cover.pop(" in inspect.getsource(botjob._burn), "אינו משתמש בתמונה שהתקבלה"
+    assert burn.index("chosen_poster") < burn.index("media.poster("), \
         "הפריים גובר על התמונה"
     assert "_cover_wait.discard" in burn, "ההמתנה אינה מתנקה"
 
@@ -1908,7 +1908,7 @@ def _upload_via_account():
     import inspect
     from zovexsub import botjob
 
-    body = inspect.getsource(botjob._burn)
+    body = inspect.getsource(botjob._burn_now)
     # מסלול אחד לכל הגדלים: שני מסלולים לאותה פעולה הם שני מקומות
     # שבהם משהו יכול להישבר, וזה בדיוק מה שקרה
     assert "config.UPLOAD_VIA_ACCOUNT or big" in body, \
@@ -2086,7 +2086,7 @@ def _upload_progress_not_clobbered():
     import inspect
     from zovexsub import botjob
 
-    body = inspect.getsource(botjob._burn)
+    body = inspect.getsource(botjob._burn_now)
     # הדופק נוצר רק במסלול הבוט. במסלול החשבון יש בייטים אמיתיים,
     # והדופק דרס אותם כל כמה שניות בהודעה כללית — שגם אינה נכונה,
     # כי "דרך השרת המקומי" נאמר בזמן שהמסירה עוברת בחשבון
@@ -3136,7 +3136,7 @@ def _drive_skips_quality_and_burn_eta():
 
     # הצריבה עוברת דרך מנוע ההתקדמות המשותף ולא בונה טקסט ביד,
     # ולכן היא מקבלת שעון וזמן משוער כמו שאר השלבים
-    burn = inspect.getsource(botjob._burn)
+    burn = inspect.getsource(botjob._burn_now)
     assert "prog.Stage(" in burn, "הצריבה עוד כותבת טקסט ישירות"
     assert 'f"🔥 צורב · {fraction' not in burn, "הטקסט הידני נשאר"
 
@@ -5929,6 +5929,61 @@ def _():
     finally:
         (fetch._ytdlp_ladder, fetch.PROXY_PAUSE, config.FETCH_PROXY,
          config.FETCH_PROXY_HOSTS) = saved
+
+
+@check("תור צריבה: סרטים נצרבים אחד אחרי השני, כל אחד עם התמונה שלו, ותור מלא נעצר ב-10")
+def _():
+    import tempfile
+    from types import SimpleNamespace
+    from zovexsub import botjob
+    order, said = [], []
+
+    async def say(chat, text, **k):
+        said.append(text)
+        return {"message_id": 1}
+
+    async def fake_now(chat_id, source, srt_path, work, choice, poster=None, full=None):
+        order.append(("start", source.name, poster.name if poster else None))
+        await asyncio.sleep(0.05)
+        order.append(("end", source.name))
+
+    d = Path(tempfile.mkdtemp())
+    saved = (botjob.localbot.say, botjob._burn_now, botjob._gate, config.BOT_BURN_JOBS)
+    botjob.localbot.say, botjob._burn_now, botjob._gate = say, fake_now, None
+    config.BOT_BURN_JOBS = 1
+    try:
+        async def scenario():
+            jobs = []
+            for n in range(3):
+                pic = d / f"c{n}" / "thumb.jpg"
+                pic.parent.mkdir()
+                pic.write_bytes(b"x")
+                botjob._cover[7] = pic             # התמונה של הסרט הזה
+                jobs.append(asyncio.create_task(botjob._burn(
+                    7, d / f"movie{n}.mkv", d / "s.srt", d, SimpleNamespace())))
+                await asyncio.sleep(0)             # הנעילה קורית מיד
+            await asyncio.gather(*jobs)
+        asyncio.run(scenario())
+    finally:
+        botjob.localbot.say, botjob._burn_now, botjob._gate, config.BOT_BURN_JOBS = saved
+    starts = [o for o in order if o[0] == "start"]
+    # לפי הסדר, אחת בכל פעם, וכל סרט עם התמונה שנשלחה איתו
+    assert [o[1] for o in order] == ["movie0.mkv", "movie0.mkv", "movie1.mkv",
+                                     "movie1.mkv", "movie2.mkv", "movie2.mkv"], order
+    assert all(o[2] == "thumb.jpg" for o in starts)
+    assert sum("בתור לצריבה" in t_ for t_ in said) == 2
+    # סרט חדש לפני שהקודם קיבל את הכתוביות — נעצר עם הסבר, לא מתערבב
+    botjob._waiting[8] = None
+    said.clear()
+    botjob.localbot.say = say
+    try:
+        asyncio.run(botjob.run(SimpleNamespace(chat_id=8)))
+        assert said and "קובץ הכתוביות" in said[0]
+        botjob._forget_inputs(8)
+        assert botjob._pending_input(8) == ""
+    finally:
+        botjob.localbot.say = saved[0]
+    assert config.BOT_QUEUE_MAX == 10 and "BOT_QUEUE_MAX" in inspect.getsource(botjob.run)
 
 
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")

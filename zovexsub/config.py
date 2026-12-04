@@ -431,6 +431,10 @@ def burn_chunks(duration: float) -> int:
 BURN_PARALLEL_MIN_MINUTES = _int("BURN_PARALLEL_MIN_MINUTES", 3)
 # כמה צריבות מותר להריץ בו-זמנית. מעבר לזה נכנסים לתור
 BURN_JOBS = _int("BURN_JOBS", 2)
+# בוט: כמה צריבות רצות בבת אחת (השאר מחכות בתור לפי הסדר), וכמה עבודות
+# אפשר לשלוח לפני שהתור מלא
+BOT_BURN_JOBS = _int("BOT_BURN_JOBS", 1)
+BOT_QUEUE_MAX = _int("BOT_QUEUE_MAX", 10)
 # הקצאת־יתר: פי כמה תהליכים מהחוטים שהמכונה יכולה להריץ.
 # לכל תהליך ffmpeg יש שלבים טוריים שבהם החוטים שלו עומדים — libass
 # מרנדר בחוט אחד, וכך גם פתיחת הקובץ, החיפוש והמיזוג. ברגעים האלה

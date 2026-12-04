@@ -138,6 +138,7 @@ async def stop(chat_id) -> None:
     tasks = _live(int(chat_id))
     _jobs.pop(int(chat_id), None)
     _publish()
+    _forget_inputs(int(chat_id))
     if not tasks:
         await localbot.say(chat_id, "אין עבודה פעילה לעצור.")
         return
@@ -546,6 +547,17 @@ async def _fetch(chat_id, file_id: str, name: str, work: Path,
 async def run(choice) -> None:
     """מריץ עבודה שהתחילה בלחיצה על כפתור."""
     chat_id = choice.chat_id
+    missing = _pending_input(int(chat_id))
+    if missing:
+        await localbot.say(
+            chat_id, f"✋ הסרט הקודם עוד מחכה ל<b>{missing}</b> שלו.\n"
+                     f"שלח קודם את {missing}, ואחר כך שלח שוב את הסרט הזה.")
+        return
+    if len(_live(int(chat_id))) >= config.BOT_QUEUE_MAX:
+        await localbot.say(
+            chat_id, f"✋ יש כבר {config.BOT_QUEUE_MAX} עבודות בתור. "
+                     "שלח את הסרט הזה כשאחת מהן תסתיים.")
+        return
     work = config.WORK_DIR / uuid.uuid4().hex[:10]
     work.mkdir(parents=True, exist_ok=True)
     note = await localbot.say(chat_id, "📥 קורא את הסרטון…")
@@ -574,6 +586,7 @@ async def run(choice) -> None:
         _cover_wait.add(int(chat_id))
     if choice.cover == "כן":
         _cover_wait.add(int(chat_id))
+        _cover_need.add(int(chat_id))
         await localbot.say(
             chat_id,
             "🖼️ <b>שלב 1 מתוך 2</b> — שלח עכשיו את התמונה לתצוגה "
@@ -696,14 +709,23 @@ async def run(choice) -> None:
         # כפתור עצור. מנקים את תיקיית העבודה ומודיעים, ואז נותנים
         # לביטול להמשיך — תהליך שמתעלם מביטול הוא תהליך שלא נעצר
         log.warning("העבודה בוטלה על ידי המשתמש")
+        _forget_inputs(int(chat_id))
         pipeline.cleanup(work)
         raise
     except Exception as exc:  # noqa: BLE001 — מדווחים ולא מפילים את הבוט
         log.exception("עבודת הבוט נכשלה")
         await screen.show(f"❌ {exc}", force=True)
+        _forget_inputs(int(chat_id))
         pipeline.cleanup(work)
     finally:
         release(chat_id)
+
+
+def _forget_inputs(chat: int) -> None:
+    """עבודה שנפלה לא משאירה את הצ'אט נעול בהמתנה לכתוביות או לתמונה."""
+    _waiting.pop(chat, None)
+    _cover_need.discard(chat)
+    _cover_wait.discard(chat)
 
 
 # החלפת שמע: הצ'אט ממתין לקובץ שמע, והקובץ עצמו כשהגיע. מקום נרשם
@@ -892,12 +914,14 @@ async def take_cover(chat_id, file_id: str) -> None:
         await localbot.say(chat_id, "התמונה לא התאימה לתצוגה מקדימה. "
                                     "נמשיך עם פריים מהסרטון.")
         _cover_wait.discard(chat)
+        _cover_need.discard(chat)
         return
 
     _cover[chat] = ready
     if full is not None and full.exists():
         _cover_full[chat] = full
     _cover_wait.discard(chat)
+    _cover_need.discard(chat)
     log.info("תצוגה מקדימה התקבלה לצ'אט %s (%dKB מוקטנת%s)",
              chat, ready.stat().st_size // 1024,
              f", מקור {full.stat().st_size // 1024}KB"
@@ -1265,8 +1289,72 @@ async def _offer_burn(chat_id, source: Path, srt_path: Path, work: Path,
     await botmenu.offer(chat_id, chosen)
 
 
+# תור צריבה: כמה סרטים נשלחים אחד אחרי השני (עד BOT_QUEUE_MAX), כל אחד
+# עם הפרטים שלו, והם נצרבים לפי הסדר — BOT_BURN_JOBS בכל פעם. קודם כל
+# צריבה רצה מיד, כך שעשרה סרטים היו עשר צריבות במקביל על אותו מעבד
+_gate: asyncio.Semaphore | None = None
+_burns_waiting = 0
+# צ'אט שעבודה בו עדיין מחכה לתמונה חובה. ראו _pending_input
+_cover_need: set[int] = set()
+
+
+def _burn_gate() -> asyncio.Semaphore:
+    global _gate
+    if _gate is None:
+        _gate = asyncio.Semaphore(max(1, config.BOT_BURN_JOBS))
+    return _gate
+
+
+def _pending_input(chat: int) -> str:
+    """מה עבודה קודמת עוד מחכה לקבל מהמשתמש. ריק = כלום.
+
+    סרט חדש לפני שהקודם קיבל את הכתוביות או התמונה שלו היה מערבב
+    ביניהם: התמונה או הכתוביות היו נתפסות בעבודה הלא נכונה"""
+    if chat in _waiting and chat not in _given:
+        return "קובץ הכתוביות"
+    if chat in _cover_need:
+        return "התמונה"
+    return ""
+
+
 async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
                 choice) -> None:
+    """צריבה דרך התור. התמונה ננעלת לעבודה הזאת כבר עכשיו, לפני ההמתנה:
+    אחרת התמונה של הסרט הבא, שנשלחת בזמן שזה מחכה, הייתה נתפסת כאן"""
+    global _burns_waiting
+    chat = int(chat_id)
+    poster = _cover.pop(chat, None)
+    full_cover = _cover_full.pop(chat, None)
+    gate = _burn_gate()
+    if gate.locked():
+        _burns_waiting += 1
+        claim(chat_id)
+        try:
+            await localbot.say(
+                chat_id, f"⏳ <b>בתור לצריבה</b> · מקום {_burns_waiting}\n"
+                         "יתחיל לבד כשהצריבה שלפניו תסתיים — אפשר לשלוח "
+                         "את הסרט הבא.")
+            await gate.acquire()
+        except asyncio.CancelledError:
+            if poster is not None:
+                shutil.rmtree(poster.parent, ignore_errors=True)
+            pipeline.cleanup(work)
+            raise
+        finally:
+            _burns_waiting -= 1
+            release(chat_id)
+    else:
+        await gate.acquire()
+    try:
+        await _burn_now(chat_id, source, srt_path, work, choice,
+                        poster, full_cover)
+    finally:
+        gate.release()
+
+
+async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
+                    choice, chosen_poster: Path | None = None,
+                    chosen_full: Path | None = None) -> None:
     note = await localbot.say(chat_id, "🔥 צורב…")
     screen = Screen(chat_id, note.get("message_id", 0),
                     buttons=botmenu.stop_keys(chat_id))
@@ -1343,8 +1431,7 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
         pulse = None
         try:
             # תמונה שהמשתמש שלח גוברת על פריים מהסרטון
-            poster = _cover.pop(int(chat_id), None)
-            full_cover = _cover_full.pop(int(chat_id), None)
+            poster, full_cover = chosen_poster, chosen_full
             if poster is not None and poster.exists():
                 log.info("תצוגה מקדימה: תמונה שהמשתמש שלח")
             else:
@@ -1389,11 +1476,12 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
         await screen.show(f"❌ {exc}", force=True)
     finally:
         release(chat_id)
-        # ניקוי, אחרת תמונה שנשארה תזלוג לעבודה הבאה באותו צ'אט
-        _cover_wait.discard(int(chat_id))
-        stale = _cover.pop(int(chat_id), None)
-        if stale is not None:
-            shutil.rmtree(stale.parent, ignore_errors=True)
+        # רק התמונה של העבודה הזאת. התמונה של הסרט הבא בתור, אם כבר
+        # נשלחה, שייכת לו — קודם היא נמחקה כאן
+        if chosen_poster is not None:
+            shutil.rmtree(chosen_poster.parent, ignore_errors=True)
+        if not _live(int(chat_id)):
+            _cover_wait.discard(int(chat_id))
         pipeline.cleanup(work)
 
 
