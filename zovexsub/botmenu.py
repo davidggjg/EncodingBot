@@ -253,6 +253,8 @@ on_wanting_audio = None
 on_live_cover = None
 # /sendfile נתיב — העלאת קובץ מוכן מהשרת (למנהל)
 on_sendfile = None
+# /cut נתיב טווחים — חיתוך פרסומות בלי קידוד (למנהל)
+on_cut = None
 
 RECORD_HELP = ("🔴 <b>הורדת שידור חי בתזמון</b>\n\n"
                "<code>/record קישור תאריך שעה דקות</code>\n"
@@ -732,11 +734,17 @@ async def _owner_command(message: dict) -> bool:
     name = parts[0].split("@", 1)[0].lower()
     target = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 0
 
+    if name == "/cut":
+        rest = text.split(None, 1)[1] if len(parts) > 1 else ""
+        if on_cut is not None:
+            asyncio.create_task(on_cut(chat, rest))
+        return True
     if name == "/sendfile":
         where = text.split(None, 1)[1] if len(parts) > 1 else ""
         if not where:
             await localbot.say(chat, "שימוש: <code>/sendfile /נתיב/לקובץ.mp4</code>\n"
-                                     "פוסטר: תמונה בשם cover.jpg באותה תיקייה.")
+                                     "פוסטר: תמונה בשם cover.jpg באותה תיקייה.\n"
+                                     "כיתוב משלך: <code>/sendfile נתיב | הכיתוב</code>")
             return True
         if on_sendfile is not None:
             asyncio.create_task(on_sendfile(chat, where))

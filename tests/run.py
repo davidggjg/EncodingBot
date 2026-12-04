@@ -5779,6 +5779,69 @@ def _():
     assert "_grab_any" in src and "_join_parts" in src
 
 
+@check("/cut: טווחי פרסומות נחתכים בלי קידוד, הקרדיט חוזר כשהפתיחה נחתכה, כיתוב נכון")
+def _():
+    import tempfile
+    from zovexsub import botjob, botmenu
+    assert botjob.parse_clock("1:36:23") == 5783 and botjob.parse_clock("27:19") == 1639
+    assert botjob.parse_clock("סוף") == float("inf")
+    path, cuts, cap = botjob.parse_cut(
+        "/opt/x/kan 11.mp4 0:00-1:00 27:19-30:19 49:06-52:26 1:36:23-סוף | כאן 11")
+    assert path == "/opt/x/kan 11.mp4" and cap == "כאן 11" and len(cuts) == 4
+    keep = botjob.keep_ranges(cuts, 6244)
+    assert keep == [(60, 1639), (1819, 2946), (3146, 5783)], keep
+    assert botjob.keep_ranges([(10, 20), (15, 30)], 60) == [(0, 10), (30, 60)]
+    for bad in ("/x.mp4", "/x.mp4 5:00-4:00", "0:00-1:00"):
+        try:
+            botjob.parse_cut(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    assert botjob.default_caption(Path("/a/source.he.mp4")).startswith("🔥")
+    assert botjob.default_caption(Path("/a/kan11-clean.mp4")) == "🎬"
+    # חיתוך אמיתי: 12 שניות, מוציאים 0-2 ו-6-8 → נשארות 8 שניות
+    d = Path(tempfile.mkdtemp())
+    src = d / "live.mp4"
+    media_run = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                 "testsrc=size=320x240:rate=25", "-f", "lavfi", "-i", "sine=f=440",
+                 "-t", "12", "-c:v", "libx264", "-g", "25", "-c:a", "aac", "-shortest", str(src)]
+    import subprocess
+    subprocess.run(media_run, check=True)
+    said, sent = [], []
+
+    async def say(chat, text, **k):
+        said.append(text)
+        return {"message_id": 1}
+
+    async def send(chat, raw):
+        sent.append(raw)
+
+    class Quiet:
+        def __init__(self, *a):
+            pass
+
+        async def show(self, text, **k):
+            said.append(text)
+
+    saved = (botjob.localbot.say, botjob.send_file, botjob.Screen, config.CREDIT_TEXT)
+    botjob.localbot.say, botjob.send_file, botjob.Screen = say, send, Quiet
+    config.CREDIT_TEXT = ""
+    try:
+        asyncio.run(botjob.cut_file(5, f"{src} 0:00-0:02 0:06-0:08 | בדיקה"))
+    finally:
+        botjob.localbot.say, botjob.send_file, botjob.Screen, config.CREDIT_TEXT = saved
+    out = d / "live.cut.mp4"
+    assert out.is_file(), said
+    import json as _json
+    length = float(_json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(out)],
+        capture_output=True, text=True).stdout)["format"]["duration"])
+    assert 7.0 < length < 9.5, length
+    assert sent == [f"{out} | בדיקה"], sent
+    assert src.is_file()                              # המקור לא נוגע
+    assert '"/cut"' in inspect.getsource(botmenu._owner_command)
+
+
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")
 def _():
     import json as _json

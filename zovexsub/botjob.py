@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -1435,12 +1436,21 @@ async def _deliver_raw(chat_id, source: Path, work: Path, screen,
     await screen.show("✅ הועלה", force=True)
 
 
+def default_caption(path: Path) -> str:
+    """כתוביות צרובות רק לקובץ עברי צרוב; שידור או קובץ אחר — בלי הטענה."""
+    name = path.name.lower()
+    if ".he." in name or "burn" in str(path).lower() or "צרוב" in name:
+        return "🔥 וידאו עם כתוביות צרובות"
+    return "🎬"
+
+
 async def send_file(chat_id, raw_path: str) -> None:
-    """/sendfile נתיב — מעלה קובץ מוכן מהשרת, למנהל בלבד.
+    """/sendfile נתיב [| כיתוב] — מעלה קובץ מוכן מהשרת, למנהל בלבד.
 
     בודק שהאורך תקין ומתקן בלי קידוד אם לא, ומעלה עם פוסטר: תמונה בשם
     cover/poster/full באותה תיקייה, אחרת פריים מהסרטון
     """
+    raw_path, _, wanted = raw_path.partition("|")
     path = Path(raw_path.strip().strip("'\"")).expanduser()
     if not path.is_file():
         await localbot.say(chat_id, "❌ לא נמצא קובץ:\n" + localbot.code(str(path)))
@@ -1473,7 +1483,7 @@ async def send_file(chat_id, raw_path: str) -> None:
         size_gb = path.stat().st_size / 1024 ** 3
         await screen.show(f"📤 מעלה {size_gb:.2f}GB"
                           + (" עם הפוסטר שלך" if full_cover else ""), force=True)
-        caption = "🔥 וידאו עם כתוביות צרובות"
+        caption = wanted.strip() or default_caption(path)
         relayed = await _relay_video(chat_id, path, info, stream, poster,
                                      screen, full_cover=full_cover,
                                      caption=caption)
@@ -1497,6 +1507,127 @@ async def send_file(chat_id, raw_path: str) -> None:
         release(chat_id)
         # רק תיקיית העבודה הזמנית. הקובץ עצמו והתיקון נשארים בשרת
         shutil.rmtree(work, ignore_errors=True)
+
+
+_CLOCK = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})(?:\.(\d+))?$")
+
+
+def parse_clock(text: str) -> float:
+    """1:36:23 / 27:19 / 27:19.5 → שניות. "סוף"/"end" → אינסוף."""
+    text = text.strip()
+    if text in ("סוף", "end", "הסוף"):
+        return float("inf")
+    found = _CLOCK.match(text)
+    if not found:
+        raise ValueError(f"לא הבנתי את הזמן: {text}")
+    h, m, sec, frac = found.groups()
+    return (int(h or 0) * 3600 + int(m) * 60 + int(sec)
+            + (float("0." + frac) if frac else 0.0))
+
+
+def keep_ranges(cuts: list[tuple[float, float]], total: float
+                ) -> list[tuple[float, float]]:
+    """הטווחים שנשארים אחרי הוצאת הטווחים שנחתכים (ממוינים וממוזגים)."""
+    keep, at = [], 0.0
+    for start, end in sorted((max(0.0, a), min(total, b)) for a, b in cuts):
+        if end <= start:
+            continue
+        if start > at + 0.05:
+            keep.append((at, start))
+        at = max(at, end)
+    if total - at > 0.05:
+        keep.append((at, total))
+    return keep
+
+
+def parse_cut(text: str) -> tuple[str, list[tuple[float, float]], str]:
+    """'/cut נתיב 0:00-1:00 27:19-30:19 1:36:23-סוף | כיתוב' → (נתיב, טווחים, כיתוב)."""
+    body, _, caption = text.partition("|")
+    words = body.split()
+    ranges, path_words = [], []
+    for word in words:
+        if "-" in word and _CLOCK.match(word.split("-", 1)[0].strip() or "x"):
+            a, b = word.split("-", 1)
+            start, end = parse_clock(a), parse_clock(b)
+            if end <= start:
+                raise ValueError(f"טווח הפוך: {word}")
+            ranges.append((start, end))
+        elif not ranges:
+            path_words.append(word)
+        else:
+            raise ValueError(f"לא הבנתי: {word}")
+    if not path_words or not ranges:
+        raise ValueError("צריך נתיב ולפחות טווח אחד")
+    return " ".join(path_words), ranges, caption.strip()
+
+
+async def cut_file(chat_id, text: str) -> None:
+    """/cut — מוציא פרסומות וקטעים מיותרים בלי קידוד, ומעלה.
+
+    כל טווח שנכתב נחתך החוצה; השאר מחובר כמו שהוא. אם נחתכה הפתיחה
+    (ושם יושב הקרדיט), הקרדיט נוסף מחדש — רק הפתיחה מקודדת. התוצאה
+    נשמרת ליד המקור בשם ‎<שם>.cut.mp4‎, והמקור לא נוגע"""
+    try:
+        raw, cuts, caption = parse_cut(text)
+    except ValueError as exc:
+        await localbot.say(chat_id, f"❌ {localbot.escape(str(exc))}\n\n{CUT_HELP}")
+        return
+    src = Path(raw.strip("'\"")).expanduser()
+    if not src.is_file():
+        await localbot.say(chat_id, "❌ לא נמצא קובץ:\n" + localbot.code(str(src)))
+        return
+    note = await localbot.say(chat_id, f"✂️ חותך את {localbot.code(src.name)}…")
+    screen = Screen(chat_id, note.get("message_id", 0))
+    claim(chat_id)
+    work = config.WORK_DIR / f"cut-{uuid.uuid4().hex[:8]}"
+    work.mkdir(parents=True, exist_ok=True)
+    dst = src.with_name(src.stem + ".cut.mp4")
+    try:
+        info = await media.probe(src)
+        total = float(info.get("format", {}).get("duration", 0) or 0)
+        if total <= 0:
+            raise RuntimeError("לא הצלחתי לקרוא את אורך הקובץ")
+        keep = keep_ranges(cuts, total)
+        if not keep:
+            raise RuntimeError("הטווחים מכסים את כל הקובץ")
+        pieces = []
+        for n, (start, end) in enumerate(keep):
+            piece = work / f"s{n}.ts"
+            await media._run(["ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}",
+                              "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                              "-c", "copy", "-t", f"{end - start:.3f}",
+                              "-avoid_negative_ts", "make_zero", str(piece)])
+            pieces.append(piece)
+        joined = work / "joined.mkv"
+        await media._run(["ffmpeg", "-nostdin", "-y", "-i",
+                          "concat:" + "|".join(str(p) for p in pieces),
+                          "-map", "0", "-c", "copy", str(joined)])
+        if keep[0][0] > 0.05:
+            await screen.show("🎬 מוסיף את הקרדיט לפתיחה…", force=True)
+            sound = joined if await media.has_audio(joined) else None
+            await media.replace_audio(joined, sound, dst)
+        else:
+            await media._run(["ffmpeg", "-nostdin", "-y", "-i", str(joined),
+                              "-map", "0", "-c", "copy", "-movflags", "+faststart",
+                              str(dst)])
+        length = sum(b - a for a, b in keep)
+        await screen.show(f"✂️ נחתכו {len(cuts)} קטעים · נשארו {int(length // 60)}:{int(length % 60):02d}\n"
+                          + localbot.code(str(dst)), force=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("חיתוך נכשל")
+        await screen.show(f"❌ {localbot.escape(str(exc))}", force=True)
+        return
+    finally:
+        release(chat_id)
+        shutil.rmtree(work, ignore_errors=True)
+    await send_file(chat_id, str(dst) + (f" | {caption}" if caption else ""))
+
+
+CUT_HELP = ("שימוש: <code>/cut /נתיב/לקובץ.mp4 0:00-1:00 27:19-30:19 1:36:23-סוף</code>\n"
+            "כל טווח נחתך החוצה (פרסומות, פתיחה, סוף). אפשר להוסיף בסוף "
+            "<code>| כיתוב</code>. בלי קידוד — דקות ספורות, והמקור נשאר.")
 
 
 async def _relay_video(chat_id, dst: Path, info: dict, stream: dict,
@@ -1660,3 +1791,4 @@ def install() -> None:
     botmenu.on_live_cover = take_live_cover
     botmenu.on_wanting_audio = wanting_audio
     botmenu.on_sendfile = send_file
+    botmenu.on_cut = cut_file
