@@ -131,6 +131,15 @@ def ask_cover(chat, item_id: str) -> None:
 # ── ההורדה עצמה ────────────────────────────────────────────────
 async def _formats(url: str) -> tuple[str, str]:
     """(תבנית וידאו, תבנית שמע). שמע ריק = הווידאו כבר כולל שמע."""
+    video, audio, _, _ = await _streams(url)
+    return video, audio
+
+
+async def _streams(url: str) -> tuple[str, str, str, str]:
+    """(תבנית וידאו, תבנית שמע, כתובת הווידאו, כתובת השמע).
+
+    הכתובות הן רשימות ה-HLS עצמן, כפי ש-yt-dlp מצא אותן. בעזרתן אפשר
+    להוריד את החתיכות ישירות לפי הזמן שלהן (_grab_fragments)"""
     from . import fetch
     cmd = (fetch._command() + fetch._browser_args(url, _mode(url))
            + ["--no-config", "-4", "-J", "--no-playlist", url])
@@ -147,50 +156,260 @@ async def _formats(url: str) -> tuple[str, str]:
     if not video:
         video = [f for f in formats if f.get("vcodec") not in (None, "none")]
     if not video:
-        return "best", ""
+        return "best", "", "", ""
     best = max(video, key=lambda f: ((f.get("height") or 0),
                                      (f.get("tbr") or 0)))
+    vurl = best.get("url") or ""
     if best.get("acodec") not in (None, "none"):
-        return best["format_id"], ""
+        return best["format_id"], "", vurl, ""
     audio = [f for f in formats if f.get("vcodec") in (None, "none")
              and f.get("acodec") not in (None, "none")]
     if not audio:
-        return best["format_id"], ""
+        return best["format_id"], "", vurl, ""
     # שמע עברי קודם, אחרת הטוב ביותר
     audio.sort(key=lambda f: ((f.get("language") or "").startswith(("he", "iw")),
                               f.get("tbr") or 0), reverse=True)
-    return best["format_id"], audio[0]["format_id"]
+    return (best["format_id"], audio[0]["format_id"], vurl,
+            audio[0].get("url") or "")
 
 
 def _mode(url: str) -> str:
     return "kan" if "kan" in url.lower() or "redge" in url.lower() else "origin"
 
 
-async def _grab(url: str, fmt: str, out: Path, seconds: float) -> None:
-    """מוריד תבנית אחת מהשידור למשך seconds, ואז עוצר."""
+async def _grab(url: str, fmt: str, out: Path, seconds: float,
+                first: int = 0) -> None:
+    """מוריד תבנית אחת מהשידור למשך seconds, ואז עוצר.
+
+    yt-dlp עם ניסיונות חוזרים אינסופיים יכול להיתקע בלי לצאת: התהליך חי,
+    והקובץ פשוט מפסיק לגדול (כך אבדה חצי שעה בשידור של 4/12). לכן יש
+    שומר: אם הקובץ לא גדל STALL_SECONDS, התהליך נהרג ומופעל מחדש לקובץ
+    חלק חדש (rec-v.p1, rec-v.p2…). גם יציאה מוקדמת מפעילה מחדש.
+    החלקים מחוברים בסוף לפי הסדר (_join_parts)"""
+    deadline = time.monotonic() + seconds
+    part = first
+    while True:
+        left = deadline - time.monotonic()
+        if left < 5:
+            return
+        target = out if part == 0 else out.with_name(f"{out.name}.p{part}")
+        if part > first:
+            log.warning("ההורדה של %s מופעלת מחדש (חלק %d, נשארו %.0f דק׳)",
+                        fmt, part, left / 60)
+        began = time.monotonic()
+        await _grab_once(url, fmt, target, left)
+        part += 1
+        # יציאה מיידית שחוזרת (קישור שבור) לא תהפוך למאות הפעלות בשנייה
+        pause = 3 if time.monotonic() - began > 30 else 15
+        if deadline - time.monotonic() > pause + 5:
+            await asyncio.sleep(pause)
+
+
+def _written(target: Path) -> int:
+    # כל מה שמתחיל בשם הזה. חלקים קודמים כבר לא גדלים, ולכן רק הגדילה קובעת
+    return sum(p.stat().st_size for p in target.parent.glob(target.name + "*"))
+
+
+async def _grab_once(url: str, fmt: str, target: Path, seconds: float) -> None:
+    """הפעלה אחת של yt-dlp. חוזרת בתום הזמן, ביציאה, או כשהקובץ נתקע."""
     from . import fetch
     cmd = (fetch._command() + fetch._browser_args(url, _mode(url))
            + ["--no-config", "-4", "--no-part", "--hls-use-mpegts",
               "--retries", "infinite", "--fragment-retries", "infinite",
-              "-f", fmt, "-o", str(out), url])
+              "-f", fmt, "-o", str(target), url])
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+    began = time.monotonic()
+    size, grew = -1, time.monotonic()
     try:
-        await asyncio.wait_for(proc.wait(), timeout=seconds)
-        log.warning("ההורדה של %s נעצרה לפני הזמן (קוד %s)", fmt, proc.returncode)
-    except asyncio.TimeoutError:
+        while True:
+            left = seconds - (time.monotonic() - began)
+            if left <= 0:
+                break
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=min(10.0, left))
+                log.warning("ההורדה של %s יצאה לפני הזמן (קוד %s)",
+                            fmt, proc.returncode)
+                return
+            except asyncio.TimeoutError:
+                pass
+            now_size = _written(target)
+            if now_size != size:
+                size, grew = now_size, time.monotonic()
+            elif time.monotonic() - grew > config.RECORD_STALL_SECONDS:
+                log.warning("ההורדה של %s נתקעה על %.0fMB — מפעיל מחדש",
+                            fmt, size / 1024 ** 2)
+                break
         # SIGINT ולא SIGKILL: yt-dlp סוגר את הקובץ בצורה מסודרת
         try:
             os.killpg(proc.pid, signal.SIGINT)
         except ProcessLookupError:
             pass
         try:
-            await asyncio.wait_for(proc.wait(), timeout=60)
+            await asyncio.wait_for(proc.wait(), timeout=30)
         except asyncio.TimeoutError:
             fetch.kill_tree(proc)
     finally:
         fetch.kill_tree(proc)
+
+
+# ── הורדה לפי חתיכות (שרתי כאן / Redge) ─────────────────────────
+# בשרתי Redge כל חתיכה נקראת לפי זמן ההתחלה שלה (startTime=…, באלפיות),
+# והשרת שומר חתיכות של שעה ויותר אחורה, גם כשרשימת השידור עצמה מציגה
+# רק 12 שניות. לכן אפשר לבקש כל חתיכה ישירות לפי הזמן שלה: הורדה כזו
+# לא יכולה "לפספס" — אם הרשת נפלה לכמה דקות, החתיכות שפוספסו נמשכות
+# אחר כך מאותו שרת. כך שוחזר השידור של 4/12 במלואו, 1561 חתיכות בלי חסר.
+_START_TIME = re.compile(r"startTime=(\d+)")
+_RETRY_PAUSE = 2.0     # שניות בין ניסיונות על חתיכה, והולך וגדל
+
+
+def _fetch_text(url: str, timeout: float = 20) -> str:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _fetch_bytes(url: str, timeout: float = 30) -> bytes:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def timeline(playlist: str, base_url: str) -> dict | None:
+    """מתוך רשימת HLS: שעון החתיכות, או None אם הן לא נקראות לפי זמן.
+
+    מחזיר את זמן החתיכה הראשונה (startTime ובשעון אמיתי), את המרווח בין
+    חתיכות, ותבנית כתובת שאפשר להציב בה כל startTime"""
+    from urllib.parse import urljoin
+    lines = [l.strip() for l in playlist.splitlines() if l.strip()]
+    stamp = next((l.split(":", 1)[1] for l in lines
+                  if l.startswith("#EXT-X-PROGRAM-DATE-TIME:")), "")
+    frags = [l for l in lines if not l.startswith("#") and _START_TIME.search(l)]
+    if not stamp or not frags:
+        return None
+    try:
+        wall = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    first = int(_START_TIME.search(frags[0]).group(1))
+    if len(frags) > 1:
+        step = int(_START_TIME.search(frags[1]).group(1)) - first
+    else:
+        dur = next((l for l in lines if l.startswith("#EXTINF:")), "#EXTINF:4,")
+        step = int(float(dur[8:].split(",")[0] or 4) * 1000)
+    if step <= 0:
+        return None
+    return {"first": first, "wall": wall, "step": step,
+            "template": urljoin(base_url, frags[0])}
+
+
+def fragment_url(line: dict, stamp: int) -> str:
+    return _START_TIME.sub(f"startTime={stamp}", line["template"], count=1)
+
+
+async def _grab_fragments(playlist_url: str, out: Path, start_wall: float,
+                          end_wall: float) -> bool:
+    """מוריד כל חתיכה מ-start_wall עד end_wall לפי הזמן שלה, ברצף.
+
+    מחזיר False אם השרת לא תומך בזה (ואז עוברים ל-yt-dlp). חתיכה שלא
+    ירדה אחרי כמה ניסיונות נרשמת ביומן, וההורדה ממשיכה — עדיף שנייה
+    חסרה מסרט שנעצר"""
+    try:
+        line = timeline(await asyncio.to_thread(_fetch_text, playlist_url),
+                        playlist_url)
+    except Exception as exc:  # noqa: BLE001
+        log.info("רשימת השידור לא נקראה ישירות (%s) — yt-dlp", exc)
+        return False
+    if line is None:
+        return False
+    step = line["step"]
+
+    def at(wall: float) -> int:
+        stamp = line["first"] + int((wall - line["wall"]) * 1000)
+        return stamp - (stamp - line["first"]) % step
+
+    def wall_of(stamp: int) -> float:
+        return line["wall"] + (stamp - line["first"]) / 1000
+
+    stamp, last = at(start_wall), at(end_wall)
+    try:
+        await asyncio.to_thread(_fetch_bytes, fragment_url(line, stamp))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("החתיכה הראשונה לא ירדה (%s) — yt-dlp", exc)
+        return False
+    log.info("הורדה לפי חתיכות: %d חתיכות של %.0f שניות",
+             (last - stamp) // step + 1, step / 1000)
+    got = missed = streak = 0
+    with out.open("ab") as sink:
+        while stamp <= last:
+            ready = wall_of(stamp) + step / 1000 + 6
+            while time.time() < ready:
+                await asyncio.sleep(min(2.0, ready - time.time()))
+            data = b""
+            for attempt in range(8):
+                try:
+                    data = await asyncio.to_thread(
+                        _fetch_bytes, fragment_url(line, stamp))
+                    if data:
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                await asyncio.sleep(_RETRY_PAUSE * (1 + attempt))
+            if data:
+                sink.write(data)
+                got, streak = got + 1, 0
+            else:
+                missed, streak = missed + 1, streak + 1
+                log.warning("חתיכה %d לא ירדה", stamp)
+                if streak >= 30:
+                    raise RuntimeError("30 חתיכות ברצף לא ירדו")
+            stamp += step
+    log.info("הורדה לפי חתיכות הסתיימה: %d ירדו, %d חסרות", got, missed)
+    return True
+
+
+async def _grab_any(url: str, fmt: str, stream_url: str, out: Path,
+                    start_wall: float, end_wall: float) -> None:
+    """חתיכות לפי זמן כשהשרת תומך, אחרת yt-dlp עם שומר."""
+    if stream_url and ".m3u8" in stream_url:
+        try:
+            if await _grab_fragments(stream_url, out, start_wall, end_wall):
+                return
+        except Exception:  # noqa: BLE001
+            log.exception("ההורדה לפי חתיכות נפלה — ממשיך עם yt-dlp")
+            left = end_wall - time.time()
+            if left > 5:
+                await _grab(url, fmt, out, left, first=90)
+            return
+    await _grab(url, fmt, out, max(5.0, end_wall - time.time()))
+
+
+def _parts(base: Path) -> list[Path]:
+    """הקובץ הראשי ואחריו החלקים שנוספו בהפעלות מחדש, לפי הסדר."""
+    found = []
+    for p in base.parent.glob(base.name + "*"):
+        hit = re.fullmatch(re.escape(base.name) + r"(?:\.p(\d+))?"
+                           r"(?:\.(?:ts|mp4|mkv|m4a|aac|webm))?", p.name)
+        if hit and "joined" not in p.name and p.stat().st_size > 0:
+            found.append((int(hit.group(1) or 0), p))
+    return [p for _, p in sorted(found)]
+
+
+async def _join_parts(base: Path) -> Path | None:
+    """מחבר את כל החלקים לקובץ אחד. חלק בודד מוחזר כמו שהוא."""
+    from . import media
+    parts = _parts(base)
+    if len(parts) <= 1:
+        return parts[0] if parts else _found(base)
+    joined = base.with_name(base.name + ".joined.ts")
+    log.info("מחבר %d חלקים של %s", len(parts), base.name)
+    await media._run(["ffmpeg", "-nostdin", "-y", "-i",
+                      "concat:" + "|".join(str(p) for p in parts),
+                      "-map", "0", "-c", "copy", "-f", "mpegts", str(joined)])
+    return joined
 
 
 def _found(base: Path) -> Path | None:
@@ -205,7 +424,7 @@ async def record(item: dict, work: Path, on_progress=None) -> Path:
     from . import media
     url, seconds = item["url"], item["minutes"] * 60
     work.mkdir(parents=True, exist_ok=True)
-    video_fmt, audio_fmt = await _formats(url)
+    video_fmt, audio_fmt, video_url, audio_url = await _streams(url)
     log.info("הורדת שידור %s: וידאו %s, שמע %s, %d דקות", item["id"],
              video_fmt, audio_fmt or "(בתוך הווידאו)", item["minutes"])
     began = time.monotonic()
@@ -222,19 +441,27 @@ async def record(item: dict, work: Path, on_progress=None) -> Path:
 
     pulse = asyncio.ensure_future(ticker())
     try:
-        jobs = [_grab(url, video_fmt, work / "rec-v", seconds)]
+        # הורדה לפי חתיכות יכולה גם למשוך אחורה: בוט שהופעל מחדש באמצע
+        # משלים מתחילת השידור, עד RECORD_BACKFILL שניות אחורה
+        now = time.time()
+        start_wall = max(min(item.get("start", now), now),
+                         now - config.RECORD_BACKFILL)
+        end_wall = now + seconds
+        jobs = [_grab_any(url, video_fmt, video_url, work / "rec-v",
+                          start_wall, end_wall)]
         if audio_fmt:
-            jobs.append(_grab(url, audio_fmt, work / "rec-a", seconds))
+            jobs.append(_grab_any(url, audio_fmt, audio_url, work / "rec-a",
+                                  start_wall, end_wall))
         await asyncio.gather(*jobs)
     finally:
         pulse.cancel()
 
-    video = _found(work / "rec-v")
+    video = await _join_parts(work / "rec-v")
     if video is None:
         raise RuntimeError("השידור לא ירד — לא נכתב שום קובץ")
     merged = work / "merged.mkv"
     if audio_fmt:
-        audio = _found(work / "rec-a")
+        audio = await _join_parts(work / "rec-a")
         if audio is None:
             raise RuntimeError("השמע של השידור לא ירד")
         if on_progress:

@@ -5689,6 +5689,96 @@ def _():
     assert '"/record"' in src and "allowlist.owner()" in src
 
 
+@check("שידור חי: הורדה לפי חתיכות משלימה אחורה, חתיכה חסרה לא עוצרת, yt-dlp תקוע מופעל מחדש")
+def _():
+    import asyncio as _aio
+    import http.server
+    import tempfile
+    import threading
+    import time as _time
+    from datetime import datetime, timezone
+    from zovexsub import record
+    t0 = _time.time() - 3600                      # שעה אחורה: אין המתנה
+    stamp = datetime.fromtimestamp(t0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    playlist = ("#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:" + stamp + "\n#EXT-X-TARGETDURATION:4\n"
+                "#EXTINF:4,\nfragment.ts?bitrate=5&startTime=1000000\n"
+                "#EXTINF:4,\nfragment.ts?bitrate=5&startTime=1004000\n")
+    line = record.timeline(playlist, "https://cdn/x/live.livx/playlist.m3u8?bitrate=5")
+    assert line["step"] == 4000 and line["first"] == 1000000
+    assert abs(line["wall"] - int(t0)) < 1
+    assert record.fragment_url(line, 1008000) == \
+        "https://cdn/x/live.livx/fragment.ts?bitrate=5&startTime=1008000"
+    assert record.timeline("#EXTM3U\n#EXTINF:4,\nseg1.ts\n", "https://a/b") is None
+
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if "playlist" in self.path:
+                body = playlist.encode()
+            else:
+                n = int(self.path.split("startTime=")[1])
+                asked.append(n)
+                if n == 1012000:                  # חתיכה שהשרת איבד
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = b"F%d;" % n
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    pause, record._RETRY_PAUSE = record._RETRY_PAUSE, 0
+    try:
+        out = Path(tempfile.mkdtemp()) / "rec-v"
+        url = f"http://127.0.0.1:{server.server_port}/live/playlist.m3u8?bitrate=5"
+        ok = _aio.run(record._grab_fragments(url, out, int(t0) + 1.5, int(t0) + 21))
+        assert ok
+        data = out.read_bytes().decode()
+        # מתחיל בחתיכה שמכסה את רגע ההתחלה, ברצף, בלי כפילויות
+        assert data == "F1000000;F1004000;F1008000;F1016000;F1020000;", data
+        assert asked.count(1012000) == 8          # ניסה שוב ושוב, ואז המשיך
+    finally:
+        record._RETRY_PAUSE = pause
+        server.shutdown()
+
+    # חלקים מהפעלות מחדש מחוברים לפי הסדר, לא לפי הגודל
+    d = Path(tempfile.mkdtemp())
+    for name, size in (("rec-v", 50), ("rec-v.p2", 10), ("rec-v.p1", 99),
+                       ("rec-v.joined.ts", 500), ("rec-a", 5)):
+        (d / name).write_bytes(b"x" * size)
+    assert [p.name for p in record._parts(d / "rec-v")] == ["rec-v", "rec-v.p1", "rec-v.p2"]
+
+    # yt-dlp שנתקע: הקובץ מפסיק לגדול, השומר הורג ומפעיל מחדש לחלק חדש
+    from zovexsub import fetch
+    script = Path(tempfile.mkdtemp()) / "fake.sh"
+    script.write_text('#!/bin/sh\nfor a; do out="$a"; done\n'
+                      'while [ "$1" != "-o" ]; do shift; done; out="$2"\n'
+                      'echo data > "$out"; sleep 60\n')
+    script.chmod(0o755)
+    saved = (fetch._command, fetch._browser_args, config.RECORD_STALL_SECONDS)
+    fetch._command = lambda: [str(script)]
+    fetch._browser_args = lambda *a: []
+    config.RECORD_STALL_SECONDS = 1
+    try:
+        out = Path(tempfile.mkdtemp()) / "rec-v"
+        began = _time.monotonic()
+        _aio.run(record._grab("https://kan/live", "5", out, 34))
+        assert _time.monotonic() - began < 45
+        names = [p.name for p in record._parts(out)]
+        assert names[:2] == ["rec-v", "rec-v.p1"], names
+    finally:
+        fetch._command, fetch._browser_args, config.RECORD_STALL_SECONDS = saved
+    src = inspect.getsource(record.record)
+    assert "_grab_any" in src and "_join_parts" in src
+
+
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")
 def _():
     import json as _json

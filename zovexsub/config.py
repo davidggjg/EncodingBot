@@ -363,6 +363,11 @@ SHRINK_PRESET = os.getenv("SHRINK_PRESET") or "fast"
 TG_HARD_LIMIT_MB = _int("TG_HARD_LIMIT_MB", 4000)
 # קבצי שידור חי נשמרים כאן ואינם נמחקים אוטומטית
 RECORD_KEEP_DIR = os.getenv("RECORD_KEEP_DIR") or "/opt/zovexsub/live-saved"
+# הורדה שלא גדלה כל כך הרבה שניות נחשבת תקועה ומופעלת מחדש
+RECORD_STALL_SECONDS = _int("RECORD_STALL_SECONDS", 75)
+# כמה אחורה מותר למשוך חתיכות כשהבוט התחיל באיחור. בשרתי כאן נמדד
+# שחתיכות של שעה אחורה עדיין זמינות; 45 דקות משאירות מרווח
+RECORD_BACKFILL = _int("RECORD_BACKFILL", 2700)
 # ffmpeg חדש (7.1 ומעלה) לצד הישן, רק להמרת שמע ש-ffmpeg 4.4 לא מכיר —
 # xHE-AAC למשל. ריק = מחפשים ב-/opt/zovexsub/ffmpeg/ffmpeg
 FFMPEG_NEW = os.getenv("FFMPEG_NEW") or "/opt/zovexsub/ffmpeg/ffmpeg"
