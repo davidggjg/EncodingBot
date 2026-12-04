@@ -5,12 +5,12 @@ import asyncio
 import logging
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import (align, config, gemini_stt, hebrew, idiom, media,
-               memory, voice, progress as prog, realign, srt, vad)
+               memory, qa_checks, voice, progress as prog, realign, srt, vad)
 from .stt import (Segment, drop_nonspeech, recover_gaps,
                   title_hint as stt_title_hint, transcribe)
 
@@ -27,6 +27,8 @@ class Result:
     language: str
     notes: str
     elapsed: float
+    # (זמן, סיבה, טקסט) — שורות ששווה לבדוק בעין. ראו qa_checks.suspects
+    suspects: list = field(default_factory=list)
 
     @property
     def burnable(self) -> bool:
@@ -252,6 +254,7 @@ async def run(source: Path, work: Path, *, progress: Progress,
     srt_path = work / f"{source.stem}.he.srt"
     srt_path.write_text(srt.render(cues), encoding="utf-8")
     (work / "notes.md").write_text(notes, encoding="utf-8")
+    flagged = qa_checks.suspects(cues)
     # segments ו-lines מיושרים לפי אינדקס — זו הנקודה היחידה שבה
     # שורת המקור והעברית שלה יושבות זו לצד זו. נכתב לתיקיית העבודה
     # כדי שכפתור "הוסף לזיכרון המובחר" יוכל לקרוא אותן אחר כך
@@ -266,7 +269,7 @@ async def run(source: Path, work: Path, *, progress: Progress,
     return Result(
         srt_path=srt_path, duration=duration, cues=len(cues),
         language=transcript.language, notes=notes,
-        elapsed=time.monotonic() - started,
+        elapsed=time.monotonic() - started, suspects=flagged,
     )
 
 

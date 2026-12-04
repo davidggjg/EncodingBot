@@ -877,6 +877,11 @@ ALIGN_THREADS = _int("ALIGN_THREADS", 2)
 # שהכי כואב — סוף הסרט
 # זיכרון התרגום: תרגומים שהמנהל אישר, ומשמשים כדוגמאות בפרומפט.
 # הקובץ יושב ליד ה-.env ולא בתיקיית העבודה, שנמחקת בסוף כל עבודה
+# בדיקות איכות בקוד (qa_checks): מעל זה כתובית נחשבת מהירה מדי לקריאה
+QA_MAX_CPS = _int("QA_MAX_CPS", 20)
+# מילון שמות לכל סדרה: פרק 2 כותב את השמות בדיוק כמו פרק 1
+SERIES_NAMES_FILE = os.getenv("SERIES_NAMES_FILE") or str(
+    Path(__file__).resolve().parent.parent / "series_names.json")
 MEMORY_PATH = os.getenv("MEMORY_PATH") or str(
     Path(__file__).resolve().parent.parent / "memory.jsonl")
 # כמה דוגמאות נכנסות לכל חלון תרגום. הספרות מזהירה שדוגמה אחת

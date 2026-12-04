@@ -5842,6 +5842,51 @@ def _():
     assert '"/cut"' in inspect.getsource(botmenu._owner_command)
 
 
+@check("בדיקות בקוד: שם אחד בצורה אחת, מילון לסדרה, פיסוק, ושורות חשודות")
+def _():
+    import tempfile
+    from types import SimpleNamespace
+    from zovexsub import qa_checks as q, hebrew, pipeline
+    src = ["I saw Jake yesterday.", "Tell Jake I said hi.", "Where is Jake now?",
+           "Jake! Come here.", "I am fine.", "You are fine.", "Is Jake okay?"]
+    he = ["ראיתי את ג'ייק אתמול.", "תגיד לג'ק שאמרתי שלום.", "איפה ג'ייק עכשיו?",
+          "ג'ייק! בוא הנה.", "אני בסדר.", "את בסדר.", "ג'ייק בסדר?"]
+    forms, fixes = q.name_forms(src, he)
+    assert forms == {"Jake": "ג'ייק"} and fixes == {"ג'ק": "ג'ייק"}, (forms, fixes)
+    out, changed = q.apply_fixes(he, fixes)
+    assert out[1] == "תגיד לג'ייק שאמרתי שלום." and changed == [1]
+    # מילים רגילות לא נוגעות, גם כשהן דומות זו לזו
+    assert out[4:6] == he[4:6]
+    # פרק קודם קבע "ג'ק" — הוא גובר, והרוב מתיישר אליו
+    forms, fixes = q.name_forms(src, he, pinned={"Jake": "ג'ק"})
+    assert forms["Jake"] == "ג'ק" and fixes.get("ג'ייק") == "ג'ק"
+    assert q.english_names(["Hello there.", "The end."]) == {}
+    assert q.tidy_punctuation("שלום  ,מה  נשמע ?") == "שלום, מה נשמע?"
+    assert q.tidy_punctuation("...אני לא יודע!!!") == "...אני לא יודע!"
+    assert q.tidy_punctuation("- כן.\n- לא ..") == "- כן.\n- לא..."
+    saved = config.SERIES_NAMES_FILE
+    config.SERIES_NAMES_FILE = str(Path(tempfile.mkdtemp()) / "series.json")
+    try:
+        assert q.series_note("Avatar Seven Havens") == ""
+        q.remember_series("Avatar Seven Havens.", {"Jake": "ג'ייק"})
+        q.remember_series("Avatar Seven Havens", {"Jake": "ג'ק", "Ana": "אנה"})
+        assert q.series_names("avatar seven havens") == {"Jake": "ג'ייק", "Ana": "אנה"}
+        assert "Jake = ג'ייק" in q.series_note("Avatar.Seven.Havens")
+        segs = [SimpleNamespace(text=t_) for t_ in src]
+        assert hebrew.consistent_names(segs, he, "Avatar Seven Havens")[1] == \
+            "תגיד לג'ייק שאמרתי שלום."
+    finally:
+        config.SERIES_NAMES_FILE = saved
+    cues = [SimpleNamespace(start=1, end=3, text="שלום לכולם"),
+            SimpleNamespace(start=4, end=4.5, text="משפט ארוך מאוד שאי אפשר לקרוא בחצי שנייה"),
+            SimpleNamespace(start=6, end=8, text="ok fine")]
+    found = q.suspects(cues)
+    assert [f[0] for f in found] == [6, 4], found
+    assert "0:00:06" in q.format_suspects(found)
+    assert "suspects" in pipeline.Result.__dataclass_fields__
+    assert "series_note" in inspect.getsource(hebrew.build_hebrew)
+
+
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")
 def _():
     import json as _json

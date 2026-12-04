@@ -1113,6 +1113,11 @@ async def _make_subtitles(chat_id, source: Path, work: Path, screen,
                                 document=localbot._to_container(srt_file))
         finally:
             localbot.clear_outbox(srt_file.name)
+        if result.suspects:
+            from . import qa_checks
+            await localbot.say(chat_id, "🔎 <b>כדאי לבדוק בעין</b> "
+                               f"({len(result.suspects)}):\n"
+                               + qa_checks.format_suspects(result.suspects))
         await _offer_memory(chat_id, work, source.name)
         await _offer_burn(chat_id, source, srt_file, work, track=picked)
 

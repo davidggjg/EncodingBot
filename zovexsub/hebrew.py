@@ -16,7 +16,7 @@ import logging
 import re
 import time
 
-from . import cleanup, config, gemini, idiom, memory, spelling, studio
+from . import cleanup, config, gemini, idiom, memory, qa_checks, spelling, studio
 from .stt import Segment
 
 log = logging.getLogger(__name__)
@@ -863,6 +863,8 @@ async def build_hebrew(segments: list[Segment], language: str,
                          research_notes(numbered, language, on_step, title))
     if not notes:
         notes = "לא התקבל מסמך הנחיות. הסק מגדרים ונמענים מתוך הקונטקסט עצמו, בזהירות."
+    # שמות שנקבעו בפרקים קודמים של אותה סדרה: חובה, לא הצעה
+    notes += qa_checks.series_note(title)
 
     # המגדר נקבע פעם אחת, מזיהוי הדוברים, ונעוץ בכל חלון תרגום. קריאה
     # אחת קטנה שמייתרת סריקה שלמה אחריה
@@ -983,7 +985,27 @@ async def build_hebrew(segments: list[Segment], language: str,
     # אחרון: שגיאות כתיב. אחרי כל מה שמשנה טקסט, כדי שלא ייווצרו חדשות
     lines = await repair_spelling(segments, lines, notes, on_step)
 
+    # בדיקות בקוד: שם אחד בצורה אחת לכל הסרט (ולכל הסדרה), ופיסוק נקי
+    lines = consistent_names(segments, lines, title)
     return lines, notes
+
+
+def consistent_names(segments: list[Segment], lines: list[str],
+                     title: str = "") -> list[str]:
+    """שם שתורגם בכמה צורות מאוחד לצורה אחת; הצורות נשמרות לסדרה."""
+    try:
+        pinned = qa_checks.series_names(title)
+        forms, fixes = qa_checks.name_forms([s.text for s in segments],
+                                            lines, pinned)
+        lines, changed = qa_checks.apply_fixes(lines, fixes)
+        if changed:
+            log.info("אוחדו שמות ב-%d שורות: %s", len(changed),
+                     ", ".join(f"{a}→{b}" for a, b in list(fixes.items())[:8]))
+        lines = [qa_checks.tidy_punctuation(line) for line in lines]
+        qa_checks.remember_series(title, forms)
+    except Exception:  # noqa: BLE001 — בדיקה, לא שלב שמותר לו להפיל עבודה
+        log.exception("בדיקת השמות נכשלה — ממשיכים בלעדיה")
+    return lines
 
 
 async def _translate_all(segments: list[Segment], language: str, notes: str,
