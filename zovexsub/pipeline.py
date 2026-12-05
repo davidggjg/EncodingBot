@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from . import (align, config, gemini_stt, hebrew, idiom, media,
+from . import (align, config, gemini_stt, hebrew, idiom, media, voicegender,
                memory, qa_checks, voice, progress as prog, realign, srt, vad)
 from .stt import (Segment, drop_nonspeech, recover_gaps,
                   title_hint as stt_title_hint, transcribe)
@@ -193,6 +193,14 @@ async def run(source: Path, work: Path, *, progress: Progress,
         finally:
             stage.stop()
 
+    # מגדר מהקול לכל שורה, ומגדר לכל תווית דובר מהצבעת השורות שלו. עד
+    # כה המסלול הזה לא מדד את הקול בכלל — המגדר נקבע מהטקסט בלבד, וזו
+    # הנקודה שבה המשתמש תיקן ידנית זכר ונקבה בכל קובץ
+    measured: dict[str, str] = {}
+    if voicegender.available():
+        await progress("🎚️ מזהה מגדר מהקול בכל שורה…")
+        measured = await voicegender.label(audio, transcript.segments, work)
+
     stage = make("🇮🇱 מתרגם")
     await stage.show(0.04, note=f"חוקר את התוכן · מקור {transcript.language}",
                      force=True)
@@ -205,7 +213,8 @@ async def run(source: Path, work: Path, *, progress: Progress,
     try:
         lines, notes = await hebrew.build_hebrew(
             transcript.segments, transcript.language,
-            on_step=on_translate, title=stt_title_hint(source).rstrip("."))
+            on_step=on_translate, title=stt_title_hint(source).rstrip("."),
+            measured=measured)
     finally:
         stage.stop()
     await stage.finish()
@@ -372,6 +381,19 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
             log.warning("לא התקבלו דוברים מהאודיו — המגדר יישען על ההקשר")
     else:
         log.warning("לקובץ אין ערוץ אודיו — אי אפשר לזהות דוברים")
+
+    # מגדר מהקול לכל כתובית. לא תלוי בסריקת הדוברים: גם כשהיא נכשלה או
+    # כבויה, לכל שורה יש את השניות שבהן נאמרה, ואותן אפשר למדוד. מה
+    # שהמודל הכריע לתווית דובר גובר על מדידת התדר — הוא מדויק ממנה
+    if voicegender.available() and await media.has_audio(source):
+        try:
+            audio_path = work / "audio.flac"
+            if not audio_path.is_file():
+                audio_path = await media.extract_audio(source, audio_path, track)
+            await progress("🎚️ מזהה מגדר מהקול בכל שורה…")
+            measured.update(await voicegender.label(audio_path, segments, work))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("מגדר מהקול נכשל (%s) — ממשיכים לפי ההקשר", exc)
 
     await progress("🇮🇱 מתרגם · חוקר את התוכן")
 

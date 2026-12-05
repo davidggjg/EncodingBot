@@ -214,6 +214,32 @@ else
   fi
 fi
 
+# ── 2c. מודל המגדר מהקול ──────────────────────────────────────
+# ECAPA-TDNN (Jaesung Huh, רישיון MIT) בגרסת ONNX מכווצת (16MB) — רץ בלי
+# PyTorch. נמדד מול הגרסה המלאה: אותו דיוק, פי 7 מהר יותר. הכתובת נעוצה
+# לגרסה מסוימת והחתימה נבדקת: קובץ פגום או מוחלף לא נכנס לשימוש
+head_ "מודל מגדר מהקול"
+VG_DIR="/opt/zovexsub/models"
+VG_FILE="$VG_DIR/ecapa_gender.onnx"
+VG_SHA="fdc2dbdcf99b9217977f7472f7d677dd48219c4759ca3f38d0626b600d86c252"
+VG_URL="https://huggingface.co/Alice-Sabrina-Ivy/voice-gender-classifier-onnx-q8-v2/resolve/8aedeb1a399945e52e6f3f61714abe07c1c48742/onnx/model_quantized.onnx"
+if [[ -s "$VG_FILE" ]] && echo "$VG_SHA  $VG_FILE" | sha256sum -c --quiet 2>/dev/null; then
+  ok "מודל המגדר קיים"
+else
+  old "מודל המגדר מהקול חסר — בלעדיו המגדר נקבע מההקשר בלבד"
+  if [[ $MODE != check ]]; then
+    mkdir -p "$VG_DIR"
+    if curl -fsSL -o "$VG_FILE.tmp" "$VG_URL" && \
+       echo "$VG_SHA  $VG_FILE.tmp" | sha256sum -c --quiet 2>/dev/null; then
+      mv -f "$VG_FILE.tmp" "$VG_FILE"
+      ok "המודל הורד ($(du -h "$VG_FILE" | cut -f1))"
+    else
+      rm -f "$VG_FILE.tmp"
+      bad "הורדת מודל המגדר נכשלה — ננסה שוב בעדכון הבא"
+    fi
+  fi
+fi
+
 # ── 3. כל המודולים נטענים ─────────────────────────────────────
 # זה השער שתופס מודול חדש שהגיע בגיט ותלוי בספרייה שלא הותקנה.
 # בלעדיו התקלה מתגלה רק כשמשתמש שולח סרטון

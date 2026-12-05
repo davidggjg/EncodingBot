@@ -994,6 +994,26 @@ GEMINI_STT_API_VERSION = os.getenv("GEMINI_STT_API_VERSION") or "v1beta"
 # דוברים (בשביל המגדר). מועיל, אבל כבד — ולכן עם תקרת זמן ואפשרות כיבוי
 SPEAKER_SCAN = os.getenv("SPEAKER_SCAN", "1") != "0"
 SPEAKER_SCAN_MAX = float(os.getenv("SPEAKER_SCAN_MAX") or 480)
+
+# מגדר מהקול לכל שורה (voicegender.py): מודל ECAPA קטן, רישיון MIT,
+# רץ ב-onnxruntime בלי PyTorch. נמדד על 200 הקלטות: 98.5-100% עם מוזיקה
+# חזקה ברקע, 92-95% כששני קולות מדברים יחד — ולכן סף ביטחון 0.9. update.sh מוריד אותו ובודק חתימה.
+# קובץ חסר = המגדר חוזר להקשר בלבד, כמו קודם
+VOICE_GENDER = os.getenv("VOICE_GENDER", "1") != "0"
+VOICE_GENDER_MODEL = (os.getenv("VOICE_GENDER_MODEL")
+                      or "/opt/zovexsub/models/ecapa_gender.onnx")
+VOICE_GENDER_THREADS = _int("VOICE_GENDER_THREADS", 4)
+# מאיזה ביטחון המודל מכריע. מתחת לזה השורה לא מקבלת תווית
+VOICE_GENDER_SURE = float(os.getenv("VOICE_GENDER_SURE") or 0.9)
+# שורה קצרה מזה לא נמדדת: חצי שנייה של קול היא ניחוש
+VOICE_GENDER_MIN_SECONDS = float(os.getenv("VOICE_GENDER_MIN_SECONDS") or 0.8)
+VOICE_GENDER_MAX_SECONDS = float(os.getenv("VOICE_GENDER_MAX_SECONDS") or 6.0)
+# מגדר לתווית דובר שלמה: כמה שורות מוכרעות לפחות, וכמה מהן חייבות להסכים
+VOICE_GENDER_MIN_LINES = _int("VOICE_GENDER_MIN_LINES", 3)
+VOICE_GENDER_AGREE = float(os.getenv("VOICE_GENDER_AGREE") or 0.8)
+# רמז נמען מחילופי דברים: שורה סמוכה במרחק עד כך שניות נחשבת תגובה
+VOICE_ADDRESSEE = os.getenv("VOICE_ADDRESSEE", "1") != "0"
+VOICE_GENDER_TURN_GAP = float(os.getenv("VOICE_GENDER_TURN_GAP") or 2.5)
 # גיבוי לחלק תמלול תקוע: אחרי פי כמה מהחציון של החלקים שהסתיימו (ולא
 # פחות מהמינימום) נשלחת אותה בקשה שוב במפתח אחר
 GEMINI_STT_HEDGE_FACTOR = float(os.getenv("GEMINI_STT_HEDGE_FACTOR") or 2.0)

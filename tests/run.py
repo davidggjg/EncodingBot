@@ -6313,6 +6313,72 @@ def _():
     assert hasattr(botmenu, "on_sendfile")
 
 
+@check("מגדר מהקול: תווית לכל שורה, הצבעה לדובר, רמז נמען רק מהמגדר השני, ושקט כשלא בטוח")
+def _():
+    import inspect
+    from zovexsub import voicegender as vg, config, hebrew, pipeline
+    from zovexsub.stt import Segment
+    sure = config.VOICE_GENDER_SURE
+    assert vg.verdict(0.99) == vg.FEMALE and vg.verdict(0.01) == vg.MALE
+    assert vg.verdict(0.6) == "" and vg.verdict(None) == ""
+    assert vg.verdict(sure) == vg.FEMALE and vg.verdict(1 - sure) == vg.MALE
+    # שורה קצרה לא נמדדת; שורה ארוכה נחתכת לאמצע שלה
+    assert vg.window(10.0, 10.5) is None
+    lo, hi = vg.window(0.0, 30.0)
+    assert abs((hi - lo) - config.VOICE_GENDER_MAX_SECONDS) < 1e-6 and lo > 10
+    seg = lambda i, a, b, who="": Segment(index=i, start=a, end=b, text="x", speaker=who)
+    # גבר שואל, אישה עונה, גבר עונה לה; שורה רחוקה לא נחשבת תגובה
+    segs = [seg(0, 0, 2, "A"), seg(1, 2.5, 4, "B"), seg(2, 4.5, 6, "A"),
+            seg(3, 30, 32, "A")]
+    probs = [0.02, 0.98, 0.03, 0.01]
+    hints = vg.addressee_hints(segs, probs)
+    assert hints == {0: vg.FEMALE, 1: vg.MALE, 2: vg.FEMALE}, hints
+    # שכן מאותו מגדר — אין רמז (אולי אותו אדם שממשיך)
+    assert vg.addressee_hints(segs[:1] + [seg(1, 2.2, 3, "C")], [0.02, 0.03]) == {}
+    # שורה לא בטוחה לא מקבלת תווית, ולא נותנת רמז לשכנים
+    assert vg.addressee_hints(segs[:2], [0.02, 0.6]) == {}
+    voiced, hinted = vg.tag(segs, probs)
+    assert (voiced, hinted) == (4, 3)
+    assert segs[1].refs[vg.VOICE_KEY] == vg.FEMALE
+    assert segs[1].refs[vg.ADDRESSEE_KEY] == vg.MALE
+    assert vg.ADDRESSEE_KEY not in segs[3].refs
+    # הצבעה לדובר: הסכמה רחבה מכריעה, תווית חלוקה (שתי דמויות) נשארת פתוחה
+    many = [seg(i, i * 3, i * 3 + 2, "A" if i < 5 else "B") for i in range(10)]
+    votes = [0.02, 0.03, 0.01, 0.04, 0.02, 0.98, 0.02, 0.97, 0.03, 0.96]
+    assert vg.per_speaker(many, votes) == {"A": "זכר"}, vg.per_speaker(many, votes)
+    # המתרגם מקבל הסבר על התוויות, והמסלול הראשי מעביר את המדידה הלאה
+    assert "↳ קול" in hebrew.REFS_NOTE and "נמען משוער" in hebrew.REFS_NOTE
+    assert "↳ קול: אישה" in hebrew._numbered(segs[1:2])
+    main_src = inspect.getsource(pipeline)
+    assert "voicegender.label(audio, transcript.segments, work)" in main_src
+    assert "measured=measured)" in main_src
+    assert "voicegender.label(audio_path, segments, work)" in main_src
+
+
+@check("מגדר מהקול: בלי קובץ המודל — לא זמין, ולא מפיל עבודה")
+def _():
+    import asyncio, tempfile
+    from zovexsub import voicegender as vg, config
+    from zovexsub.stt import Segment
+    old = config.VOICE_GENDER_MODEL
+    config.VOICE_GENDER_MODEL = "/nonexistent/model.onnx"
+    try:
+        assert not vg.available()
+        segs = [Segment(index=0, start=0, end=2, text="x")]
+        got = asyncio.run(vg.label(Path("/nonexistent.flac"), segs,
+                                   Path(tempfile.mkdtemp())))
+        assert got == {} and segs[0].refs == {}
+    finally:
+        config.VOICE_GENDER_MODEL = old
+
+
+@check("update.sh מוריד את מודל המגדר מכתובת נעוצה ובודק חתימה")
+def _():
+    text = (Path(__file__).resolve().parents[1] / "update.sh").read_text(encoding="utf-8")
+    assert "ecapa_gender.onnx" in text and "sha256sum -c" in text
+    assert "resolve/8aedeb1a" in text
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:
