@@ -51,6 +51,7 @@ class Choice:
     subs: list = field(default_factory=list)     # הכתוביות שקיימות בקישור
     sub_code: str = ""           # שפת הכתוביות שנבחרה מהקישור
     sub_auto: bool = False       # האם היא אוטומטית (תמלול מכונה)
+    limit: str = ""              # תקרת גודל לצריבה ב-GB (רק למנהל). 0/ריק = בלי
 
 
 # כל שלב: כותרת, שורות כפתורים, והשדה שנשמר
@@ -82,6 +83,14 @@ STEPS = (
      [[("💎 איכותית (מומלץ)", "speed:איכותי")],
       [("⚡ מהירה", "speed:מהיר")]],
      "speed", False),
+    # רק למנהל (ראו _applies). לסרטים כבדים: הקובץ לא יעבור את הגודל
+    ("📦 <b>הגבלת גודל</b> <i>(רק לך)</i>\n\n"
+     "לסרטים כבדים: הקובץ הצרוב לא יעבור את הגודל שתבחר.\n"
+     "בסצנות פשוטות האיכות לא נפגעת — רק בכבדות קצב הסיביות יורד.",
+     [[("♾️ בלי הגבלה", "limit:0")],
+      [("עד 1GB", "limit:1"), ("עד 2GB", "limit:2")],
+      [("עד 3GB", "limit:3"), ("עד 4GB", "limit:4")]],
+     "limit", False),
 )
 
 QUALITY = ("🎞️ <b>באיזו איכות להוריד?</b>\n\n"
@@ -283,6 +292,8 @@ def audio_of(message: dict) -> tuple[str, str]:
 
 def _applies(index: int, choice: "Choice") -> bool:
     """האם השלב הזה רלוונטי לעבודה הנוכחית."""
+    if STEPS[index][2] == "limit":
+        return bool(allowlist.owner()) and int(choice.chat_id) == allowlist.owner()
     return not STEPS[index][3] or bool(choice.url)
 
 

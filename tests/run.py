@@ -5986,6 +5986,46 @@ def _():
     assert config.BOT_QUEUE_MAX == 10 and "BOT_QUEUE_MAX" in inspect.getsource(botjob.run)
 
 
+@check("תקרת גודל למנהל: עד 1/2/3/4GB, הקובץ לא עובר את התקרה, ורק המנהל נשאל")
+def _():
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace
+    from zovexsub import botmenu, botjob, allowlist
+    # 4000MB על שעתיים: כ-4.4Mbps לווידאו אחרי השמע
+    kbps = media.target_cap(7200, 4000)
+    assert 4000 < kbps < 4500, kbps
+    assert media.target_cap(0, 4000) == 0 and media.target_cap(60, 1) == 300
+    d = Path(tempfile.mkdtemp())
+    src = d / "noise.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=gray:s=640x360:r=25,noise=alls=80:allf=t+u",
+                    "-t", "10", "-c:v", "libx264", "-crf", "10", str(src)], check=True)
+    settings = asyncio.run(media._settings_for(src, 10, 360, "cap:1:quality"))
+    assert settings["target_mb"] == 1 and settings["codec"] == "libx265"
+    assert config.PROFILES["quality"].get("target_mb") is None    # המקור לא נוגע
+    args = media._encoder_args(settings, 2, 10.0, src)
+    assert "-maxrate" in args
+    out = d / "capped.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-an"]
+                   + args + [str(out)], check=True)
+    # רעש טהור ב-CRF 20 היה יוצא כמה מגה; עם התקרה — מתחת ל-1MB
+    assert out.stat().st_size < 1.05 * 1024 ** 2, out.stat().st_size
+    # השאלה מוצגת רק למנהל
+    limit_step = next(i for i, s in enumerate(botmenu.STEPS) if s[2] == "limit")
+    owner = allowlist.owner()
+    saved = allowlist.owner
+    allowlist.owner = lambda: 8658294616
+    try:
+        assert botmenu._applies(limit_step, botmenu.Choice(chat_id=8658294616))
+        assert not botmenu._applies(limit_step, botmenu.Choice(chat_id=1179463907))
+    finally:
+        allowlist.owner = saved
+    assert owner is None or isinstance(owner, int)
+    src_text = inspect.getsource(botjob._burn_now)
+    assert 'f"cap:{int(limit) * 1000}' in src_text
+
+
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")
 def _():
     import json as _json

@@ -946,6 +946,9 @@ def _encoder_args(settings: dict, threads: int, duration: float,
     allow_cap = settings.get("cap", True)
     cap = (_bitrate_cap(duration)
            if config.UPLOAD_LIMIT_MB and allow_cap else 0)
+    if settings.get("target_mb"):
+        wanted = target_cap(duration, settings["target_mb"])
+        cap = min(cap, wanted) if cap else wanted
     if not allow_cap:
         log.info("פרופיל CRF טהור — בלי תקרת ביטרייט")
     if cap:
@@ -1175,6 +1178,15 @@ async def _settings_for(video: Path, duration: float, height: int,
     מפוזרות לאורך הסרט, ומזה מחשבים את גודל הפלט האמיתי
     """
     await _remember_colors(video)
+    if profile.startswith("cap:"):
+        # תקרת גודל מפורשת: CRF של פרופיל הבסיס, ועליו maxrate שמחושב
+        # מהתקרה. סצנה פשוטה נשארת מתחת לתקרה ממילא; רק כבדה נחסמת
+        _, megabytes, base = (profile.split(":") + ["", ""])[:3]
+        settings = dict(config.PROFILES.get(base) or config.PROFILES["quality"])
+        settings["target_mb"] = int(megabytes or 0)
+        settings["cap"] = True
+        log.info("תקרת גודל שנבחרה: %sMB על בסיס %s", megabytes, base)
+        return settings
     if profile and profile in config.PROFILES:
         log.info("פרופיל נבחר ידנית: %s", profile)
         return config.PROFILES[profile]
@@ -1829,6 +1841,20 @@ async def _verify(result: Path, expected: float,
             log.info("סנכרון קול-תמונה תקין — %s", line)
     log.info("אימות ההרכבה עבר: %.1f שניות, %.3f פריימים לשנייה, זרמים %s",
              actual, got_fps, ", ".join(sorted(kinds)))
+
+
+def target_cap(duration: float, megabytes: int) -> int:
+    """kbps לווידאו כדי שכל הקובץ — וידאו, שמע ומכולה — לא יעבור megabytes.
+
+    השמע נספר לפי הגבוה מבין קצב ההמרה לבין 320k: שמע AAC במקור
+    מועתק כמו שהוא, ויכול להיות בקצב גבוה יותר מזה שאנחנו ממירים אליו.
+    5% שוליים למכולה ולחוצץ של ה-maxrate"""
+    if duration <= 0 or megabytes <= 0:
+        return 0
+    audio = max(320, int(re.sub(r"\D", "", config.AUDIO_BITRATE) or 256))
+    budget = megabytes * 1024 ** 2 * 8 * 0.95
+    want = int(budget / duration / 1000) - audio
+    return max(300, min(want, 500_000))
 
 
 def _bitrate_cap(duration: float) -> int:

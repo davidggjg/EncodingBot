@@ -1399,6 +1399,11 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         # "איכותי" הצביע על fast265, כלומר x265 ב-superfast ו-CRF 22.
         # זה היה הפרופיל המהיר שבין ה-HEVC, לא האיכותי שבהם
         profile = {"מהיר": "fast", "איכותי": "quality"}.get(choice.speed, "")
+        # תקרת גודל שהמנהל בחר: "cap:<MB>:<פרופיל בסיס>". האיכות נשארת
+        # של הפרופיל, ורק קצב הסיביות נחסם כך שהקובץ לא יעבור את התקרה
+        limit = str(getattr(choice, "limit", "") or "")
+        if limit.isdigit() and int(limit) > 0:
+            profile = f"cap:{int(limit) * 1000}:{profile or 'quality'}"
         await media.burn(source, srt_path, dst, on_progress=on_burn,
                          style=style, profile=profile,
                          track=getattr(choice, "track", 0) or 0)
