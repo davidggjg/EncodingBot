@@ -1887,9 +1887,14 @@ async def scene_cuts(video: Path, threshold: float = 0.35) -> list[float]:
 
     ffmpeg מזהה את זה לבדו דרך מסנן scene, בלי שום קריאת AI ובלי מודל
     """
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-i", str(video),
+    # בעדיפות נמוכה: זה רץ עכשיו ברקע במקביל לתמלול, ואסור לו לגזול
+    # ליבות מצריבה של משתמש אחר
+    cmd = _nice_prefix() + [
+           "ffmpeg", "-hide_banner", "-nostdin", "-i", str(video),
            "-vf", f"select='gt(scene,{threshold})',metadata=print:file=-",
            "-an", "-sn", "-f", "null", "-"]
+    started = time.monotonic()
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE,
@@ -1898,6 +1903,14 @@ async def scene_cuts(video: Path, threshold: float = 0.35) -> list[float]:
     except OSError as exc:
         log.warning("זיהוי חיתוכי צילום נכשל (%s)", exc)
         return []
+    except asyncio.CancelledError:
+        # עבודה שבוטלה: ffmpeg לא נשאר לפענח סרט שלם לשום מטרה
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        raise
     cuts = []
     for line in (out or b"").decode("utf-8", "replace").splitlines():
         found = re.search(r"pts_time:([0-9.]+)", line)
@@ -1907,7 +1920,8 @@ async def scene_cuts(video: Path, threshold: float = 0.35) -> list[float]:
             except ValueError:
                 continue
     cuts.sort()
-    log.info("זוהו %d חיתוכי צילום", len(cuts))
+    log.info("זוהו %d חיתוכי צילום (%.0f שניות)", len(cuts),
+             time.monotonic() - started)
     return cuts
 
 

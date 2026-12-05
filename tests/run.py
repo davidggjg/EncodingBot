@@ -6351,7 +6351,7 @@ def _():
     assert "↳ קול: אישה" in hebrew._numbered(segs[1:2])
     main_src = inspect.getsource(pipeline)
     assert "voicegender.label(audio, transcript.segments, work)" in main_src
-    assert "measured=measured)" in main_src
+    assert "measured=measured, research=research)" in main_src
     assert "voicegender.label(audio_path, segments, work)" in main_src
 
 
@@ -6377,6 +6377,55 @@ def _():
     text = (Path(__file__).resolve().parents[1] / "update.sh").read_text(encoding="utf-8")
     assert "ecapa_gender.onnx" in text and "sha256sum -c" in text
     assert "resolve/8aedeb1a" in text
+
+
+@check("חקר ברקע: מתחיל לפני היישור, מספרי השורות בו מתוקנים, וכשל חוזר לחקר רגיל")
+def _():
+    import asyncio, inspect
+    from zovexsub import hebrew, pipeline, config, media
+    # שורה 412 הפכה ל-430 אחרי השלמת דיבור חסר; טווחים וסוגריים מתוקנים גם הם
+    notes = "משורה 412 ואילך הוא פונה לאישה. שורות 10-12 בלשון רבים. [7] שם"
+    moved = {7: 7, 10: 11, 12: 14, 412: 430}
+    got = hebrew.renumber(notes, moved)
+    assert "משורה 430" in got and "שורות 11-14" in got and "[7]" in got, got
+    # שורה שנמחקה (הזיה) — ממופה לשורה שאחריה
+    assert "שורה 431" in hebrew.renumber("שורה 9 שם", {8: 430, 10: 431})
+    assert hebrew.renumber("שורה 5", {}) == "שורה 5"
+    # build_hebrew מקבל חקר מוכן; חקר שנכשל — חוקר מחדש
+    sig = inspect.signature(hebrew.build_hebrew).parameters
+    assert "research" in sig
+    body = inspect.getsource(hebrew.build_hebrew)
+    assert "חוקר מחדש" in body and "research_notes(numbered" in body
+    # המסלול הראשי: החקר נוצר מיד אחרי התמלול ולפני היישור, חיתוכי
+    # הצילום נסרקים במקביל לתמלול, ומשימות רקע מבוטלות בכשל
+    flow = inspect.getsource(pipeline.run)
+    assert flow.index("research = asyncio.create_task") < flow.index("align.refine(")
+    assert flow.index("media.scene_cuts(source") < flow.index("gemini_stt.transcribe(")
+    assert "cuts = await cuts_task" in flow and "task.cancel()" in flow
+    assert "_renumbered(research, moved)" in flow
+    given = inspect.getsource(pipeline.translate_given)
+    assert given.index("research_notes(") < given.index("gemini_stt.transcribe(")
+    assert "research=research)" in given and "research.cancel()" in given
+    assert config.RESEARCH_EARLY_BUDGET > config.RESEARCH_BUDGET
+    # תקרה שהועברה גוברת על ברירת המחדל
+    assert "budget = budget or config.RESEARCH_BUDGET" in inspect.getsource(hebrew.research_notes)
+    # ffmpeg של חיתוכי הצילום נהרג כשהעבודה מבוטלת, ורץ בעדיפות נמוכה
+    cuts_src = inspect.getsource(media.scene_cuts)
+    assert "CancelledError" in cuts_src and "proc.kill()" in cuts_src
+    assert "_nice_prefix()" in cuts_src
+
+
+@check("_renumbered: ממתין לחקר ומתקן מספרים רק כשהשורות באמת זזו")
+def _():
+    import asyncio
+    from zovexsub import pipeline
+
+    async def go(moved):
+        async def notes():
+            return "משורה 3 פונה לאישה"
+        return await pipeline._renumbered(asyncio.ensure_future(notes()), moved)
+    assert asyncio.run(go({3: 3, 4: 4})) == "משורה 3 פונה לאישה"
+    assert asyncio.run(go({3: 5})) == "משורה 5 פונה לאישה"
 
 
 def main() -> int:

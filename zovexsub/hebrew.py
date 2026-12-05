@@ -666,7 +666,7 @@ async def repair_spelling(segments: list[Segment], lines: list[str],
 
 
 async def research_notes(numbered: str, language: str, on_step=None,
-                         title: str = "") -> str:
+                         title: str = "", budget: float = 0.0) -> str:
     """בונה את מסמך ההנחיות בכמה קריאות מקבילות במקום אחת סדרתית.
 
     קודם זו הייתה קריאה אחת על כל הפרק, עם חיפוש גוגל, ובלי שום דיווח
@@ -772,7 +772,10 @@ async def research_notes(numbered: str, language: str, on_step=None,
     if on_step:
         await on_step(f"חוקר את התוכן 0/{total}", 0.0)
 
-    deadline = time.monotonic() + config.RESEARCH_BUDGET
+    # budget: חקר שרץ ברקע, במקביל ליישור התזמונים, אינו מעכב איש — ולכן
+    # מקבל תקרה רחבה יותר, ואימות ברשת שהיה נחתך מספיק לרוץ עד הסוף
+    budget = budget or config.RESEARCH_BUDGET
+    deadline = time.monotonic() + budget
     pulse = asyncio.create_task(ticker())
     jobs = [asyncio.ensure_future(call("דוברים", people()))]
     jobs += [asyncio.ensure_future(call(f"עובדות {i + 1}", facts(i, chunk)))
@@ -790,7 +793,7 @@ async def research_notes(numbered: str, language: str, on_step=None,
         job.cancel()
     if late:
         log.warning("חרגו מתקרת החקר (%.0fש) ונזנחו %d קריאות מתוך %d",
-                    config.RESEARCH_BUDGET, len(late), len(jobs))
+                    budget, len(late), len(jobs))
 
     parts = []
     for job in jobs:
@@ -838,12 +841,51 @@ async def research_notes(numbered: str, language: str, on_step=None,
     return notes
 
 
+def numbered_text(segments: list[Segment]) -> str:
+    """התמליל הממוספר שהחקר קורא — אותו פורמט בכל מקום שמתחיל חקר."""
+    return "\n".join(f"[{s.index}] {s.text}" for s in segments)
+
+
+_LINE_REF = re.compile(r"((?:מ|ב|ל|ו|עד )?שור(?:ה|ות)\s+|\[)(\d+)"
+                       r"(?:(\s*[-–]\s*|\s+עד\s+|\s*,\s*)(\d+))?")
+
+
+def renumber(notes: str, moved: dict[int, int]) -> str:
+    """מתקן מספרי שורות במסמך החקר אחרי שהשורות זזו.
+
+    החקר מתחיל מוקדם, לפני היישור ולפני השלמת הדיבור החסר — וההשלמה
+    מכניסה שורות חדשות באמצע ומספרת הכול מחדש. "משורה 412 הוא פונה
+    לאישה" חייב להצביע על אותה שורה גם אחרי המספור החדש. moved: מספר
+    ישן ← מספר חדש. שורה שנמחקה (הזיה) ממופה לשורה שאחריה"""
+    if not moved or not notes:
+        return notes
+    known = sorted(moved)
+
+    def to_new(old: int) -> int:
+        if old in moved:
+            return moved[old]
+        later = [k for k in known if k > old]
+        return moved[later[0]] if later else moved[known[-1]]
+
+    def swap(match: re.Match) -> str:
+        text = match.group(1) + str(to_new(int(match.group(2))))
+        if match.group(4):
+            text += match.group(3) + str(to_new(int(match.group(4))))
+        return text
+
+    return _LINE_REF.sub(swap, notes)
+
+
 async def build_hebrew(segments: list[Segment], language: str,
                        on_step=None, title: str = "",
-                       measured: dict[str, str] | None = None
+                       measured: dict[str, str] | None = None,
+                       research: "asyncio.Future | None" = None
                        ) -> tuple[list[str], str]:
-    """מחזיר את שורות העברית (באורך ובסדר של הסגמנטים) ואת מסמך ההנחיות."""
-    numbered = "\n".join(f"[{s.index}] {s.text}" for s in segments)
+    """מחזיר את שורות העברית (באורך ובסדר של הסגמנטים) ואת מסמך ההנחיות.
+
+    research: חקר שכבר התחיל ברקע (pipeline מתחיל אותו מוקדם, במקביל
+    לשלבים שאינם צריכים אותו). נכשל או חסר — רץ כאן כרגיל"""
+    numbered = numbered_text(segments)
 
     async def staged(label: str, coro):
         """מריץ שלב ומדווח כמה מהזמן שלו עבר בהמתנה למכסה.
@@ -859,8 +901,18 @@ async def build_hebrew(segments: list[Segment], language: str,
                  time.monotonic() - started, gemini.tally.report(label))
         return result
 
-    notes = await staged("חקר",
-                         research_notes(numbered, language, on_step, title))
+    notes = ""
+    if research is not None:
+        try:
+            if on_step and not research.done():
+                await on_step("מסיים את החקר שרץ ברקע", 0.0)
+            notes = await staged("חקר (ברקע)", research)
+        except Exception as exc:  # noqa: BLE001 — חוקרים מחדש כאן
+            log.warning("החקר ברקע נכשל (%s) — חוקר מחדש", exc)
+            notes = ""
+    if not notes:
+        notes = await staged("חקר",
+                             research_notes(numbered, language, on_step, title))
     if not notes:
         notes = "לא התקבל מסמך הנחיות. הסק מגדרים ונמענים מתוך הקונטקסט עצמו, בזהירות."
     # שמות שנקבעו בפרקים קודמים של אותה סדרה: חובה, לא הצעה
