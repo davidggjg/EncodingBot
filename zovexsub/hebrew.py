@@ -1021,6 +1021,14 @@ async def build_hebrew(segments: list[Segment], language: str,
         log.info("טורקית: %d שורות עם פנייה ודאית, %d דמויות עם מגדר מתואר",
                  tagged, len(names))
 
+    # מגדר לכל דמות בשם: תווית SDH ("[Luna over device]") + הקול שנמדד
+    from . import voicegender
+    cast = voicegender.cast_genders(segments)
+    if cast:
+        notes += voicegender.cast_note(cast)
+        log.info("מגדר דמויות (SDH + קול): %s",
+                 ", ".join(f"{k}={v}" for k, v in sorted(cast.items())))
+
     # המגדר נקבע פעם אחת, מזיהוי הדוברים, ונעוץ בכל חלון תרגום. קריאה
     # אחת קטנה שמייתרת סריקה שלמה אחריה
     if on_step:
@@ -1146,6 +1154,9 @@ async def build_hebrew(segments: list[Segment], language: str,
 
     # בדיקות בקוד: שם אחד בצורה אחת לכל הסרט (ולכל הסדרה), ופיסוק נקי
     lines = consistent_names(segments, lines, title)
+    lines, same = qa_checks.same_lyrics([s.text for s in segments], lines)
+    if same:
+        log.info("שירים: %d שורות חוזרות יושרו לאותו תרגום", same)
     return lines, notes
 
 

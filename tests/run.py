@@ -6530,6 +6530,30 @@ def _():
     assert not cleanup.has_foreign("OK.") and not cleanup.has_foreign("אה...")
 
 
+@check("SDH: [Luna over device] מזוהה כלונה, מגדר דמות מתווית+קול, ושורת שיר חוזרת מתורגמת אותו דבר")
+def _():
+    from zovexsub import multisub, voicegender as vg, qa_checks as q
+    assert multisub.speaker_tag("[Luna over device] Raven, where?") == "Luna"
+    assert multisub.speaker_tag("[Raven whispers] Luna.") == "Raven"
+    assert multisub.speaker_tag("[man 4 mutters] Move!") == "man 4"
+    assert multisub.speaker_tag("[exhales] You sure") == ""
+
+    class S:
+        def __init__(self, who, voice):
+            self.refs = {"who": who, vg.VOICE_KEY: voice}
+    segs = [S("Luna", vg.FEMALE), S("Raven", vg.FEMALE), S("Raven", vg.FEMALE),
+            S("Kayden", vg.MALE), S("Mixed", vg.MALE), S("Mixed", vg.FEMALE),
+            S("woman", vg.FEMALE), S("Raven / Chloe", vg.MALE)]
+    cast = vg.cast_genders(segs)
+    assert cast == {"Luna": "נקבה", "Raven": "נקבה", "Kayden": "זכר"}, cast
+    assert "Luna — נקבה" in vg.cast_note(cast) and vg.cast_note({}) == ""
+
+    src = ["♪ No one makes me feel ♪", "-♪ Way ♪ -I'm glad", "♪ No one makes me feel ♪"]
+    he = ["♪ איש לא גורם לי להרגיש ♪", "שמחה שבאת", "♪ אף אחד אינו גורם לי להרגיש ♪"]
+    out, n = q.same_lyrics(src, he)
+    assert n == 1 and out[2] == he[0] and out[1] == he[1]
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew

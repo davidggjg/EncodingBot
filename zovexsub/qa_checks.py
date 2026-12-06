@@ -180,6 +180,40 @@ def apply_fixes(lines: list[str], fixes: dict[str, str]) -> tuple[list[str], lis
     return out, changed
 
 
+# ── שירים ──────────────────────────────────────────────────────
+def _lyric_key(text: str) -> str:
+    """מפתח לשורת שיר שלמה, או ריק אם השורה אינה רק שיר."""
+    plain = re.sub(r"<[^>]+>|\[[^\]]*\]", " ", text or "")
+    plain = re.sub(r"(^|\s)-\s*", " ", plain).strip()
+    if not plain.startswith("♪") or not plain.endswith("♪"):
+        return ""
+    inner = plain.strip("♪ ")
+    if "♪" in inner:              # שני קטעי שיר באותה שורה — לא נוגעים
+        return ""
+    return re.sub(r"[^\w']+", " ", inner.lower()).strip()
+
+
+def same_lyrics(sources: list[str], lines: list[str]) -> tuple[list[str], int]:
+    """שורת שיר שחוזרת במקור — אותו תרגום בכל פעם.
+
+    נמדד אצל המשתמש: אותו פזמון יצא פעם "איש לא גורם לי" ופעם "אף אחד
+    אינו גורם לי", פעם "כשאתה כל כך רחוק" ופעם "כשאת כה רחוקה". התרגום
+    הראשון נשמר (מנצח רק אם יש בו עברית)"""
+    first: dict[str, str] = {}
+    out = list(lines)
+    changed = 0
+    for index, source in enumerate(sources):
+        key = _lyric_key(source)
+        if not key or index >= len(out) or not re.search(r"[א-ת]", out[index] or ""):
+            continue
+        if key not in first:
+            first[key] = out[index]
+        elif out[index] != first[key]:
+            out[index] = first[key]
+            changed += 1
+    return out, changed
+
+
 # ── פיסוק ──────────────────────────────────────────────────────
 _PUNCT_RULES = [
     (re.compile(r"[ \t]{2,}"), " "),

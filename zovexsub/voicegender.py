@@ -272,3 +272,46 @@ async def label(audio: Path, segments: list, work: Path) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001
         log.warning("מגדר מהקול נכשל (%s) — ממשיכים לפי ההקשר", exc)
         return {}
+
+
+# תוויות SDH שאינן דמות: "man 2", "woman", "narrator". למגדר שלהן אין
+# צורך בקול — הן כבר אומרות אותו — ואין להן שם שפונים אליו
+_GENERIC = {"man", "woman", "boy", "girl", "guy", "lady", "narrator", "voice",
+            "announcer", "reporter", "newscaster", "officer", "guard", "all",
+            "both", "crowd", "people", "kid", "child", "operator", "pilot"}
+
+
+def cast_genders(segments: list) -> dict[str, str]:
+    """שם דמות (מתווית SDH) ← זכר/נקבה, לפי הקול שנמדד בשורות שלה.
+
+    ההבדל מ-per_speaker: כאן המפתח הוא **שם** שמופיע בדיאלוג. כשרייבן
+    אומרת "לונה, ..." או כשהשיחה כולה היא בין רייבן ללונה, המתרגם צריך
+    לדעת שלונה אישה — ובלי זה פנו אליה בזכר לאורך כל הסרט Omega.
+    שני מקורות בלתי תלויים מסכימים: תווית ה-SDH אומרת מי מדבר, והקול
+    אומר את המגדר. מספיקה שורה אחת בטוחה, כל עוד אין אף שורה סותרת"""
+    votes: dict[str, list[str]] = {}
+    for segment in segments:
+        refs = getattr(segment, "refs", None) or {}
+        who, said = refs.get("who", ""), refs.get(VOICE_KEY, "")
+        # שורה עם שני דוברים ("Raven / Chloe") — אי אפשר לדעת של מי הקול
+        if not who or not said or "/" in who:
+            continue
+        if who.split()[0].lower() in _GENERIC:
+            continue
+        votes.setdefault(who, []).append(said)
+    out: dict[str, str] = {}
+    for who, said in votes.items():
+        top = max((MALE, FEMALE), key=said.count)
+        share = said.count(top) / len(said)
+        if share == 1.0 or (len(said) >= 3 and share >= config.VOICE_GENDER_AGREE):
+            out[who] = "זכר" if top == MALE else "נקבה"
+    return out
+
+
+def cast_note(cast: dict[str, str]) -> str:
+    if not cast:
+        return ""
+    rows = ", ".join(f"{who} — {gender}" for who, gender in sorted(cast.items()))
+    return ("\n\nמגדר הדמויות (שם מכתוביות לכבדי שמיעה + הקול שנמדד בשורות "
+            f"שלהן — נתון, לא ניחוש): {rows}. כשפונים לדמות כזאת, בשמה או "
+            "בשיחה שבה היא הנמענת, הפנייה היא במגדר הזה לאורך כל הסרט.\n")

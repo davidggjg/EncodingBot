@@ -91,6 +91,13 @@ _NOT_NAMES = {"spanish", "french", "english", "hebrew", "arabic", "german",
               "portuguese", "turkish", "latin", "music", "song", "in",
               "speaking", "continues", "indistinct", "distant", "muffled"}
 _BRACKET = re.compile(r"^\s*-?\s*[\[(]([^\])]{1,32})[\])]\s*:?\s*(?=[^\s\[(])")
+_DESCRIBED = re.compile(
+    r"(?:'s)?\s+(?:(?:over|on|via|through|into)\s+(?:the\s+)?"
+    r"(?:device|comms?|radio|phone|intercom|speakers?|screen|tv|pa|video|"
+    r"monitor|headset|walkie(?:-talkie)?|loudspeaker|recording)"
+    r"|whispers?|whispering|mutters?|muttering|shouts?|shouting|yells?|"
+    r"sighs?|chuckles?|laughs?|sobs?|softly|continues|speech indistinct)\b.*$",
+    re.IGNORECASE)
 _CAPS = re.compile(r"^\s*-?\s*([A-Z][A-Z .'\-]{1,24}):\s+\S")
 
 
@@ -104,6 +111,11 @@ def speaker_tag(text: str) -> str:
     for row in (text or "").split("\n"):
         found = _BRACKET.match(row)
         name = found.group(1).strip() if found else ""
+        # "[Luna over device]", "[Raven over comms]", "[Raven whispers]" —
+        # השם ואחריו תיאור של איך נשמע הקול. בלי הניקוי הזה התווית כולה
+        # נפסלה, ולונה מהסרט Omega לא זוהתה אף פעם (פנו אליה בזכר)
+        if found:
+            name = _DESCRIBED.sub("", name).strip()
         if found:
             words = name.replace("#", " ").split()
             if not words or any(
