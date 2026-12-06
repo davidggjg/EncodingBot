@@ -6435,6 +6435,11 @@ def _():
     gem, groq = "AIza" + "x" * 35, "gsk_" + "y" * 40
     assert keyadmin.detect(gem) == "gemini" and keyadmin.detect(groq) == "groq"
     assert keyadmin.detect("hello") == "" and keyadmin.mask(gem) == "AIzaxx…xxxx"
+    # הפורמט החדש של AI Studio — AQ.
+    new_gem = "AQ.Ab8RN6" + "z" * 40
+    assert keyadmin.detect(new_gem) == "gemini"
+    assert keyadmin.split_keys(f"/addkey {new_gem}") == [new_gem]
+    assert keyadmin.detect("AQ.") == ""
     assert keyadmin.split_keys(f"{gem}, {gem}\n{groq} junk") == [gem, groq]
     root = Path(tempfile.mkdtemp())
     env = root / ".env"

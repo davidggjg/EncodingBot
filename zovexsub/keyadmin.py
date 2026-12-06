@@ -5,7 +5,9 @@
 ומאגרי המפתחות של ג'ימיני מקבלים את המפתח החדש מיד — גם באמצע עבודה.
 ה-.env נכתב באותו רגע, כך שהמפתח שורד גם הפעלה מחדש.
 
-זיהוי הספק לפי צורת המפתח: AIza… הוא ג'ימיני, gsk_… הוא Groq.
+זיהוי הספק לפי צורת המפתח: AQ.… או AIza… הוא ג'ימיני, gsk_… הוא Groq.
+מאמצע 2026 AI Studio מנפיק רק מפתחות AQ. ("Auth keys") — הם עובדים
+בכותרת x-goog-api-key בדיוק כמו הישנים.
 
 אבטחה: ההודעה שבה הודבק המפתח נמחקת מהצ'אט מיד אחרי הקריאה, ובכל
 תצוגה המפתח מוסתר (6 תווים ראשונים ו-4 אחרונים).
@@ -45,7 +47,9 @@ def mask(key: str) -> str:
 
 
 def detect(key: str) -> str:
-    if key.startswith("AIza") and len(key) >= 30:
+    # AQ. — הפורמט החדש של AI Studio (מאמצע 2026). AIza — הישן
+    if (key.startswith("AQ.") and len(key) >= 20) or \
+            (key.startswith("AIza") and len(key) >= 30):
         return "gemini"
     if key.startswith("gsk_") and len(key) >= 30:
         return "groq"
@@ -209,7 +213,8 @@ async def handle(name: str, text: str, chat, message_id: int, say, delete) -> bo
         if rest:
             await delete(chat, message_id)
         if not found:
-            await say(chat, "לא מצאתי מפתח. ג'ימיני מתחיל ב-<code>AIza</code>, "
+            await say(chat, "לא מצאתי מפתח. ג'ימיני מתחיל ב-<code>AQ.</code> (או "
+                            "<code>AIza</code> בישנים), "
                             "Groq ב-<code>gsk_</code>.\nשימוש: "
                             "<code>/addkey המפתח</code>")
             return True
