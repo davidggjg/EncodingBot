@@ -6428,6 +6428,71 @@ def _():
     assert asyncio.run(go({3: 5})) == "משורה 5 פונה לאישה"
 
 
+@check("ניהול מפתחות מהבוט: הוספה בלי הפעלה מחדש, .env נכתב, מחיקה, הסתרה, ומחיקת ההודעה")
+def _():
+    import asyncio, tempfile
+    from zovexsub import keyadmin, keypool, config, botmenu
+    gem, groq = "AIza" + "x" * 35, "gsk_" + "y" * 40
+    assert keyadmin.detect(gem) == "gemini" and keyadmin.detect(groq) == "groq"
+    assert keyadmin.detect("hello") == "" and keyadmin.mask(gem) == "AIzaxx…xxxx"
+    assert keyadmin.split_keys(f"{gem}, {gem}\n{groq} junk") == [gem, groq]
+    root = Path(tempfile.mkdtemp())
+    env = root / ".env"
+    env.write_text('BOT_TOKEN=abc\nGEMINI_API_KEYS=AIzaOLD' + "o" * 32 + '\nGROQ_API_KEYS="gsk_a' + "a" * 35 + ',\ngsk_b' + "b" * 35 + '"\nX=1\n', encoding="utf-8")
+    old_env, old_gem, old_groq = keyadmin.ENV_FILE, list(config.GEMINI_API_KEYS), list(config.GROQ_API_KEYS)
+    keyadmin.ENV_FILE = env
+    config.GEMINI_API_KEYS[:] = ["AIzaOLD" + "o" * 32]
+    config.GROQ_API_KEYS[:] = ["gsk_a" + "a" * 35, "gsk_b" + "b" * 35]
+    pool = keypool.KeyPool("gemini-test", config.GEMINI_API_KEYS)
+    sent: list[str] = []
+    deleted: list[int] = []
+
+    async def say(chat, text, **_):
+        sent.append(text)
+
+    async def delete(chat, message_id):
+        deleted.append(message_id)
+
+    async def fake_probe(provider, key):
+        return ("bad", "פסול") if key.endswith("zzzz") else ("ok", "עובד")
+    real_probe = keyadmin.probe
+    keyadmin.probe = fake_probe
+    try:
+        bad = "AIza" + "q" * 31 + "zzzz"
+        asyncio.run(keyadmin.handle("/addkey", f"/addkey {gem} {bad} {groq}",
+                                    1, 77, say, delete))
+        assert deleted == [77]                       # ההודעה עם המפתח נמחקה
+        assert gem in config.GEMINI_API_KEYS and bad not in config.GEMINI_API_KEYS
+        assert groq in config.GROQ_API_KEYS
+        assert gem in pool._keys                     # המאגר החי קיבל אותו מיד
+        text = env.read_text(encoding="utf-8")
+        assert f"GEMINI_API_KEYS=AIzaOLD{'o' * 32},{gem}" in text
+        assert text.count("GROQ_API_KEYS=") == 1 and "gsk_b" in text and groq in text
+        assert "BOT_TOKEN=abc" in text and "X=1" in text   # שאר הקובץ לא נגע
+        assert gem not in sent[-1] and "AIzaxx…" in sent[-1]   # מוסתר בתשובה
+        # כפילות לא נוספת שוב
+        assert keyadmin.add([gem]) == ([], [gem])
+        # מחיקה לפי מספר; המפתח האחרון מוגן
+        asyncio.run(keyadmin.handle("/delkey", "/delkey gemini 1", 1, 78, say, delete))
+        assert config.GEMINI_API_KEYS == [gem] and pool._keys == [gem]
+        try:
+            keyadmin.remove("gemini", 1)
+            assert False, "המפתח האחרון נמחק"
+        except ValueError:
+            pass
+        asyncio.run(keyadmin.handle("/keys", "/keys", 1, 79, say, delete))
+        assert "ג'ימיני" in sent[-1] and gem not in sent[-1]
+        # הפקודות מחוברות לתפריט המנהל
+        src = inspect.getsource(botmenu._owner_command)
+        assert "keyadmin.handle" in src and "deleteMessage" in src
+        assert "/admin" in src and "addkey" in botmenu.ADMIN_MENU
+    finally:
+        keyadmin.probe = real_probe
+        keyadmin.ENV_FILE = old_env
+        config.GEMINI_API_KEYS[:] = old_gem
+        config.GROQ_API_KEYS[:] = old_groq
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

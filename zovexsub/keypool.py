@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import weakref
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +68,47 @@ class Budget:
         return f"קצב משותף {self.rate:.0f}/{self.ceiling} לדקה"
 
 
+# כל המאגרים החיים, כדי שמפתח שנוסף מהבוט ייכנס לשימוש בלי הפעלה מחדש.
+# WeakSet: מאגר של Groq נוצר לכל תמלול, ואסור שיישאר כאן לנצח
+_registry: "weakref.WeakSet[KeyPool]" = weakref.WeakSet()
+
+
+def _provider(name: str) -> str:
+    return "groq" if name.startswith("groq") else "gemini"
+
+
+def sync(provider: str, keys: list[str]) -> int:
+    """מעדכן את כל המאגרים החיים של הספק. מחזיר כמה עודכנו."""
+    count = 0
+    for pool in list(_registry):
+        if _provider(pool.name) == provider:
+            pool.replace_keys(keys)
+            count += 1
+    return count
+
+
+def usage(provider: str) -> dict[str, str]:
+    """מפתח ← "N בדקה האחרונה · קירור" — מכל המאגרים החיים של הספק."""
+    now = time.monotonic()
+    used: dict[str, int] = {}
+    cold: dict[str, float] = {}
+    for pool in list(_registry):
+        if _provider(pool.name) != provider:
+            continue
+        for key, stamps in pool._sent.items():
+            used[key] = used.get(key, 0) + len([t for t in stamps if now - t < 60.0])
+        for key, until in pool._until.items():
+            if until > now:
+                cold[key] = max(cold.get(key, 0.0), until - now)
+    out = {}
+    for key in set(used) | set(cold):
+        text = f"{used.get(key, 0)} בדקה האחרונה"
+        if key in cold:
+            text += f" · קירור {cold[key]:.0f}ש"
+        out[key] = text
+    return out
+
+
 class KeyPool:
     def __init__(self, name: str, keys: list[str], cooldown: float = 60.0,
                  rpm: int = 0, shared: "Budget | None" = None):
@@ -82,6 +124,16 @@ class KeyPool:
         # עם דלי אסימונים הקריאות נפרשות מראש ו-429 כמעט לא מתרחש
         self._rpm = max(0, rpm)
         self._sent: dict[str, list[float]] = {}
+        _registry.add(self)
+
+    def replace_keys(self, keys: list[str]) -> None:
+        """רשימת מפתחות חדשה (הוספה/מחיקה מתוך הבוט). הקירור והמכסה של
+        מפתחות שנשארו נשמרים; מפתח שנמחק נשכח"""
+        self._keys = list(keys)
+        for gone in set(self._until) - set(keys):
+            self._until.pop(gone, None)
+        for gone in set(self._sent) - set(keys):
+            self._sent.pop(gone, None)
 
     def _room(self, key: str, now: float) -> bool:
         """האם המפתח הזה עוד בתוך המכסה לדקה שלו."""

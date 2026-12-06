@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import asyncio
 import logging
 import shutil
@@ -732,6 +733,49 @@ async def _permitted(payload: dict, kind: str) -> bool:
     return False
 
 
+ADMIN_MENU = (
+    "<b>🛠️ תפריט מנהל</b>\n\n"
+    "<b>🔑 מפתחות</b>\n"
+    "/keys — רשימה ושימוש · /testkeys — בדיקה אמיתית של כולם\n"
+    "<code>/addkey מפתח</code> — הוספה, בלי הפעלה מחדש\n"
+    "<code>/delkey gemini 3</code> — מחיקה לפי מספר\n\n"
+    "<b>👥 משתמשים</b>\n"
+    "/users — מורשים · <code>/approve מזהה</code> · <code>/remove מזהה</code>\n\n"
+    "<b>📡 שידור חי</b>\n"
+    "/records — מתוזמנים · <code>/record</code> — תזמון · "
+    "<code>/unrecord מזהה</code>\n\n"
+    "<b>🎬 קבצים</b>\n"
+    "<code>/cut נתיב טווחים</code> — חיתוך פרסומות · "
+    "<code>/sendfile נתיב | כיתוב</code> — שליחת קובץ מהשרת"
+)
+
+# הפקודות שמופיעות בתפריט "/" של טלגרם — רק בצ'אט של המנהל
+OWNER_COMMANDS = [
+    ("admin", "תפריט מנהל"),
+    ("keys", "מפתחות ושימוש"),
+    ("testkeys", "בדיקת כל המפתחות"),
+    ("addkey", "הוספת מפתח"),
+    ("delkey", "מחיקת מפתח"),
+    ("users", "משתמשים מורשים"),
+    ("records", "שידורים מתוזמנים"),
+]
+
+
+async def install_commands() -> None:
+    """רושם את פקודות המנהל בתפריט של טלגרם, רק בצ'אט שלו."""
+    owner = allowlist.owner()
+    if not owner:
+        return
+    try:
+        await localbot.call(
+            "setMyCommands", read=30.0,
+            commands=json.dumps([{"command": c, "description": d}
+                                 for c, d in OWNER_COMMANDS], ensure_ascii=False),
+            scope=json.dumps({"type": "chat", "chat_id": owner}))
+    except Exception as exc:  # noqa: BLE001 — תפריט אינו תנאי לשום דבר
+        log.warning("רישום תפריט הפקודות נכשל: %s", exc)
+
+
 async def _owner_command(message: dict) -> bool:
     """פקודות ניהול מתוך הצ'אט של המנהל. מחזיר אם טופלה פקודה."""
     who, _, _ = _who(message)
@@ -745,6 +789,25 @@ async def _owner_command(message: dict) -> bool:
     name = parts[0].split("@", 1)[0].lower()
     target = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 0
 
+    if name in ("/keys", "/addkey", "/delkey", "/testkeys"):
+        from . import keyadmin
+
+        async def delete(where, message_id: int) -> None:
+            try:
+                await localbot.call("deleteMessage", chat_id=where,
+                                    message_id=message_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("לא הצלחתי למחוק את ההודעה עם המפתח: %s", exc)
+                await localbot.say(where, "⚠️ לא הצלחתי למחוק את ההודעה "
+                                          "עם המפתח — מחק אותה ידנית")
+
+        await keyadmin.handle(name, text, chat, message.get("message_id") or 0,
+                              localbot.say, delete)
+        return True
+    if name in ("/admin", "/menu"):
+        await localbot.say(chat, ADMIN_MENU)
+        await install_commands()
+        return True
     if name == "/cut":
         rest = text.split(None, 1)[1] if len(parts) > 1 else ""
         if on_cut is not None:
@@ -978,6 +1041,7 @@ def start() -> None:
                   config.BOT_API_URL or "חסר")
         return
     _loop = asyncio.create_task(_supervise())
+    asyncio.create_task(install_commands())
     log.info("מאזין ללחיצות כפתורים בבוט · %s", config.BOT_API_URL)
 
 
