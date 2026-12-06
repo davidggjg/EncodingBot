@@ -6511,6 +6511,25 @@ def _():
     assert "שפה זרה" in qa_checks.suspects([C()])[0][1]
 
 
+@check("איחוד שמות לא מוחק מילת יחס (למוצב/במוצב/שמוצב), ו-Uh נתפס כלא מתורגם")
+def _():
+    from zovexsub import cleanup, qa_checks as q
+    src = ["You will arrive on anchor nine. Outpost seven.",
+           "It said Outpost two was clear.", "You are going to Outpost nine?",
+           "Go to Outpost nine.", "Anything to report at Outpost seven?",
+           "Jake is here.", "I saw Jake today", "Where is Jake?"]
+    he = ["את תגיעי לעוגן 9. מוצב 7.", "היה כתוב שמוצב 2 נקי.",
+          "את הולכת למוצב 9?", "סע למוצב 9.", "יש משהו לדווח במוצב 7?",
+          "ג׳ייק כאן.", "ראיתי את ג׳ייק היום", "איפה לג׳יק?"]
+    forms, fixes = q.name_forms(src, he)
+    assert forms["Outpost"] == "מוצב", forms
+    out = q.apply_fixes(he, fixes)[0]
+    assert out[1:5] == he[1:5], out          # מילות היחס נשארו
+    assert out[7] == "איפה לג׳ייק?", out     # כתיב שגוי עדיין מתוקן
+    assert cleanup.has_foreign("Uh...") and cleanup.has_foreign("Um")
+    assert not cleanup.has_foreign("OK.") and not cleanup.has_foreign("אה...")
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew

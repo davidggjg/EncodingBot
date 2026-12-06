@@ -139,7 +139,14 @@ def untranslated(text: str) -> bool:
     """
     if not text or HEBREW.search(text):
         return False
-    return bool(FOREIGN.search(text)) or bool(_LATIN_WORD.search(text))
+    return (bool(FOREIGN.search(text)) or bool(_LATIN_WORD.search(text))
+            or bool(_SHORT_WORD.search(text)))
+
+
+# מילה לטינית של שתי אותיות עם אות קטנה: "Uh", "Um", "Oh". נמדד אצל
+# המשתמש — "Uh..." עבר פעמיים לקובץ הסופי, כי הבדיקה דרשה שלוש אותיות.
+# ראשי תיבות באותיות גדולות (OK, TV) נשארים מותרים
+_SHORT_WORD = re.compile(r"(?<![A-Za-z])(?=[A-Za-z]{2}(?![A-Za-z]))[A-Za-z]?[a-z][A-Za-z]?")
 
 
 def english_line(text: str) -> bool:

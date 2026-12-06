@@ -108,7 +108,10 @@ def _form_for(rows: list[int], lines: list[str]) -> tuple[str, Counter]:
         counts.update(bases)
     if not counts:
         return "", counts
-    form, hits = counts.most_common(1)[0]
+    # בתיקו — הצורה הארוכה. "מוצב", "וצב" ו"צב" נספרות אותו מספר פעמים
+    # (אותיות "שימוש" שהן בעצם חלק מהמילה), והראשונה ברשימה ניצחה במקרה
+    hits = max(counts.values())
+    form = max((w for w, n in counts.items() if n == hits), key=len)
     if hits < max(2, 0.4 * len(rows)) or len(form) < 2:
         return "", counts
     return form, counts
@@ -140,6 +143,13 @@ def name_forms(sources: list[str], lines: list[str],
             if other == canon:
                 continue
             if not (_close(other, canon) or other == form):
+                continue
+            # אותיות שימוש אינן כתיב אחר: "למוצב" ו"במוצב" הן "מוצב" עם
+            # מילת יחס. נמדד אצל המשתמש — "את הולכת למוצב 9" יצא "את
+            # הולכת מוצב 9", בכל הסרט. הבסיס בלי האותיות מתוקן בנפרד,
+            # ו-apply_fixes משאירה את האותיות שלפניו
+            if any(base == canon or _close(base, canon)
+                   for base in _bases(other)[1:]):
                 continue
             # הגרסה חייבת להיות קשורה לשם: לא מילה נפוצה שנראית דומה
             if everywhere[other] > 2 * hits + 1:
