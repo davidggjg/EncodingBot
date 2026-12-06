@@ -665,6 +665,97 @@ async def repair_spelling(segments: list[Segment], lines: list[str],
     return lines
 
 
+CONDENSE_SYSTEM = (
+    "אתה עורך כתוביות עברית מקצועי. השורות שתקבל מהירות מדי לקריאה בזמן "
+    "שהן על המסך, וצריך לקצר כל אחת עד אורך היעד שלה — כמו שעורך כתוביות "
+    "מקצועי עושה. מותר: להשמיט מילות מילוי (טוב, אז, נו, אתה יודע), חזרות "
+    "וכפילויות ('בתי, ילדתי' ← 'ילדתי'), פנייה שחוזרת על עצמה, ולנסח קצר "
+    "יותר באותה משמעות. אסור: לשנות את המשמעות, את מגדר הדובר או הנמען, "
+    "שמות, מספרים או את הטון; אסור להוסיף מידע. מקף דו-שיח בתחילת שורה "
+    "נשאר. אם אי אפשר לקצר בלי לאבד משמעות — החזר את השורה כמו שהיא."
+)
+
+
+def too_fast(segments: list[Segment], lines: list[str]) -> dict[int, int]:
+    """שורה ← אורך היעד בתווים, לשורות שאי אפשר לקרוא בזמן שלהן.
+
+    הזמן שנמדד: מתחילת השורה עד תחילת הבאה (לא יותר מ-7 שניות) — כי
+    כתובית יכולה להישאר על המסך גם בשקט שאחרי הדיבור. רק מה שמהיר מדי
+    גם בזמן הזה מקוצר; השאר נשאר מילה במילה"""
+    out: dict[int, int] = {}
+    for index, segment in enumerate(segments):
+        text = (lines[index] if index < len(lines) else "") or ""
+        letters = len(" ".join(text.split()))
+        if letters < 12:
+            continue
+        end = segment.end
+        if index + 1 < len(segments):
+            end = max(end, min(segments[index + 1].start, segment.start + 7.0))
+        span = max(0.3, end - segment.start)
+        if letters / span > config.CONDENSE_CPS:
+            out[index] = max(8, int(span * config.CONDENSE_TARGET_CPS))
+    return out
+
+
+async def condense(segments: list[Segment], lines: list[str],
+                   notes: str = "", on_step=None) -> list[str]:
+    """מקצר שורות שמהירות מדי לקריאה, בלי לגעת במשמעות ובמגדר."""
+    if not config.CONDENSE:
+        return lines
+    marked = too_fast(segments, lines)
+    if not marked:
+        return lines
+    if len(marked) > config.CONDENSE_MAX_LINES:
+        # המון שורות מהירות — כנראה תזמון שבור ולא ניסוח. הקיצור לא יציל
+        log.warning("%d שורות מהירות מדי — יותר מדי לקיצור, מקצר רק את "
+                    "%d המהירות ביותר", len(marked), config.CONDENSE_MAX_LINES)
+        fastest = sorted(marked, key=lambda i: marked[i] / max(1, len(lines[i])))
+        marked = {i: marked[i] for i in fastest[:config.CONDENSE_MAX_LINES]}
+    if on_step:
+        await on_step(f"מקצר {len(marked)} שורות מהירות לקריאה", QUALITY_TO)
+    listing = "\n".join(
+        f"[{i}] מקור: {segments[i].text}\n[{i}] עברית ({len(lines[i])} תווים, "
+        f"יעד עד {target}): {lines[i]}"
+        for i, target in sorted(marked.items()))
+    schema = {
+        "type": "object",
+        "properties": {"lines": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"i": {"type": "integer"},
+                           "he": {"type": "string"}},
+            "required": ["i", "he"]}}},
+        "required": ["lines"],
+    }
+    try:
+        result = await asyncio.wait_for(gemini.ask_json(
+            CONDENSE_SYSTEM + "\n\nמגדר הדמויות והנמענים לפי מסמך ההנחיות:\n"
+            + _cap(gender_table(notes) or "", 1500),
+            f"{listing}\n\nהחזר JSON: {{\"lines\": [{{\"i\": <אינדקס>, "
+            f"\"he\": \"<השורה המקוצרת>\"}}]}}",
+            schema=schema, temperature=0.0),
+            timeout=max(30.0, config.REPAIR_TIMEOUT))
+    except (asyncio.TimeoutError, gemini.GeminiError) as exc:
+        log.warning("קיצור השורות המהירות נכשל (%s) — ממשיכים בלעדיו", exc)
+        return lines
+    done = 0
+    for index, text in _collect(result).items():
+        text = " ".join((text or "").split())
+        old = lines[index] if 0 <= index < len(lines) else ""
+        if index not in marked or not text or text == old:
+            continue
+        # שומרים רק קיצור אמיתי, בעברית, בלי מספר שאבד ובלי אות זרה
+        if (len(text) >= len(old) * 0.95 or not cleanup.HEBREW.search(text)
+                or cleanup.has_foreign(text)
+                or sorted(_digits(old)) != sorted(_digits(text))
+                or len(text) < len(old) * 0.4):
+            continue
+        log.info("קיצור [%d]: %s ⇐ %s", index, text[:50], old[:50])
+        lines[index] = text
+        done += 1
+    log.info("קיצור לקריאה: %d מתוך %d שורות מהירות", done, len(marked))
+    return lines
+
+
 async def research_notes(numbered: str, language: str, on_step=None,
                          title: str = "", budget: float = 0.0) -> str:
     """בונה את מסמך ההנחיות בכמה קריאות מקבילות במקום אחת סדרתית.
@@ -918,6 +1009,18 @@ async def build_hebrew(segments: list[Segment], language: str,
     # שמות שנקבעו בפרקים קודמים של אותה סדרה: חובה, לא הצעה
     notes += qa_checks.series_note(title)
 
+    # טורקית — רוב השימוש בבוט. אין בה מין דקדוקי, אבל יש סימנים ודאיים:
+    # Bey/Hanım אחרי שם, ופנייה ישירה (kızım, oğlum, abla, abi). הם
+    # מוצמדים לשורות כ-↳ מגדר ונכנסים למסמך ההנחיות, יחד עם מדריך תעתיק
+    from . import turkish
+    sources = [s.text for s in segments] + [
+        (getattr(s, "refs", None) or {}).get("tr", "") for s in segments]
+    if language.lower().startswith(("tr", "turk")) or turkish.looks_turkish(sources):
+        tagged, names = turkish.attach(segments)
+        notes += turkish.notes_for(names)
+        log.info("טורקית: %d שורות עם פנייה ודאית, %d דמויות עם מגדר מתואר",
+                 tagged, len(names))
+
     # המגדר נקבע פעם אחת, מזיהוי הדוברים, ונעוץ בכל חלון תרגום. קריאה
     # אחת קטנה שמייתרת סריקה שלמה אחריה
     if on_step:
@@ -1036,6 +1139,10 @@ async def build_hebrew(segments: list[Segment], language: str,
 
     # אחרון: שגיאות כתיב. אחרי כל מה שמשנה טקסט, כדי שלא ייווצרו חדשות
     lines = await repair_spelling(segments, lines, notes, on_step)
+
+    # שורות מהירות מדי לקריאה מקוצרות — אחרי כל מה שמשנה ניסוח, ולפני
+    # איחוד השמות (שרק מחליף צורה ואינו משנה אורך באופן ממשי)
+    lines = await condense(segments, lines, notes, on_step)
 
     # בדיקות בקוד: שם אחד בצורה אחת לכל הסרט (ולכל הסדרה), ופיסוק נקי
     lines = consistent_names(segments, lines, title)
@@ -1601,8 +1708,10 @@ REFS_NOTE = """מתחת לחלק מהשורות מופיעים (↳) נתוני�
 והפעלים מסמנים אם מדברים אל גבר או אל אישה, ומי מדבר — "tu es prête",
 "estás lista" ו-"أنتِ" הם פנייה לאישה. כשהגרסאות מסכימות על מגדר — זה המגדר.
 
-- "↳ מגדר:" הוא חישוב ודאי מצורת הפועל בפולנית/רוסית ("zrobiłeś" = פנייה
-  לגבר, "zrobiłam" = דוברת). זה הנתון החזק ביותר — עדיף על כל ניחוש.
+- "↳ מגדר:" הוא חישוב ודאי — מצורת הפועל בפולנית/רוסית ("zrobiłeś" = פנייה
+  לגבר, "zrobiłam" = דוברת), או מפנייה ישירה בטורקית ("Kızım," = בתי — פונים
+  לאישה; "..., oğlum" = בני — פונים לגבר; "Fikret Bey," — לגבר). זה הנתון
+  החזק ביותר — עדיף על כל ניחוש.
 - "↳ who:" הוא שם הדובר מכתוביות לכבדי שמיעה (mom, sister 1, Mitt). אמא,
   אחות, אישה — דוברת; אבא, אח, גבר — דובר. בשיחה בין שניים, הדובר של שורה
   אחת הוא בדרך כלל הנמען של הבאה.

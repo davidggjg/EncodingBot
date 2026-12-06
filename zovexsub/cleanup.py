@@ -99,7 +99,11 @@ def has_foreign(text: str) -> bool:
     לטינית אינה כאן בכוונה: שמות, מותגים ו-OK מופיעים בכתוביות
     עבריות באופן לגיטימי. אבל משפט באנגלית הוא לא שם. ראו english_line
     """
-    return bool(FOREIGN.search(text)) or english_line(text) or mixed_word(text)
+    # untranslated: שורה בלי אף אות עברית ועם מילה לטינית אחת לפחות.
+    # english_line דורשת שתי מילים, ולכן "¿No? ¿Lo olvidaron?" (מילה
+    # ארוכה אחת, השאר קצרות) עברה לקובץ הסופי בספרדית. נמדד אצל המשתמש
+    return (bool(FOREIGN.search(text)) or english_line(text)
+            or mixed_word(text) or untranslated(text))
 
 
 # מילה אחת שמערבבת כתבים: אותיות עבריות צמודות לאותיות לטיניות או לסימן

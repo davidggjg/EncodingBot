@@ -887,6 +887,13 @@ ALIGN_THREADS = _int("ALIGN_THREADS", 2)
 # הקובץ יושב ליד ה-.env ולא בתיקיית העבודה, שנמחקת בסוף כל עבודה
 # בדיקות איכות בקוד (qa_checks): מעל זה כתובית נחשבת מהירה מדי לקריאה
 QA_MAX_CPS = _int("QA_MAX_CPS", 20)
+# קיצור שורות שמהירות מדי לקריאה (hebrew.condense): מעל CONDENSE_CPS
+# תווים לשנייה השורה מנוסחת קצר יותר, עד CONDENSE_TARGET_CPS. כמו עורך
+# כתוביות מקצועי — אותה משמעות ואותו מגדר, פחות מילים
+CONDENSE = os.getenv("CONDENSE", "1") != "0"
+CONDENSE_CPS = float(os.getenv("CONDENSE_CPS") or QA_MAX_CPS)
+CONDENSE_TARGET_CPS = float(os.getenv("CONDENSE_TARGET_CPS") or 17)
+CONDENSE_MAX_LINES = _int("CONDENSE_MAX_LINES", 150)
 # מילון שמות לכל סדרה: פרק 2 כותב את השמות בדיוק כמו פרק 1
 SERIES_NAMES_FILE = os.getenv("SERIES_NAMES_FILE") or str(
     Path(__file__).resolve().parent.parent / "series_names.json")

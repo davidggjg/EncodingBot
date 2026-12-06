@@ -197,7 +197,7 @@ def tidy_punctuation(text: str) -> str:
 
 
 # ── שורות חשודות ───────────────────────────────────────────────
-_LATIN = re.compile(r"[A-Za-z]{3,}")
+_LATIN = re.compile(r"[A-Za-z\u00c0-\u024f]{3,}")
 
 
 def suspects(cues: list, limit: int = 15) -> list[tuple[float, str, str]]:
@@ -210,12 +210,12 @@ def suspects(cues: list, limit: int = 15) -> list[tuple[float, str, str]]:
         span = max(0.01, cue.end - cue.start)
         reasons = []
         if _LATIN.search(text):
-            reasons.append("נשארה אנגלית")
+            reasons.append("נשארה שפה זרה")
         if len(text) / span > config.QA_MAX_CPS:
             reasons.append(f"מהירה לקריאה ({len(text) / span:.0f} תווים לשנייה)")
         if reasons:
             out.append((cue.start, " · ".join(reasons), text))
-    # אנגלית שנשארה קודם — היא הכי בולטת לצופה
+    # שפה זרה שנשארה קודם — היא הכי בולטת לצופה
     out.sort(key=lambda item: (not item[1].startswith("נשארה"), item[0]))
     return out[:limit]
 

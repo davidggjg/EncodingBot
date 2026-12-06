@@ -6493,6 +6493,94 @@ def _():
         config.GROQ_API_KEYS[:] = old_groq
 
 
+@check("שורה בלי עברית עם מילה זרה אחת (¿No? ¿Lo olvidaron?) נתפסת כזרה ונשלחת לתרגום")
+def _():
+    from zovexsub import cleanup, qa_checks
+    assert cleanup.has_foreign("¿No? ¿Lo olvidaron?")
+    assert cleanup.foreign_lines(["שלום", "¿No? ¿Lo olvidaron?"]) == [1]
+    assert not cleanup.has_foreign("זה ה-FBI, OK?")       # שם/מותג בשורה עברית
+    assert not cleanup.has_foreign("שלום Bela")
+
+    class C:
+        start, end, text = 0.0, 3.0, "Çok güzel"
+    assert "שפה זרה" in qa_checks.suspects([C()])[0][1]
+
+
+@check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
+def _():
+    from zovexsub import turkish as t, hebrew
+    from zovexsub.stt import Segment
+    F, M = t.FEMALE, t.MALE
+    cases = {"Kızım, gel buraya.": F, "Ne yapıyorsun, oğlum?": M, "Anne!": F,
+             "Hayır anne.": F, "Tamam abla.": F, "Abi! Dur!": M,
+             "Fikret Bey, hoş geldiniz.": M, "İyi misin, Nisan Hanım?": F,
+             # אזכור ולא פנייה — שותקים
+             "Kızım geldi.": "", "Benim annem.": "", "Baba geldi mi?": "",
+             "Nisan Hanım geldi.": "", "Canım, gel.": "",
+             # שני דוברים באותה כתובית, שני מגדרים — לא מנחשים
+             "Gel, kızım. - Tamam baba.": ""}
+    for text, want in cases.items():
+        assert t.addressee(text) == want, (text, t.addressee(text))
+    assert t.lower("IŞIK İYİ") == "ışık iyi"
+    assert t.name_genders(["Fikret Bey geliyor.", "Nisan Hanımı gördüm",
+                           "Fikret Beyciğim"]) == {"Fikret": M, "Nisan": F}
+    assert t.looks_turkish(["Ne yapıyorsun, kızım? Bu çok güzel değil mi? "
+                            "Ben de geliyorum. Evet, tamam, hayır şey"] * 5)
+    assert not t.looks_turkish(["What are you doing? I don't know."] * 20)
+    segs = [Segment(index=i, start=i, end=i + 1, text=x) for i, x in enumerate(
+        ["Neslihan Hanım geldi.", "Neslihan, içeri gir.", "Kızım geldi."])]
+    tagged, names = t.attach(segs)
+    assert tagged == 1 and segs[1].refs["מגדר"] == "פונים אל: נקבה"
+    assert names == {"Neslihan": F} and "Neslihan=נקבה" in t.notes_for(names)
+    # פולנית/רוסית שכבר הכריעו את הנמען — לא נדרסות
+    segs[0].refs["מגדר"] = "פונים אל: זכר"
+    segs[0].text = "Anne!"
+    t.attach(segs[:1])
+    assert segs[0].refs["מגדר"] == "פונים אל: זכר"
+    body = inspect.getsource(hebrew.build_hebrew)
+    assert "turkish.attach(segments)" in body and "turkish.notes_for" in body
+    assert "טורקית" in hebrew.REFS_NOTE
+
+
+@check("קיצור שורות מהירות: רק מה שלא נקרא בזמן, שומר מספרים ועברית, וחוזר על כשל")
+def _():
+    import asyncio
+    from zovexsub import hebrew, gemini, config
+    from zovexsub.stt import Segment
+    segs = [Segment(index=0, start=0.0, end=1.0, text="My daughter, my child"),
+            Segment(index=1, start=1.0, end=4.0, text="ok"),
+            Segment(index=2, start=10.0, end=11.0, text="x"),
+            Segment(index=3, start=13.0, end=14.0, text="y")]
+    lines = ["בתי, ילדתי, איך הייתי עוזבת אותך?", "טוב.",
+             "יש לי 3 ילדים בבית שמחכים לי", "קצר"]
+    marked = hebrew.too_fast(segs, lines)
+    assert 0 in marked and 1 not in marked and 3 not in marked
+    # שורה 2: עד השורה הבאה יש 3 שניות — 28 תווים נקראים בזמן הזה
+    assert 2 not in marked
+    real = gemini.ask_json
+
+    async def fake(system, prompt, **kw):
+        return {"lines": [{"i": 0, "he": "ילדתי, איך הייתי עוזבת אותך?"}]}
+    gemini.ask_json = fake
+    try:
+        out = asyncio.run(hebrew.condense(segs, list(lines)))
+        assert out[0] == "ילדתי, איך הייתי עוזבת אותך?" and out[1:] == lines[1:]
+
+        async def lost(system, prompt, **kw):     # מספר שאבד — נדחה
+            return {"lines": [{"i": 0, "he": "ילדתי, 5"}]}
+        gemini.ask_json = lost
+        assert asyncio.run(hebrew.condense(segs, list(lines)))[0] == lines[0]
+
+        async def boom(system, prompt, **kw):
+            raise gemini.GeminiError("x")
+        gemini.ask_json = boom
+        assert asyncio.run(hebrew.condense(segs, list(lines))) == lines
+    finally:
+        gemini.ask_json = real
+    assert "condense(segments, lines, notes, on_step)" in inspect.getsource(
+        hebrew.build_hebrew)
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:
