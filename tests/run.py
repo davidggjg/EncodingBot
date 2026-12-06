@@ -6554,6 +6554,34 @@ def _():
     assert n == 1 and out[2] == he[0] and out[1] == he[1]
 
 
+@check("פרוקסי שנפל (Socks5Error Host unreachable): ניסיון אחרון ישיר, והסבר ברור")
+def _():
+    import asyncio, tempfile
+    from pathlib import Path
+    from zovexsub import fetch, config
+    err = ("ERROR: [generic] playlist: Unable to download webpage: ('[Errno 4] "
+           "Host unreachable', Socks5Error(4, 'Host unreachable'))")
+    assert fetch._proxy_down(err) and fetch._flaky(err)
+    assert fetch._browser_args("https://a.com/x.m3u8", proxy=fetch.DIRECT)[:2] == ["--proxy", ""]
+    seen = []
+    old = (fetch._ytdlp_once, config.FETCH_PROXY, config.FETCH_PROXY_HOSTS, fetch.PROXY_PAUSE)
+
+    async def once(url, work, on_progress=None, fmt="", mode="origin", proxy=""):
+        seen.append(proxy)
+        if proxy != fetch.DIRECT:
+            raise fetch.FetchError(err)
+        return work / "source.mp4"
+    try:
+        fetch._ytdlp_once = once
+        config.FETCH_PROXY, config.FETCH_PROXY_HOSTS = "socks5://127.0.0.1:40000", []
+        fetch.PROXY_PAUSE = 0
+        got = asyncio.run(fetch._ytdlp("https://a.com/x.m3u8", Path(tempfile.mkdtemp())))
+    finally:
+        fetch._ytdlp_once, config.FETCH_PROXY, config.FETCH_PROXY_HOSTS, fetch.PROXY_PAUSE = old
+    assert got.name == "source.mp4" and seen[-1] == fetch.DIRECT, seen
+    assert "warp-cli" in fetch._explain(err)
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew

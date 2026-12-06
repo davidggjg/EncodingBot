@@ -171,7 +171,9 @@ def _browser_args(url: str, mode: str = "origin",
     שובר מסלול שעובד
     """
     args: list[str] = []
-    if proxy:
+    if proxy == DIRECT:
+        args += ["--proxy", ""]          # ריק = בלי פרוקסי, גם אם מוגדר
+    elif proxy:
         args += ["--proxy", proxy]
     elif proxied(url):
         args += ["--proxy", config.FETCH_PROXY]
@@ -217,7 +219,8 @@ def _aria2_args(url: str = "", proxy: str = "") -> list[str]:
     # כל פרוקסי SOCKS — של כאן או של חו"ל. נמדד אצל המשתמש: הקובץ הגיע
     # ל-100% דרך הפרוקסי של חו"ל, ו-aria2c נפל ב-"exited with code 28"
     # על הפרוקסי שקיבל, כי הבדיקה כאן ידעה רק על FETCH_PROXY
-    active = proxy or (config.FETCH_PROXY if url and proxied(url) else "")
+    active = "" if proxy == DIRECT else (
+        proxy or (config.FETCH_PROXY if url and proxied(url) else ""))
     if active.lower().startswith("socks"):
         return []
     if not shutil.which("aria2c"):
@@ -718,13 +721,28 @@ def _note_success() -> None:
 # בדיוק ירד דקות אחר כך בלי שום שינוי — הפרוקסי החינמי פשוט מתנדנד
 PROXY_ROUNDS = 2
 PROXY_PAUSE = 20.0
+# סימן ל-_browser_args: לעקוף את FETCH_PROXY ולהוריד ישר מהשרת
+DIRECT = "direct"
+
+
+def _proxy_down(text: str) -> bool:
+    """הפרוקסי עצמו לא מגיע לאתר — לא האתר שסירב.
+
+    נמדד אצל המשתמש: "Socks5Error(4, 'Host unreachable')" מ-WARP. התקלה
+    בצד הפרוקסי, ולכן כותרות אחרות או המתנה של 20 שניות לא עוזרות
+    תמיד — אבל הורדה ישירה מהשרת לרוב כן"""
+    low = (text or "").lower()
+    return any(k in low for k in ("socks5error", "proxyerror", "socks error",
+                                  "host unreachable", "network unreachable",
+                                  "general socks server failure",
+                                  "unable to connect to proxy"))
 
 
 def _flaky(text: str) -> bool:
     low = (text or "").lower()
-    return any(k in low for k in ("403", "forbidden", "connection refused",
-                                  "timed out", "connection reset",
-                                  "giving up after"))
+    return _proxy_down(text) or any(
+        k in low for k in ("403", "forbidden", "connection refused",
+                           "timed out", "connection reset", "giving up after"))
 
 
 async def _ytdlp(url: str, work: Path, on_progress=None,
@@ -735,6 +753,21 @@ async def _ytdlp(url: str, work: Path, on_progress=None,
         try:
             return await _ytdlp_ladder(url, work, on_progress, fmt)
         except FetchError as exc:
+            if turn == rounds - 1 and proxied(url) and _proxy_down(str(exc)):
+                # הפרוקסי מת לגמרי. ניסיון אחרון בלעדיו — עדיף הורדה ישירה
+                # שאולי תיחסם מאשר כישלון ודאי
+                log.warning("הפרוקסי לא מגיע לאתר (%s) — מנסה הורדה ישירה",
+                            str(exc)[:80])
+                for leftover in work.glob("source.*"):
+                    leftover.unlink(missing_ok=True)
+                if on_progress:
+                    try:
+                        await on_progress(0, 0, 0.0,
+                                          "🔁 הפרוקסי לא זמין — מוריד ישירות…")
+                    except Exception:  # noqa: BLE001
+                        pass
+                return await _ytdlp_ladder(url, work, on_progress, fmt,
+                                           proxy=DIRECT)
             if turn == rounds - 1 or not _flaky(str(exc)):
                 raise
             log.warning("הורדה דרך הפרוקסי נכשלה (%s) — ניסיון נוסף בעוד "
@@ -751,12 +784,13 @@ async def _ytdlp(url: str, work: Path, on_progress=None,
 
 
 async def _ytdlp_ladder(url: str, work: Path, on_progress=None,
-                        fmt: str = "") -> Path:
+                        fmt: str = "", proxy: str = "") -> Path:
     """מוריד, ואחרי 403 מנסה שוב עם כותרות אחרות. ראו HEADER_LADDER."""
     ladder = ("origin",) if _is_youtube(url) else HEADER_LADDER
     for step, mode in enumerate(ladder):
         try:
-            return await _ytdlp_once(url, work, on_progress, fmt, mode)
+            return await _ytdlp_once(url, work, on_progress, fmt, mode,
+                                     **({"proxy": proxy} if proxy else {}))
         except FetchError as exc:
             text = str(exc)
             if _geo_blocked(text) and config.FETCH_PROXY_GEO:
@@ -1053,6 +1087,13 @@ def _explain(stderr: str, url: str = "") -> str:
     """
     log.error("yt-dlp נכשל:\n%s", stderr.strip()[-2000:])
     low = stderr.lower()
+    if _proxy_down(stderr):
+        return ("הפרוקסי של ההורדות (FETCH_PROXY) לא מצליח להגיע לאתר "
+                "(Host unreachable), וגם ניסיון ישיר מהשרת נכשל.\n"
+                "בדרך כלל זה WARP שנפל. בשרת:\n"
+                "<code>warp-cli status</code> ואם מנותק: "
+                "<code>warp-cli connect</code>\n"
+                "ואז לשלוח את הקישור שוב.")
     tube = _is_youtube(url) if url else True
 
     if tube and ("sign in" in low or "confirm you" in low
