@@ -33,6 +33,11 @@ except ModuleNotFoundError as missing:                                 # noqa: E
           f"/opt/zovexsub/repo/bot/tests/run.py)")
     raise SystemExit(2)
 
+# הבדיקות לעולם לא נוגעות במודל המקומי האמיתי. בשרת .env מגדיר אותו,
+# ואז בדיקת סבבי ההצלה הפעילה את השירות ותרגמה בו באמת
+config.LOCAL_LLM_URL = ""
+config.LOCAL_LLM_SERVICE = ""
+
 CHECKS: list = []
 
 
