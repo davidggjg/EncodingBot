@@ -1125,8 +1125,13 @@ async def _make_subtitles(chat_id, source: Path, work: Path, screen,
     async def go(picked: int) -> None:
         if await _from_embedded(chat_id, source, work, screen, picked):
             return
-        result = await pipeline.run(source, work, progress=progress,
-                                    track=picked)
+        try:
+            result = await pipeline.run(source, work, progress=progress,
+                                        track=picked)
+        except Exception as exc:
+            # ההודעה על הכישלון נשארת אצל מי שתופס למעלה; כאן רק הטיוטה
+            await send_draft(chat_id, exc)
+            raise
         await screen.show(
             f"✅ <b>{result.cues} כתוביות</b> · "
             f"{result.duration / 60:.1f} דק׳ · "
@@ -1228,6 +1233,7 @@ async def _after_subtitle(chat_id, source: Path, srt_path: Path,
         log.exception("תרגום הכתוביות שהובאו נכשל")
         await localbot.say(chat_id,
                            "❌ התרגום נכשל.\n" + localbot.code(str(exc)))
+        await send_draft(chat_id, exc)
         release(chat_id)
         return
 
@@ -1240,6 +1246,24 @@ async def _after_subtitle(chat_id, source: Path, srt_path: Path,
         localbot.clear_outbox(hebrew_srt.name)
     await _offer_memory(chat_id, work, srt_path.name)
     await _offer_burn(chat_id, source, hebrew_srt, work, track)
+
+
+async def send_draft(chat_id, exc: BaseException) -> None:
+    """התרגום החלקי של עבודה שנכשלה — כטיוטה לעבודה ידנית, לא כתוצאה."""
+    draft = getattr(exc, "draft", None)
+    if not draft or not Path(draft).is_file():
+        return
+    done = len(getattr(exc, "lines", [])) - len(getattr(exc, "untranslated", []))
+    try:
+        await localbot.say(chat_id, f"📝 <b>טיוטה חלקית</b> — {max(0, done)} שורות "
+                                    "תורגמו, השאר נשארו בשפת המקור. לעבודה ידנית "
+                                    "בלבד, לא לפרסום.")
+        await localbot.call("sendDocument", chat_id=str(chat_id),
+                            document=localbot._to_container(Path(draft)))
+    except Exception as exc2:  # noqa: BLE001 — הטיוטה היא בונוס
+        log.warning("שליחת הטיוטה נכשלה: %s", exc2)
+    finally:
+        localbot.clear_outbox(Path(draft).name)
 
 
 async def _offer_memory(chat_id, work: Path, label: str) -> None:

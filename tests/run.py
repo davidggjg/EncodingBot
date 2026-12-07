@@ -6582,6 +6582,43 @@ def _():
     assert "warp-cli" in fetch._explain(err)
 
 
+@check("תרגום שנכשל באמצע: מה שתורגם נשמר כטיוטה מחוץ לתיקיית העבודה ונשלח")
+def _():
+    import asyncio, tempfile
+    from pathlib import Path
+    from zovexsub import hebrew, pipeline, botjob, config, srt, localbot
+    exc = hebrew.PartialTranslation(["שלום", "Hello"], [1], "73% לא תורגמו")
+    assert isinstance(exc, RuntimeError) and "73%" in str(exc)
+    old_dir = config.WORK_DIR
+    try:
+        config.WORK_DIR = Path(tempfile.mkdtemp())
+        cues = [srt.Cue(index=1, start=0.0, end=1.0, text="שלום"),
+                srt.Cue(index=2, start=1.0, end=2.0, text="Hello")]
+        draft = pipeline.save_draft(Path("/x/Movie.mkv"), cues)
+        assert draft.parent == config.WORK_DIR / "drafts"
+        assert "שלום" in draft.read_text(encoding="utf-8")
+        exc.draft = draft
+        sent = []
+
+        async def say(chat, text, **kw):
+            sent.append(text); return {}
+
+        async def call(method, **kw):
+            sent.append(method); return {}
+        old = (localbot.say, localbot.call, localbot._to_container, localbot.clear_outbox)
+        localbot.say, localbot.call = say, call
+        localbot._to_container = lambda p: str(p)
+        localbot.clear_outbox = lambda name: None
+        try:
+            asyncio.run(botjob.send_draft(1, exc))
+            asyncio.run(botjob.send_draft(1, RuntimeError("בלי טיוטה")))
+        finally:
+            localbot.say, localbot.call, localbot._to_container, localbot.clear_outbox = old
+        assert sent[1] == "sendDocument" and "1 שורות" in sent[0] and len(sent) == 2, sent
+    finally:
+        config.WORK_DIR = old_dir
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew

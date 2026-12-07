@@ -248,6 +248,14 @@ async def run(source: Path, work: Path, *, progress: Progress,
                 transcript.segments, transcript.language,
                 on_step=on_translate, title=stt_title_hint(source).rstrip("."),
                 measured=measured, research=research)
+        except hebrew.PartialTranslation as exc:
+            try:
+                exc.draft = save_draft(source, srt.build_cues(
+                    transcript.segments, exc.lines, speech=speech,
+                    accurate=native_times or align.available()))
+            except Exception:  # noqa: BLE001 — הטיוטה היא בונוס
+                log.exception("שמירת הטיוטה נכשלה")
+            raise
         finally:
             stage.stop()
         await stage.finish()
@@ -455,10 +463,19 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
         async def on_step(note: str, fraction: float) -> None:
             await progress(f"🇮🇱 מתרגם · {note} · {fraction * 100:.0f}%")
 
-        lines, _ = await hebrew.build_hebrew(
-            segments, language or "auto", on_step=on_step,
-            title=stt_title_hint(source).rstrip("."), measured=measured,
-            research=research)
+        try:
+            lines, _ = await hebrew.build_hebrew(
+                segments, language or "auto", on_step=on_step,
+                title=stt_title_hint(source).rstrip("."), measured=measured,
+                research=research)
+        except hebrew.PartialTranslation as exc:
+            exc.draft = save_draft(source, [
+                srt.Cue(index=i + 1, start=cue.start, end=cue.end,
+                        text=srt.tidy_dialogue(srt.wrap(
+                            exc.lines[i] if i < len(exc.lines) and exc.lines[i]
+                            else cue.text)))
+                for i, cue in enumerate(cues)])
+            raise
 
         # אותם זמנים בדיוק, טקסט חדש. wrap משנה רק היכן נשברת השורה
         out = [srt.Cue(index=i + 1, start=cue.start, end=cue.end,
@@ -521,6 +538,18 @@ async def burn(source: Path, srt_path: Path, work: Path, on_progress=None,
     return await media.burn(source, srt_path, work / f"{source.stem}.he.mp4",
                             on_progress=on_progress, style=style,
                             profile=profile)
+
+
+def save_draft(source: Path, cues: list) -> Path | None:
+    """תרגום חלקי לקובץ מחוץ לתיקיית העבודה — שלא יימחק עם הכישלון."""
+    if not cues:
+        return None
+    folder = config.WORK_DIR / "drafts"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{source.stem}.draft.he.srt"
+    target.write_text(srt.render(cues), encoding="utf-8")
+    log.info("טיוטה חלקית נשמרה: %s", target)
+    return target
 
 
 def cleanup(work: Path) -> None:

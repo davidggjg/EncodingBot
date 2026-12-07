@@ -967,6 +967,20 @@ def renumber(notes: str, moved: dict[int, int]) -> str:
     return _LINE_REF.sub(swap, notes)
 
 
+class PartialTranslation(RuntimeError):
+    """רוב הסרט לא תורגם. הקובץ לא נשלח כתוצאה — אבל מה שכן תורגם נשמר
+    כאן (lines: עברית איפה שהצליח, המקור בשאר), כדי שיישלח כטיוטה.
+
+    נמדד אצל המשתמש: 1661 שורות, 450 תורגמו, ואז המכסה נגמרה — וכל
+    העבודה נזרקה, כי התרגום החלקי חי רק בזיכרון"""
+
+    def __init__(self, lines: list[str], untranslated: list[int], message: str):
+        super().__init__(message)
+        self.lines = list(lines)
+        self.untranslated = list(untranslated)
+        self.draft = None
+
+
 async def build_hebrew(segments: list[Segment], language: str,
                        on_step=None, title: str = "",
                        measured: dict[str, str] | None = None,
@@ -1493,7 +1507,8 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
         if share > config.TRANSLATE_FAIL_SHARE:
             # לא שולחים חצי סרט. קובץ שרובו בשפת המקור נראה כמו תקלה
             # מוזרה; הודעה ברורה אומרת מה קרה ומה לעשות
-            raise RuntimeError(
+            raise PartialTranslation(
+                out, untranslated,
                 f"{share:.0f}% מהשורות ({len(untranslated)}) לא תורגמו, גם "
                 f"אחרי {config.TRANSLATE_RESCUE_ROUNDS} סבבי המתנה. כמעט "
                 "תמיד זו המכסה היומית של מפתחות ג'מיני שנגמרה — היא "
