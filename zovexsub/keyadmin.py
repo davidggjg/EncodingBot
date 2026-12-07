@@ -27,19 +27,22 @@ ENV_FILE = Path(config.__file__).resolve().parent.parent / ".env"
 PROVIDERS = {
     "gemini": ("GEMINI_API_KEYS", "ג'ימיני"),
     "groq": ("GROQ_API_KEYS", "Groq"),
+    "openrouter": ("OPENROUTER_API_KEYS", "OpenRouter"),
 }
 
 HELP = (
     "<b>🔑 ניהול מפתחות</b>\n"
     "<code>/keys</code> — כל המפתחות, מוסתרים, עם השימוש בדקה האחרונה\n"
-    "<code>/addkey מפתח</code> — הוספה (ג'ימיני או Groq, מזוהה לבד). "
+    "<code>/addkey מפתח</code> — הוספה (ג'ימיני, Groq או OpenRouter, מזוהה לבד). "
     "אפשר כמה מפתחות בהודעה אחת, מופרדים ברווח או בשורות\n"
     "<code>/delkey gemini 3</code> — מחיקה לפי המספר ברשימה\n"
     "<code>/testkeys</code> — בדיקה אמיתית של כל מפתח: עובד, נגמרה "
     "המכסה, או פסול\n\n"
     "⚠️ גוגל סופרת מכסה <b>לפי פרויקט</b>. איסוף מפתחות מכמה חשבונות "
     "כדי לעקוף את המכסה החינמית מפר את תנאי השימוש ועלול להביא להשעיה "
-    "(קרה ב-12/2026). הדרך הבטוחה למכסה גדולה יותר: פרויקט אחד עם חיוב."
+    "(קרה ב-12/2026). הדרך הבטוחה למכסה גדולה יותר: פרויקט אחד עם חיוב.\n"
+    "אותו כלל ב-Groq וב-OpenRouter: <b>מפתח אחד, מחשבון אחד</b>. "
+    "ב-OpenRouter צור מפתח עם Credit limit 0 — רק מודלים חינמיים."
 )
 
 
@@ -54,6 +57,8 @@ def detect(key: str) -> str:
         return "gemini"
     if key.startswith("gsk_") and len(key) >= 30:
         return "groq"
+    if key.startswith("sk-or-") and len(key) >= 40:
+        return "openrouter"
     return ""
 
 
@@ -168,6 +173,10 @@ async def probe(provider: str, key: str) -> tuple[str, str]:
                     headers={"x-goog-api-key": key},
                     json={"contents": [{"parts": [{"text": "hi"}]}],
                           "generationConfig": {"maxOutputTokens": 1}})
+            elif provider == "openrouter":
+                reply = await http.get(
+                    "https://openrouter.ai/api/v1/key",
+                    headers={"Authorization": f"Bearer {key}"})
             else:
                 reply = await http.get(
                     "https://api.groq.com/openai/v1/models",
@@ -216,7 +225,7 @@ async def handle(name: str, text: str, chat, message_id: int, say, delete) -> bo
         if not found:
             await say(chat, "לא מצאתי מפתח. ג'ימיני מתחיל ב-<code>AQ.</code> (או "
                             "<code>AIza</code> בישנים), "
-                            "Groq ב-<code>gsk_</code>.\nשימוש: "
+                            "Groq ב-<code>gsk_</code>, OpenRouter ב-<code>sk-or-</code>.\nשימוש: "
                             "<code>/addkey המפתח</code>")
             return True
         report, good = [], []
@@ -234,6 +243,11 @@ async def handle(name: str, text: str, chat, message_id: int, say, delete) -> bo
             tail.append(f"➕ נוספו {len(added)} — בשימוש כבר עכשיו, בלי הפעלה מחדש")
         if dup:
             tail.append(f"↩️ {len(dup)} היו ברשימה כבר")
+        if any(detect(k) in ("groq", "openrouter") and len(keys_of(detect(k))) > 1
+               for k in added):
+            tail.append("⚠️ יש עכשיו יותר ממפתח אחד באותו ספק. אם הם מחשבונות "
+                        "שונים — זה מפר את תנאי השימוש ועלול להביא לחסימה. "
+                        "השאר מפתח אחד (<code>/delkey</code>).")
         if len(good) < len(found):
             tail.append("❌ מפתח פסול לא נוסף")
         await say(chat, "\n".join(report + [""] + tail))

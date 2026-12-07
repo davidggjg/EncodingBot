@@ -1077,3 +1077,17 @@ LOCAL_LLM_TIMEOUT = float(os.getenv("LOCAL_LLM_TIMEOUT") or 900)
 # ‫שירות systemd של המודל. הוא תופס כ-8GB זיכרון, ולכן לא רץ כל הזמן:
 # הבוט מפעיל אותו רק כשצריך גיבוי, ומכבה בסוף. ריק = השרת מנוהל ידנית
 LOCAL_LLM_SERVICE = os.getenv("LOCAL_LLM_SERVICE") or ""
+
+# ‫גיבוי בענן לפני המודל המקומי. כשג'ימיני לא תרגם חלונות, הם עוברים
+# לפי הסדר: OpenRouter (מודלים חינמיים, 50 בקשות ביום לחשבון) ← Groq
+# ← המודל בשרת. נמדד על Omega: ‏Nemotron 3 Ultra קרוב לג'ימיני ובכמה
+# שורות טוב ממנו; ‏Qwen ב-Groq מהיר מאוד אך טועה יותר במשמעות.
+# מפתח אחד לכל ספק — מפתחות מכמה חשבונות מפרים את תנאי השימוש
+OPENROUTER_API_KEYS = _keys("OPENROUTER_API_KEYS")
+OPENROUTER_MODELS = [m.strip() for m in (os.getenv("OPENROUTER_MODELS")
+                     or "nvidia/nemotron-3-ultra-550b-a55b:free").split(",") if m.strip()]
+# ריק = Groq לא משמש לתרגום (רק לתמלול, כמו קודם)
+GROQ_TRANSLATE_MODEL = os.getenv("GROQ_TRANSLATE_MODEL", "qwen/qwen3.8-27b")
+# שורות בבקשה. במכסה של 50 בקשות ביום, בקשה גדולה = יותר סרטים
+CLOUD_CHUNK = _int("CLOUD_CHUNK", 60)
+CLOUD_TIMEOUT = float(os.getenv("CLOUD_TIMEOUT") or 240)

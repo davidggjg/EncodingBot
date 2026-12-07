@@ -37,6 +37,8 @@ except ModuleNotFoundError as missing:                                 # noqa: E
 # ואז בדיקת סבבי ההצלה הפעילה את השירות ותרגמה בו באמת
 config.LOCAL_LLM_URL = ""
 config.LOCAL_LLM_SERVICE = ""
+config.OPENROUTER_API_KEYS = []
+config.GROQ_TRANSLATE_MODEL = ""
 
 CHECKS: list = []
 
@@ -6737,6 +6739,46 @@ def _():
     # כבוי כברירת מחדל — שום קריאת רשת
     if not config.LOCAL_LLM_URL:
         assert not localllm.available()
+
+
+@check("גיבוי בענן: OpenRouter ראשון, מכסה ← הספק הבא, סימון מגדר לכל שורה, הד מקור מגן מהזזה")
+def _():
+    import asyncio
+    from zovexsub import hebrew, cloudllm, config, keyadmin
+    from zovexsub.stt import Segment
+    assert keyadmin.detect("sk-or-v1-" + "a" * 64) == "openrouter"
+    reply = ('{"lines":[{"i":1,"src":"I\'m serious.","he":"{קול: אישה} אני רצינית."},'
+             '{"i":2,"src":"Strap in.","he":"[נ→נ] תתחגרי."},'
+             '{"i":3,"src":"something else","he":"זז"}]}')
+    assert cloudllm.parse(reply, ["I'm serious.", "Strap in.", "Okay."]) == \
+        ["אני רצינית.", "תתחגרי.", ""]
+    seg = Segment(index=0, start=0, end=1, text="x")
+    seg.refs = {"who": "Luna", "קול": "אישה", "נמען משוער": "גבר"}
+    assert cloudllm.mark(seg) == "דובר: Luna; קול: אישה; נמען: גבר"
+    segs = [Segment(index=i, start=i, end=i + 1, text=t)
+            for i, t in enumerate(["Hi", "I'm serious", "Run", "Okay"])]
+    out, failed, calls = ["היי", "", "Run", "בסדר"], [2], []
+
+    async def fake(provider, lines, marks, language, guide="", before=None, after=None):
+        calls.append(provider.name)
+        if provider.name.startswith("OpenRouter"):
+            raise cloudllm.Quota("429")
+        return ["אני רצינית", "רוצי"]
+    old = (cloudllm.translate, config.OPENROUTER_API_KEYS, config.GROQ_API_KEYS,
+           config.GROQ_TRANSLATE_MODEL, dict(cloudllm._rest))
+    try:
+        cloudllm.translate = fake
+        config.OPENROUTER_API_KEYS = ["sk-or-x"]
+        config.GROQ_API_KEYS = ["gsk_x"]
+        config.GROQ_TRANSLATE_MODEL = "qwen/q"
+        cloudllm._rest.clear()
+        n = asyncio.run(hebrew._local_rescue(segs, "אנגלית", "", out, failed))
+    finally:
+        (cloudllm.translate, config.OPENROUTER_API_KEYS, config.GROQ_API_KEYS,
+         config.GROQ_TRANSLATE_MODEL) = old[:4]
+        cloudllm._rest.clear(); cloudllm._rest.update(old[4])
+    assert calls[0].startswith("OpenRouter") and calls[1].startswith("Groq"), calls
+    assert n == 2 and out[1:3] == ["אני רצינית", "רוצי"] and failed == [], (out, failed)
 
 
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")

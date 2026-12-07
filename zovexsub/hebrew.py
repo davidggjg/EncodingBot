@@ -16,7 +16,8 @@ import logging
 import re
 import time
 
-from . import (cleanup, config, gemini, idiom, localllm, memory, qa_checks,
+from . import (cleanup, cloudllm, config, gemini, idiom, localllm, memory,
+               qa_checks,
                spelling, studio)
 from .stt import Segment
 
@@ -1467,8 +1468,8 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
         again = stuck()
         if not again:
             break
-        if gemini._all_revoked() and localllm.enabled():
-            # כל המפתחות נחסמו. לחכות למכסה לא יעזור — ישר למודל המקומי
+        if gemini._all_revoked() and (localllm.enabled() or cloudllm.providers()):
+            # כל המפתחות נחסמו. לחכות למכסה לא יעזור — ישר לגיבוי
             log.warning("כל מפתחות ג'ימיני חסומים — מדלג על סבבי ההצלה")
             break
         rest = config.TRANSLATE_RESCUE_REST * 2 ** (turn - 1)
@@ -1527,43 +1528,104 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
     return out
 
 
-async def _local_rescue(segments: list[Segment], language: str, notes: str,
-                        out: list[str], failed: list[int], on_step=None) -> int:
-    """מתרגם במודל המקומי את השורות שג'ימיני לא הצליח לתרגם.
-
-    רץ אחרי סבבי ההצלה, על מה שנשאר: שורות ריקות ושורות שנכשלו ונשמר
-    בהן המקור. ‏CPU אחד משותף, ולכן בטור ולא במקביל. מחזיר כמה תורגמו.
-    """
-    lost = sorted(set(failed) | {i for i, t in enumerate(out)
+def _lost(out: list[str], failed: list[int]) -> list[int]:
+    return sorted(set(failed) | {i for i, t in enumerate(out)
                                  if not (t or "").strip()})
-    if not lost or not localllm.enabled():
-        return 0
-    if on_step:
-        await on_step(f"🖥️ ג'ימיני לא תרגם {len(lost)} שורות — מפעיל את "
-                      "המודל בשרת", TRANSLATE_TO)
-    if not await localllm.ensure():
-        return 0
-    try:
-        return await _local_run(segments, language, notes, out, failed,
-                                on_step, lost)
-    finally:
-        await localllm.release()
 
 
-async def _local_run(segments, language, notes, out, failed, on_step,
-                     lost) -> int:
+def _fallback_guide(notes: str) -> str:
     guide = pinned_genders(notes)
     voiced = re.search(r"^מגדר הדמויות \(.*$", notes or "", re.M)
     if voiced:
         guide += voiced.group(0)[:600]
-    size = max(1, config.LOCAL_LLM_CHUNK)
-    # רצפים רציפים, כדי שכל בקשה תקבל הקשר אמיתי מסביב
+    return guide
+
+
+def _runs(lost: list[int], size: int) -> list[list[int]]:
+    """רצפים רציפים, כדי שכל בקשה תקבל הקשר אמיתי מסביב."""
     runs: list[list[int]] = []
     for idx in lost:
         if runs and idx == runs[-1][-1] + 1 and len(runs[-1]) < size:
             runs[-1].append(idx)
         else:
             runs.append([idx])
+    return runs
+
+
+def _accept(out: list[str], failed: list[int], run: list[int],
+            got: list[str]) -> int:
+    done = 0
+    for idx, text in zip(run, got):
+        # ‫שורה שחזרה באנגלית אינה תרגום — נשארת כנכשלת
+        if text and not cleanup.untranslated(text):
+            out[idx] = text
+            if idx in failed:
+                failed.remove(idx)
+            done += 1
+    return done
+
+
+async def _local_rescue(segments: list[Segment], language: str, notes: str,
+                        out: list[str], failed: list[int], on_step=None) -> int:
+    """מתרגם בגיבוי את השורות שג'ימיני לא הצליח לתרגם.
+
+    הסדר: ספקי הענן (OpenRouter ← Groq), מהירים ועם סימון מגדר לכל שורה;
+    ומה שנשאר — המודל המקומי בשרת, איטי אבל בלי מכסה. מחזיר כמה תורגמו.
+    """
+    if not _lost(out, failed):
+        return 0
+    guide = _fallback_guide(notes)
+    done = await _cloud_run(segments, language, guide, out, failed, on_step)
+    lost = _lost(out, failed)
+    if not lost or not localllm.enabled():
+        return done
+    if on_step:
+        await on_step(f"🖥️ נשארו {len(lost)} שורות בלי תרגום — מפעיל את "
+                      "המודל בשרת", TRANSLATE_TO)
+    if not await localllm.ensure():
+        return done
+    try:
+        return done + await _local_run(segments, language, guide, out, failed,
+                                       on_step, lost)
+    finally:
+        await localllm.release()
+
+
+async def _cloud_run(segments, language, guide, out, failed, on_step) -> int:
+    done = 0
+    for provider in cloudllm.providers():
+        lost = _lost(out, failed)
+        if not lost:
+            break
+        runs = _runs(lost, max(1, config.CLOUD_CHUNK))
+        log.warning("גיבוי %s: מתרגם %d שורות (%d בקשות)",
+                    provider.name, len(lost), len(runs))
+        started, mine = time.monotonic(), 0
+        for n, run in enumerate(runs, 1):
+            if on_step:
+                await on_step(f"☁️ ג'ימיני לא תרגם הכל — גיבוי {provider.name}: "
+                              f"{mine}/{len(lost)} שורות", TRANSLATE_TO)
+            first, last = run[0], run[-1]
+            try:
+                got = await cloudllm.translate(
+                    provider, [segments[i].text for i in run],
+                    [cloudllm.mark(segments[i]) for i in run], language, guide,
+                    before=[s.text for s in segments[max(0, first - 4):first]],
+                    after=[s.text for s in segments[last + 1:last + 4]])
+            except cloudllm.Quota as exc:
+                log.warning("גיבוי נעצר בבקשה %d/%d: %s — עובר לספק הבא",
+                            n, len(runs), exc)
+                break
+            mine += _accept(out, failed, run, got)
+        log.info("גיבוי %s: תורגמו %d/%d שורות ב-%.0f שניות",
+                 provider.name, mine, len(lost), time.monotonic() - started)
+        done += mine
+    return done
+
+
+async def _local_run(segments, language, guide, out, failed, on_step,
+                     lost) -> int:
+    runs = _runs(lost, max(1, config.LOCAL_LLM_CHUNK))
     log.warning("מודל מקומי: מתרגם %d שורות שג'ימיני לא תרגם (%d בקשות)",
                 len(lost), len(runs))
     done = 0
@@ -1581,13 +1643,7 @@ async def _local_run(segments, language, notes, out, failed, on_step,
         except Exception as exc:  # noqa: BLE001
             log.error("מודל מקומי נכשל בבקשה %d/%d: %s — עוצר", n, len(runs), exc)
             break
-        for idx, text in zip(run, got):
-            # ‫שורה שחזרה באנגלית אינה תרגום — נשארת כנכשלת
-            if text and not cleanup.untranslated(text):
-                out[idx] = text
-                if idx in failed:
-                    failed.remove(idx)
-                done += 1
+        done += _accept(out, failed, run, got)
     log.info("מודל מקומי: תורגמו %d/%d שורות ב-%.0f שניות",
              done, len(lost), time.monotonic() - started)
     return done
