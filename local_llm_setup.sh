@@ -73,7 +73,16 @@ fi
 if [ "${1:-}" = "--bench" ]; then bench; exit 0; fi
 
 echo "== 1/5 כלי בנייה =="
-apt-get install -y -q build-essential cmake python3-venv curl >/dev/null
+# needrestart (אובונטו) נתקע אחרי התקנה על "Restarting services..." —
+# ומפעיל מחדש שירותים, כולל הבוט. לכן: מדלגים אם הכלים כבר קיימים,
+# ואם לא — מתקינים בלי שהוא ישאל או יפעיל מחדש דבר
+if command -v gcc >/dev/null && command -v g++ >/dev/null \
+   && command -v cmake >/dev/null && python3 -m venv --help >/dev/null 2>&1; then
+  echo "כבר מותקנים — מדלג"
+else
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l \
+    apt-get install -y -q build-essential cmake python3-venv curl >/dev/null
+fi
 
 echo "== 2/5 llama.cpp (בנייה ~10 דקות) =="
 [ -x "$LVENV/bin/python" ] || python3 -m venv "$LVENV"
