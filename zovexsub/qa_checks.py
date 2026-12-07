@@ -151,6 +151,12 @@ def name_forms(sources: list[str], lines: list[str],
             if any(base == canon or _close(base, canon)
                    for base in _bases(other)[1:]):
                 continue
+            # והכיוון ההפוך: הצורה הנכונה היא הגרסה עם אות שימוש. בתיקו
+            # נבחרה "המפקד" על פני "מפקד", ואז "מפקד" "תוקן" ל"המפקד" —
+            # גם בתוך "המפקד" עצמה. נמדד אצל המשתמש: "ההמפקד",
+            # "בבפורטלנד", "לורד וווולטר" לאורך כל הסרט
+            if other in _bases(canon)[1:]:
+                continue
             # הגרסה חייבת להיות קשורה לשם: לא מילה נפוצה שנראית דומה
             if everywhere[other] > 2 * hits + 1:
                 continue
@@ -168,6 +174,9 @@ def apply_fixes(lines: list[str], fixes: dict[str, str]) -> tuple[list[str], lis
         token = match.group(0)
         for base in _bases(token):
             if base in fixes:
+                # המילה כבר מכילה את הצורה הנכונה בסופה — אין מה להוסיף
+                if token.endswith(fixes[base]):
+                    return token
                 return token[:len(token) - len(base)] + fixes[base]
         return token
 

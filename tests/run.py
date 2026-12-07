@@ -6781,6 +6781,22 @@ def _():
     assert n == 2 and out[1:3] == ["אני רצינית", "רוצי"] and failed == [], (out, failed)
 
 
+@check("איחוד שמות לא מכפיל אותיות שימוש: ההמפקד, בבפורטלנד, וווולטר")
+def _():
+    from zovexsub import qa_checks
+    src = ["I'm sorry, Commandant.", "Yes, Commandant.", "Uh, yes, Commandant.",
+           "Do you like it here? In Portland.", "We live in Portland.",
+           "Cab for Lord Walter?", "You're Lord Walter?", "Lord Walter?"]
+    he = ["אני מצטער, המפקד.", "כן, המפקד.", "אה, כן, המפקד.",
+          "את אוהבת את זה כאן? בפורטלנד.", "אנחנו גרים בפורטלנד.",
+          "מונית ללורד וולטר?", "אתה לורד וולטר?", "לורד וולטר?"]
+    forms, fixes = qa_checks.name_forms(src, he)
+    out, changed = qa_checks.apply_fixes(he, fixes)
+    assert changed == [], (fixes, [out[i] for i in changed])
+    assert qa_checks.apply_fixes(["ההמפקד אמר"], {"מפקד": "המפקד"})[0] != ["ההההמפקד אמר"]
+    assert qa_checks.apply_fixes(["כן, המפקד."], {"מפקד": "המפקד"})[0] == ["כן, המפקד."]
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew
