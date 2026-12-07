@@ -231,6 +231,62 @@ def _resize():
     asyncio.run(body())
 
 
+@check("נתיב מהיר: H.264 נכנס לצד צריבה ארוכה על מכסה קטנה")
+def _fast_lane():
+    from zovexsub import botjob
+
+    class Pick:
+        speed = "מהיר"
+    assert botjob._fast_lane(Pick())
+    Pick.speed = "איכותי"
+    assert not botjob._fast_lane(Pick())
+    assert botjob._lane_gate(Pick()) is botjob._burn_gate()
+
+    async def body():
+        pool = media.CorePool(18)
+        keep = []   # מחזיקים את מנהלי ההקשר, אחרת איסוף זבל משחרר אותם
+
+        def take(token):
+            cm = pool.slot(token)
+            keep.append(cm)
+            return asyncio.ensure_future(cm.__aenter__())
+
+        async with pool.job() as big:
+            mine = []
+            for _ in range(18):
+                cm = pool.slot(big)
+                await cm.__aenter__()
+                mine.append(cm)
+            big_wait = take(big)   # הסרט הגדול ממתין לעוד קטעים
+            mark = media.LIGHT_CAP.set(4)
+            try:
+                async with pool.job() as light:
+                    assert pool.limit_for(light) == 4
+                    assert pool.limit_for(big) == 14
+                    for _ in range(4):
+                        want = take(light)
+                        await asyncio.sleep(0.02)
+                        await mine.pop().__aexit__(None, None, None)
+                        await asyncio.wait_for(want, 1)
+                    assert pool.held[light] == 4, pool.held
+                    assert not big_wait.done(), "הגדול עקף את הנתיב המהיר"
+                    # מעבר למכסה הקלה, ליבה שמתפנה חוזרת לגדול
+                    extra = take(light)
+                    await asyncio.sleep(0.02)
+                    for _ in range(4):
+                        await mine.pop().__aexit__(None, None, None)
+                    await asyncio.sleep(0.05)
+                    assert big_wait.done(), "הגדול לא קיבל את הליבות בחזרה"
+                    extra.cancel()
+                    await asyncio.sleep(0)
+            finally:
+                media.LIGHT_CAP.reset(mark)
+            # הקלה יצאה: הגדול לבדו שוב מקבל הכול
+            assert pool.limit_for(big) == 18
+            assert not pool.caps
+    asyncio.run(body())
+
+
 # ---------------------------------------------------------------- עברית
 @check("טבלת המגדר מחולצת ונעוצה בפרומפטים")
 def _gender():

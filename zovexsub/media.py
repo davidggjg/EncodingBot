@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -972,6 +973,12 @@ def _describe_profile(settings: dict, video: Path, duration: float) -> None:
 ASSEMBLE_FROM = 0.95
 
 
+# תקרת מקומות לעבודה "קלה" שנכנסת לבריכה מתוך ההקשר הזה. 0 = עבודה
+# רגילה. מוגדר בעזרת light_burn() סביב קריאה ל-burn
+LIGHT_CAP: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "burn_light_cap", default=0)
+
+
 class CorePool:
     """מחלק את ליבות הצריבה בין העבודות שרצות על המכונה.
 
@@ -989,6 +996,9 @@ class CorePool:
         self.slots = slots
         self.free = slots
         self.held: dict[int, int] = {}
+        # עבודות "קלות" (נתיב מהיר, H.264) שמוגבלות לכמה מקומות בלבד
+        # כשיש לידן צריבה אחרת, כדי לא לחנוק את הסרט הגדול
+        self.caps: dict[int, int] = {}
         # ספירה ולא קבוצה: לעבודה אחת יש הרבה קטעים ממתינים, וכשאחד
         # מהם תופס מקום השאר עדיין ממתינים. קבוצה הייתה מוחקת את העבודה
         # מהרשימה ואז השנייה הייתה נראית כאילו אף אחד לא מחכה לה
@@ -1016,22 +1026,42 @@ class CorePool:
     def share(self) -> int:
         return max(1, self.slots // max(1, len(self.held)))
 
+    def limit_for(self, token: int) -> int:
+        """המכסה של עבודה אחת. עבודה מוגבלת מקבלת עד התקרה שלה, ושאר
+        המקומות מתחלקים בשווה בין העבודות הרגילות. עבודה לבדה מקבלת
+        את כל המכונה, גם אם היא מוגבלת — אין סיבה להשאיר ליבות ריקות"""
+        if len(self.held) <= 1:
+            return max(1, self.slots)
+        equal = self.share()
+        capped = {t: max(1, min(self.caps[t], equal))
+                  for t in self.held if self.caps.get(t)}
+        if token in capped:
+            return capped[token]
+        rest = self.slots - sum(capped.values())
+        plain = max(1, len(self.held) - len(capped))
+        return max(1, rest // plain)
+
     @asynccontextmanager
     async def job(self):
         """נרשם כעבודה, וכך משנה את המכסה של כל השאר."""
+        cap = LIGHT_CAP.get()
         async with self.cond:
             self._next += 1
             token = self._next
             self.held[token] = 0
+            if cap > 0:
+                self.caps[token] = cap
             self.cond.notify_all()
-        log.info("צריבה %d נכנסה: %d עבודות, מכסה %d קטעים (%d חוטים)",
-                 token, len(self.held), self.share(),
-                 self.share() * config.BURN_SEGMENT_THREADS)
+        log.info("צריבה %d נכנסה%s: %d עבודות, מכסה %d קטעים (%d חוטים)",
+                 token, " (נתיב מהיר)" if cap > 0 else "", len(self.held),
+                 self.limit_for(token),
+                 self.limit_for(token) * config.BURN_SEGMENT_THREADS)
         try:
             yield token
         finally:
             async with self.cond:
                 self.held.pop(token, None)
+                self.caps.pop(token, None)
                 self.waiting.pop(token, None)
                 self.cond.notify_all()
 
@@ -1041,9 +1071,9 @@ class CorePool:
         def ready() -> bool:
             if self.free <= 0 or token not in self.held:
                 return self.free > 0
-            limit = self.share()
-            return (self.held[token] < limit
-                    or not any(self.held.get(other, 0) < limit
+            return (self.held[token] < self.limit_for(token)
+                    or not any(self.held.get(other, 0)
+                               < self.limit_for(other)
                                for other, pending in self.waiting.items()
                                if pending and other != token))
 
@@ -1253,6 +1283,10 @@ async def _burn_single(video: Path, srt: Path, dst: Path, duration: float,
                                    profile, on_progress)
     _describe_profile(settings, video, duration)
     threads = burn_threads()
+    if LIGHT_CAP.get() > 0:
+        # נתיב מהיר בתהליך יחיד: לא לקחת יותר חוטים ממה שהמכסה מרשה
+        threads = max(1, min(threads,
+                             LIGHT_CAP.get() * config.BURN_SEGMENT_THREADS))
 
     cmd = [
         "ffmpeg", "-nostdin", "-y", "-threads", str(threads),

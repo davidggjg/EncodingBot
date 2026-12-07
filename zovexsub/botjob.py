@@ -1329,6 +1329,24 @@ def _burn_gate() -> asyncio.Semaphore:
     return _gate
 
 
+_fast_gate: asyncio.Semaphore | None = None
+
+
+def _fast_lane(choice) -> bool:
+    """צריבה מהירה (H.264) נכנסת לנתיב המהיר ולא לתור הרגיל."""
+    return (config.FAST_LANE_JOBS > 0
+            and getattr(choice, "speed", "") == "מהיר")
+
+
+def _lane_gate(choice) -> asyncio.Semaphore:
+    global _fast_gate
+    if not _fast_lane(choice):
+        return _burn_gate()
+    if _fast_gate is None:
+        _fast_gate = asyncio.Semaphore(max(1, config.FAST_LANE_JOBS))
+    return _fast_gate
+
+
 def _pending_input(chat: int) -> str:
     """מה עבודה קודמת עוד מחכה לקבל מהמשתמש. ריק = כלום.
 
@@ -1349,7 +1367,12 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
     chat = int(chat_id)
     poster = _cover.pop(chat, None)
     full_cover = _cover_full.pop(chat, None)
-    gate = _burn_gate()
+    gate = _lane_gate(choice)
+    fast = _fast_lane(choice)
+    if fast and _burn_gate().locked() and not gate.locked():
+        await localbot.say(
+            chat_id, "⚡ <b>נתיב מהיר</b> · צריבה אחרת רצה, אבל H.264 "
+                     "לא מחכה — נכנס לצידה על כמה ליבות.")
     if gate.locked():
         _burns_waiting += 1
         claim(chat_id)
@@ -1370,8 +1393,14 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
     else:
         await gate.acquire()
     try:
-        await _burn_now(chat_id, source, srt_path, work, choice,
-                        poster, full_cover)
+        # בנתיב המהיר העבודה מוגבלת לכמה מקומות בבריכת הליבות, כדי
+        # שהסרט הגדול שרץ לידה ימשיך כמעט במלוא הקצב
+        mark = media.LIGHT_CAP.set(config.FAST_LANE_SLOTS if fast else 0)
+        try:
+            await _burn_now(chat_id, source, srt_path, work, choice,
+                            poster, full_cover)
+        finally:
+            media.LIGHT_CAP.reset(mark)
     finally:
         gate.release()
 
