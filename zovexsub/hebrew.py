@@ -16,7 +16,8 @@ import logging
 import re
 import time
 
-from . import cleanup, config, gemini, idiom, memory, qa_checks, spelling, studio
+from . import (cleanup, config, gemini, idiom, localllm, memory, qa_checks,
+               spelling, studio)
 from .stt import Segment
 
 log = logging.getLogger(__name__)
@@ -1466,6 +1467,10 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
         again = stuck()
         if not again:
             break
+        if gemini._all_revoked() and localllm.enabled():
+            # כל המפתחות נחסמו. לחכות למכסה לא יעזור — ישר למודל המקומי
+            log.warning("כל מפתחות ג'ימיני חסומים — מדלג על סבבי ההצלה")
+            break
         rest = config.TRANSLATE_RESCUE_REST * 2 ** (turn - 1)
         log.warning("סבב הצלה %d: %d חלונות נכשלו — ממתין %.0f שניות "
                     "וחוזר אליהם", turn, len(again), rest)
@@ -1481,6 +1486,8 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
             finished -= len(segments[start:start + WINDOW])
         await asyncio.gather(*(translate_window(start) for start in again),
                              return_exceptions=True)
+
+    await _local_rescue(segments, language, notes, out, failed, on_step)
 
     empty = [index for index, text in enumerate(out) if not (text or "").strip()]
     if empty:
@@ -1518,6 +1525,72 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
             await on_step(f"⚠️ {len(untranslated)} שורות לא תורגמו "
                           f"({share:.0f}%) סביב {spots}", 1.0)
     return out
+
+
+async def _local_rescue(segments: list[Segment], language: str, notes: str,
+                        out: list[str], failed: list[int], on_step=None) -> int:
+    """מתרגם במודל המקומי את השורות שג'ימיני לא הצליח לתרגם.
+
+    רץ אחרי סבבי ההצלה, על מה שנשאר: שורות ריקות ושורות שנכשלו ונשמר
+    בהן המקור. ‏CPU אחד משותף, ולכן בטור ולא במקביל. מחזיר כמה תורגמו.
+    """
+    lost = sorted(set(failed) | {i for i, t in enumerate(out)
+                                 if not (t or "").strip()})
+    if not lost or not localllm.enabled():
+        return 0
+    if on_step:
+        await on_step(f"🖥️ ג'ימיני לא תרגם {len(lost)} שורות — מפעיל את "
+                      "המודל בשרת", TRANSLATE_TO)
+    if not await localllm.ensure():
+        return 0
+    try:
+        return await _local_run(segments, language, notes, out, failed,
+                                on_step, lost)
+    finally:
+        await localllm.release()
+
+
+async def _local_run(segments, language, notes, out, failed, on_step,
+                     lost) -> int:
+    guide = pinned_genders(notes)
+    voiced = re.search(r"^מגדר הדמויות \(.*$", notes or "", re.M)
+    if voiced:
+        guide += voiced.group(0)[:600]
+    size = max(1, config.LOCAL_LLM_CHUNK)
+    # רצפים רציפים, כדי שכל בקשה תקבל הקשר אמיתי מסביב
+    runs: list[list[int]] = []
+    for idx in lost:
+        if runs and idx == runs[-1][-1] + 1 and len(runs[-1]) < size:
+            runs[-1].append(idx)
+        else:
+            runs.append([idx])
+    log.warning("מודל מקומי: מתרגם %d שורות שג'ימיני לא תרגם (%d בקשות)",
+                len(lost), len(runs))
+    done = 0
+    started = time.monotonic()
+    for n, run in enumerate(runs, 1):
+        if on_step:
+            await on_step(f"🖥️ מתרגם בשרת (גיבוי): {done}/{len(lost)} שורות · "
+                          f"{int(time.monotonic() - started)}ש", TRANSLATE_TO)
+        first, last = run[0], run[-1]
+        try:
+            got = await localllm.translate(
+                [segments[i].text for i in run], language, guide,
+                before=[s.text for s in segments[max(0, first - 4):first]],
+                after=[s.text for s in segments[last + 1:last + 4]])
+        except Exception as exc:  # noqa: BLE001
+            log.error("מודל מקומי נכשל בבקשה %d/%d: %s — עוצר", n, len(runs), exc)
+            break
+        for idx, text in zip(run, got):
+            # ‫שורה שחזרה באנגלית אינה תרגום — נשארת כנכשלת
+            if text and not cleanup.untranslated(text):
+                out[idx] = text
+                if idx in failed:
+                    failed.remove(idx)
+                done += 1
+    log.info("מודל מקומי: תורגמו %d/%d שורות ב-%.0f שניות",
+             done, len(lost), time.monotonic() - started)
+    return done
 
 
 # שורות בכל קריאת בקרת איכות. קודם זו הייתה קריאה אחת על כל הכתוביות

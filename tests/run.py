@@ -6677,6 +6677,63 @@ def _():
         gemini._revoked.clear(); gemini._revoked.update(old[3])
 
 
+@check("מודל מקומי: מתרגם רק את מה שג'ימיני לא תרגם, מנקה תגיות, ואנגלית שחזרה נשארת כנכשלת")
+def _():
+    import asyncio
+    from zovexsub import hebrew, localllm, config
+    from zovexsub.stt import Segment
+    assert localllm.parse("1. שלום\n2) מה\n7. מחוץ", 2) == {1: "שלום", 2: "מה"}
+    assert localllm.clean("IDs please", "[שוטר] תעודות") == "תעודות"
+    assert localllm.clean("[sighs]", "[נאנחת]") == "[נאנחת]"
+    segs = [Segment(index=i, start=i, end=i + 1, text=t) for i, t in
+            enumerate(["Hi", "I'm serious", "Run", "Okay"])]
+    out = ["היי", "", "Run", "בסדר"]
+    failed = [2]
+    seen = []
+
+    async def fake(lines, language, guide="", before=None, after=None):
+        seen.append(list(lines))
+        return ["אני רצינית", "Run"][:len(lines)]
+    released = []
+
+    async def yes():
+        return True
+
+    async def rel():
+        released.append(1)
+    old = (localllm.translate, localllm.ensure, localllm.release, config.LOCAL_LLM_URL)
+    try:
+        localllm.translate, localllm.ensure, localllm.release = fake, yes, rel
+        config.LOCAL_LLM_URL = "http://x"
+        n = asyncio.run(hebrew._local_rescue(segs, "אנגלית", "", out, failed))
+    finally:
+        (localllm.translate, localllm.ensure, localllm.release,
+         config.LOCAL_LLM_URL) = old
+    assert seen == [["I'm serious", "Run"]], seen
+    assert n == 1 and out[1] == "אני רצינית" and out[2] == "Run" and failed == [2]
+    assert released == [1], "השירות לא כובה בסוף"
+    # יישור: הד מקור שזז שורה — הקטע נחצה עד שכל שורה במקומה
+    assert localllm.aligned("biological archives,", "biological archives")
+    assert not localllm.aligned("biological archives,", "-our scientists have")
+    calls = []
+
+    async def ask(lines, language, guide, before, after):
+        calls.append(len(lines))
+        if len(lines) > 1:
+            return [lines[0] and "א"] + [None] * (len(lines) - 1)
+        return ["ת:" + lines[0]]
+    old_ask = localllm._ask
+    try:
+        localllm._ask = ask
+        res = asyncio.run(localllm.translate(["a", "b", "c", "d"], "אנגלית"))
+    finally:
+        localllm._ask = old_ask
+    assert res == ["ת:a", "ת:b", "ת:c", "ת:d"], res
+    # כבוי כברירת מחדל — שום קריאת רשת
+    if not config.LOCAL_LLM_URL:
+        assert not localllm.available()
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew

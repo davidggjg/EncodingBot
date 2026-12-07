@@ -1063,3 +1063,17 @@ GEMINI_STT_OVERLAP = float(os.getenv("GEMINI_STT_OVERLAP") or 10)
 GEMINI_STT_PAUSE = float(os.getenv("GEMINI_STT_PAUSE") or 0.72)
 GEMINI_STT_WORDS = _int("GEMINI_STT_WORDS", 18)
 GEMINI_STT_CHARS = _int("GEMINI_STT_CHARS", 110)
+
+# ‫מודל תרגום מקומי על השרת (DictaLM 3.0 דרך llama.cpp). גיבוי בלבד:
+# כשחלונות נכשלים בג'ימיני גם אחרי סבבי ההצלה — מכסה שנגמרה או מפתח
+# שנחסם — השורות שנשארו מתורגמות כאן במקום להישאר בשפת המקור.
+# נמדד: איטי (CPU) ומעט חלש יותר מג'ימיני במגדר, אבל חינמי ובלי מכסה.
+# ריק = כבוי. מותקן עם local_llm_setup.sh
+LOCAL_LLM_URL = (os.getenv("LOCAL_LLM_URL") or "").rstrip("/")
+# שורות בכל בקשה. מודל קטן מאבד את המספור בחלונות גדולים
+LOCAL_LLM_CHUNK = _int("LOCAL_LLM_CHUNK", 25)
+# תקרה לבקשה אחת. ‏25 שורות ב-6 טוקנים לשנייה הן כדקה וחצי
+LOCAL_LLM_TIMEOUT = float(os.getenv("LOCAL_LLM_TIMEOUT") or 900)
+# ‫שירות systemd של המודל. הוא תופס כ-8GB זיכרון, ולכן לא רץ כל הזמן:
+# הבוט מפעיל אותו רק כשצריך גיבוי, ומכבה בסוף. ריק = השרת מנוהל ידנית
+LOCAL_LLM_SERVICE = os.getenv("LOCAL_LLM_SERVICE") or ""
