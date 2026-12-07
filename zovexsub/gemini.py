@@ -179,6 +179,26 @@ _dead: set[tuple[str, str]] = set()
 # מודלים שכל המפתחות מיצו אותם כרגע. זה זמני: מכסה לדקה מתאפסת תוך
 # דקה, ולכן הרשימה מתרוקנת בין סבבים
 _exhausted: set[str] = set()
+# מפתח שגוגל דחתה לגמרי (401/403): פרויקט מושעה, חשבון שירות שנמחק,
+# מפתח שבוטל. נמדד אצל המשתמש: "The bound service account is deleted or
+# disabled" (ACCOUNT_STATE_INVALID) אחרי השעיית פרויקט — והשגיאה הפילה
+# את כל התרגום במקום לדלג למפתח הבא. מפתח כזה יוצא מהסבב לשש שעות
+REVOKE_REST = 6 * 3600
+_revoked: dict[str, float] = {}
+
+
+def _is_revoked(key: str) -> bool:
+    return _revoked.get(key, 0.0) > time.monotonic()
+
+
+def _all_revoked() -> bool:
+    keys = config.GEMINI_API_KEYS
+    return bool(keys) and all(_is_revoked(k) for k in keys)
+
+
+REVOKED_MESSAGE = ("כל מפתחות ג'ימיני נדחו על ידי גוגל (פרויקט מושעה, מפתח "
+                   "שבוטל או חשבון שירות שנמחק). בדוק עם /testkeys, מחק את "
+                   "הפסולים עם /delkey והוסף מפתח תקין עם /addkey.")
 
 
 def _chain(model: str) -> list[str]:
@@ -243,6 +263,8 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
     last_error = "לא ידוע"
     asked_wait = 0.0
 
+    if _all_revoked():
+        raise GeminiError(REVOKED_MESSAGE)
     web = await client()
     chain = _chain(model)
     now = time.monotonic()
@@ -267,7 +289,7 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
                 _waiting_for_key -= 1
             tally.quota_wait += time.monotonic() - _waited
             if (_blocked.get((name, key), 0.0) > time.monotonic()
-                    or (name, key) in _dead):
+                    or (name, key) in _dead or _is_revoked(key)):
                 # המפתח הזה מיצה את המודל הזה; ננסה מפתח אחר. דילוג
                 # אינו ניסיון — קודם הוא שרף אחד מארבעת הניסיונות
                 # בלי לשלוח בקשה, והמודל ננטש אף שהיה מפתח פנוי
@@ -360,8 +382,16 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
                 log.info("%s אינו מכיר thinkingConfig — ממשיכים בלעדיו", name)
                 continue
 
-            if resp.status_code in (400, 401, 403) and "API_KEY" in text.upper():
-                _pool.penalize(key, 3600)
+            if resp.status_code in (401, 403) or (
+                    resp.status_code == 400 and "API_KEY" in text.upper()):
+                _revoked[key] = time.monotonic() + REVOKE_REST
+                # בלי penalize: הוא גם מאט את הקצב המשותף, וזה לא 429
+                _pool._until[key] = time.monotonic() + REVOKE_REST
+                log.warning("מפתח %s נדחה (%d) — יוצא מהסבב לשש שעות: %s",
+                            _pool.mask(key), resp.status_code,
+                            " ".join(text.split())[:160])
+                if _all_revoked():
+                    raise GeminiError(REVOKED_MESSAGE)
                 last_error = "מפתח נדחה"
                 continue
 

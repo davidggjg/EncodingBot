@@ -6619,6 +6619,64 @@ def _():
         config.WORK_DIR = old_dir
 
 
+@check("מפתח של פרויקט מושעה (401 ACCOUNT_STATE_INVALID): מדלגים למפתח הבא; כולם פסולים — הודעה ברורה")
+def _():
+    import asyncio
+    from zovexsub import gemini, config
+    dead_body = ('{"error":{"code":401,"message":"The bound service account is deleted '
+                 'or disabled.","status":"UNAUTHENTICATED","details":[{"reason":'
+                 '"ACCOUNT_STATE_INVALID"}]}}')
+
+    class R:
+        def __init__(self, code, text):
+            self.status_code, self.text = code, text
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+
+    class Web:
+        def __init__(self, good):
+            self.good, self.used = good, []
+        async def post(self, url, headers, json, timeout):
+            key = headers["x-goog-api-key"]
+            self.used.append(key)
+            return R(200, "") if key in self.good else R(401, dead_body)
+
+    old = (config.GEMINI_API_KEYS[:], gemini.client, gemini._resolve,
+           dict(gemini._revoked))
+    keys = ["AQ.dead-key-000000000000", "AQ.good-key-111111111111"]
+    try:
+        config.GEMINI_API_KEYS[:] = keys
+        gemini._pool.replace_keys(keys)
+        gemini._revoked.clear()
+
+        async def resolve(m):
+            return m
+        gemini._resolve = resolve
+        web = Web({keys[1]})
+
+        async def client():
+            return web
+        gemini.client = client
+        for _ in range(3):
+            asyncio.run(gemini._chain_once("m", {}))
+        assert keys[0] in web.used, web.used
+        assert gemini._is_revoked(keys[0]) and not gemini._is_revoked(keys[1])
+        gemini._pool._until.clear()
+
+        web.good = set()
+        gemini._revoked.clear()
+        try:
+            asyncio.run(gemini._chain_once("m", {}))
+            raise AssertionError("היה צריך להיכשל")
+        except gemini.GeminiError as exc:
+            assert "/testkeys" in str(exc), exc
+    finally:
+        config.GEMINI_API_KEYS[:] = old[0]
+        gemini._pool.replace_keys(old[0])
+        gemini.client, gemini._resolve = old[1], old[2]
+        gemini._revoked.clear(); gemini._revoked.update(old[3])
+
+
 @check("טורקית: פנייה ודאית (kızım/oğlum/abla/Bey/Hanım), טבלת שמות, ושום ניחוש על אזכור")
 def _():
     from zovexsub import turkish as t, hebrew
