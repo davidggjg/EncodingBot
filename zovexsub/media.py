@@ -1980,7 +1980,11 @@ async def _has_noise_drop() -> bool:
         try:
             out = await _run(["ffmpeg", "-hide_banner", "-h", "bsf=noise"],
                              nice=False)
-            _encoders["noise-drop"] = "drop" in out
+            # האופציה עצמה, ולא כל מופע של המילה: ב-ffmpeg 4.4 יש לפילטר
+            # ‎dropamount‎ בלבד, ו-"drop" in out זיהה אותה כ-drop. נמדד
+            # בשרת: "Option 'drop' not found" באמצע החלפת שמע של HEVC
+            _encoders["noise-drop"] = bool(
+                re.search(r"^\s+-?drop\s", out, re.MULTILINE))
         except Exception:  # noqa: BLE001
             _encoders["noise-drop"] = False
     return _encoders["noise-drop"]

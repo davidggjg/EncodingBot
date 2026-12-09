@@ -366,6 +366,25 @@ def _download_only():
         botmenu._open.pop(50, None)
 
 
+@check("noise=drop מזוהה רק כשהאופציה באמת קיימת (לא dropamount)")
+def _noise_drop():
+    old_ffmpeg = ("Bit stream filter noise\nnoise AVOptions:\n"
+                  "  -amount            <int>        ...VA...B..\n"
+                  "  -dropamount        <int>        ...VA...B..\n")
+    new_ffmpeg = old_ffmpeg + "  -drop              <string>     ...VA...B..\n"
+    real = media._run
+    try:
+        for text, want in ((old_ffmpeg, False), (new_ffmpeg, True)):
+            async def fake(cmd, **kw):
+                return text
+            media._run = fake
+            media._encoders.pop("noise-drop", None)
+            assert asyncio.run(media._has_noise_drop()) is want, text
+    finally:
+        media._run = real
+        media._encoders.pop("noise-drop", None)
+
+
 # ---------------------------------------------------------------- עברית
 @check("טבלת המגדר מחולצת ונעוצה בפרומפטים")
 def _gender():
