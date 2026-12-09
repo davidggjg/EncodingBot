@@ -349,12 +349,12 @@ async def on_command(event: events.NewMessage.Event, body: str) -> None:
             return
 
     if body in ("עזרה", "help"):
-        if is_owner or allowlist.is_allowed(sender):
+        if is_owner or allowlist.full(sender):
             await event.reply(HELP + ("\n\n" + OWNER_HELP if is_owner else ""))
         return
 
     # ---- בקשת תמלול ----
-    if not (is_owner or allowlist.is_allowed(sender)):
+    if not (is_owner or allowlist.full(sender)):
         log.info("נדחה: משתמש לא מאושר %s", sender)
         return
 

@@ -15,6 +15,7 @@ import asyncio
 import inspect
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -285,6 +286,84 @@ def _fast_lane():
             assert pool.limit_for(big) == 18
             assert not pool.caps
     asyncio.run(body())
+
+
+@check("הורדה בלבד: קישור ופוסטר — שום דבר אחר")
+def _download_only():
+    from zovexsub import allowlist, botmenu, localbot
+    real_path, real_owner = allowlist.PATH, config.BOT_OWNER
+    allowlist.PATH = Path(tempfile.mkdtemp()) / "allow.json"
+    config.BOT_OWNER = "111"
+    said, linked, started = [], [], []
+
+    async def say(chat, text, **kw):
+        said.append(text)
+        return {"message_id": 9}
+
+    async def edit(*a, **kw):
+        return {}
+
+    async def greet_link(chat, url):
+        linked.append(url)
+
+    async def on_choice(choice):
+        started.append(choice.source)
+    saved = (localbot.say, localbot.edit, localbot.tap, botmenu.greet_link,
+             botmenu.on_choice, botmenu.on_wanting_cover)
+
+    async def tap(*a, **kw):
+        return {}
+    localbot.say, localbot.edit, localbot.tap = say, edit, tap
+    botmenu.on_choice = on_choice
+    botmenu.on_wanting_cover = lambda chat: False
+    try:
+        allowlist.add(222, role=allowlist.DOWNLOAD)
+        allowlist.add(333)
+        assert allowlist.download_only(222) and allowlist.permitted(222)
+        assert not allowlist.full(222), "מוגבל קיבל גישה מלאה במסלול החשבון"
+        assert allowlist.full(333) and not allowlist.download_only(333)
+        assert not allowlist.download_only(111), "המנהל הוגבל"
+
+        def msg(who, **kw):
+            return {"chat": {"id": who}, "from": {"id": who}, **kw}
+
+        botmenu.greet_link = greet_link
+        asyncio.run(botmenu._incoming(msg(222, text="https://drive.google.com/x")))
+        assert linked == ["https://drive.google.com/x"], linked
+        # קובץ וידאו / כתוביות / פקודה — רק הסבר, שום עבודה
+        asyncio.run(botmenu._incoming(msg(222, document={
+            "file_id": "f", "file_name": "a.srt", "file_size": 5})))
+        asyncio.run(botmenu._incoming(msg(222, text="/addkey x")))
+        assert len(linked) == 1 and sum("הורדה מקישורים בלבד" in t
+                                        for t in said) == 2, said
+        # כפתורים: רק עצור עובר
+        botmenu._open[50] = botmenu.Choice(chat_id=222, message_id=50)
+        asyncio.run(botmenu._press({"id": "q", "data": "src:make",
+                                    "from": {"id": 222},
+                                    "message": {"message_id": 50,
+                                                "chat": {"id": 222}}}))
+        assert not started, "משתמש מוגבל הפעיל יצירת כתוביות"
+        # קישור אצל מוגבל מתחיל הורדה בלבד, בלי תפריט
+        botmenu.greet_link = saved[3]
+        real_expand = botmenu.fetch.expand
+
+        async def settle():
+            await botmenu.greet_link(222, "https://drive.google.com/z")
+            await asyncio.sleep(0.05)
+        botmenu.fetch.expand = lambda u: u
+        try:
+            asyncio.run(settle())
+        finally:
+            botmenu.fetch.expand = real_expand
+        assert started and set(started) == {"raw"}, started
+        # /approve פותח הכול
+        allowlist.add(222)
+        assert not allowlist.download_only(222)
+    finally:
+        (localbot.say, localbot.edit, localbot.tap, botmenu.greet_link,
+         botmenu.on_choice, botmenu.on_wanting_cover) = saved
+        allowlist.PATH, config.BOT_OWNER = real_path, real_owner
+        botmenu._open.pop(50, None)
 
 
 # ---------------------------------------------------------------- עברית

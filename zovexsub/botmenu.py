@@ -390,6 +390,13 @@ async def greet_link(chat_id, url: str) -> None:
     _open[message_id] = choice
     log.info("קישור התקבל בבוט: %s", url[:120])
 
+    # משתמש "הורדה בלבד" לא רואה שום תפריט: הקישור יורד ועולה כמו
+    # שהוא, באיכות הטובה ביותר, והפוסטר נשלח אם רוצים תוך כדי
+    if allowlist.download_only(chat_id):
+        choice.quality = "best"
+        await _begin_raw(choice, message_id)
+        return
+
     if single:
         # ישר למסך הבחירה. אין איכויות ואין שפות לבחור מהן
         text, keys = source_screen(chat_id, link=True)
@@ -432,6 +439,26 @@ async def greet_link(chat_id, url: str) -> None:
                         buttons=localbot.keyboard(quality_keys(tall)))
 
 
+async def _begin_raw(choice, message_id: int,
+                     label: str = "מוריד ומעלה לך כמו שהוא, בלי קידוד…") -> None:
+    """מתחיל הורדה בלבד: מוריד ומעלה כמו שהוא, בלי קידוד ובלי כתוביות."""
+    choice.source = "raw"
+    # הורדה בלבד אינה מבקשת תמונה. כאן, ולא לפני טעינת ההגדרות
+    # השמורות: שם "כן" השמור דרס את זה, ונמדד אצל המשתמש —
+    # "שלח לי את התמונה לתצוגה המקדימה" על הורדה בלי קידוד
+    #
+    # אבל תמונה היא אופציה: מי שרוצה פוסטר שולח אותה תוך כדי
+    # ההורדה, ומי שלא — ההורדה אינה ממתינה לה
+    choice.cover = "אופציונלי"
+    await localbot.edit(choice.chat_id, message_id,
+                        f"⬇️ <b>{label}</b>\n\n🖼️ רוצה פוסטר? שלח "
+                        "תמונה תוך כדי ההורדה (עדיף כקובץ — "
+                        "איכות מלאה). לא חובה.")
+    _open.pop(message_id, None)
+    if on_choice:
+        _detach(on_choice(choice), "הורדה בלבד")
+
+
 async def _after_quality(choice, message_id: int, note: str = "") -> None:
     """ממשיך משנבחרה האיכות — או משהתברר שאין מה לשאול עליה.
 
@@ -458,6 +485,13 @@ async def _press(query: dict) -> None:
     choice = _open.get(message_id)
     await localbot.tap(query.get("id", ""))
     if not await _permitted(query, "לחיצה על כפתור"):
+        return
+    # משתמש "הורדה בלבד" לא מקבל תפריטים, ולכן הכפתור היחיד שיכול
+    # להגיע ממנו באמת הוא "עצור". כל לחיצה אחרת היא ניסיון לעקוף
+    if (allowlist.download_only(_who(query)[0])
+            and not data.startswith("stop:")):
+        log.warning("לחיצה חסומה ממשתמש הורדה בלבד %s: %s",
+                    _who(query)[0], data[:40])
         return
 
     # עצור קודם כל: הוא יושב על הודעת ההתקדמות, שאינה רשומה ב-_open,
@@ -555,7 +589,9 @@ async def _press(query: dict) -> None:
         choice.source = data.split(":", 1)[1]
         if choice.source in ("raw", "dub"):
             who, _, _ = _who(query)
-            if not allowlist.owner() or who != allowlist.owner():
+            allowed = (allowlist.owner() and who == allowlist.owner()) or (
+                choice.source == "raw" and allowlist.download_only(who))
+            if not allowed:
                 log.warning("לחיצה על הורדה בלבד ממי שאינו המנהל: %s", who)
                 return
             pass
@@ -586,20 +622,7 @@ async def _press(query: dict) -> None:
                 _detach(on_choice(choice), "החלפת שמע")
             return
         if choice.source == "raw":
-            # הורדה בלבד אינה מבקשת תמונה. כאן, ולא לפני טעינת ההגדרות
-            # השמורות: שם "כן" השמור דרס את זה, ונמדד אצל המשתמש —
-            # "שלח לי את התמונה לתצוגה המקדימה" על הורדה בלי קידוד
-            #
-            # אבל תמונה היא אופציה: מי שרוצה פוסטר שולח אותה תוך כדי
-            # ההורדה, ומי שלא — ההורדה אינה ממתינה לה
-            choice.cover = "אופציונלי"
-            await localbot.edit(choice.chat_id, message_id,
-                                f"⬇️ <b>{label}</b>\n\n🖼️ רוצה פוסטר? שלח "
-                                "תמונה תוך כדי ההורדה (עדיף כקובץ — "
-                                "איכות מלאה). לא חובה.")
-            _open.pop(message_id, None)
-            if on_choice:
-                _detach(on_choice(choice), "הורדה בלבד")
+            await _begin_raw(choice, message_id, label)
             return
         # הסיכום נשאר על המסך: אחרת אי אפשר לדעת באילו הגדרות זה רץ
         await localbot.edit(
@@ -740,7 +763,8 @@ ADMIN_MENU = (
     "<code>/addkey מפתח</code> — הוספה, בלי הפעלה מחדש\n"
     "<code>/delkey gemini 3</code> — מחיקה לפי מספר\n\n"
     "<b>👥 משתמשים</b>\n"
-    "/users — מורשים · <code>/approve מזהה</code> · <code>/remove מזהה</code>\n\n"
+    "/users — מורשים · <code>/approve מזהה</code> · <code>/remove מזהה</code>\n"
+    "<code>/downloader מזהה</code> — הורדה מקישורים בלבד (ופוסטר)\n\n"
     "<b>📡 שידור חי</b>\n"
     "/records — מתוזמנים · <code>/record</code> — תזמון · "
     "<code>/unrecord מזהה</code>\n\n"
@@ -850,10 +874,26 @@ async def _owner_command(message: dict) -> bool:
                                  "לא חובה.")
         return True
     if name == "/approve" and target:
+        was_limited = allowlist.download_only(target)
         fresh = allowlist.add(target)
         _alerted.pop(target, None)
         await localbot.say(chat, f"✅ <code>{target}</code> "
-                                 + ("אושר." if fresh else "היה מאושר כבר."))
+                                 + ("אושר — גישה מלאה." if fresh
+                                    else "קיבל גישה מלאה." if was_limited
+                                    else "היה מאושר כבר."))
+        return True
+    if name in ("/downloader", "/dlonly") and target:
+        allowlist.add(target, role=allowlist.DOWNLOAD)
+        _alerted.pop(target, None)
+        await localbot.say(chat, f"⬇️ <code>{target}</code> — "
+                                 "<b>הורדה בלבד</b>: קישור ופוסטר, בלי "
+                                 "כתוביות ובלי צריבה.\n"
+                                 f"לגישה מלאה: <code>/approve {target}</code>")
+        if target > 0:
+            try:
+                await localbot.say(target, DOWNLOAD_ONLY_HELP)
+            except Exception as exc:  # noqa: BLE001 — עוד לא פתח את הבוט
+                log.info("לא הצלחתי לשלוח הסבר ל-%s: %s", target, exc)
         return True
     if name in ("/deny", "/remove") and target:
         gone = allowlist.remove(target)
@@ -863,6 +903,7 @@ async def _owner_command(message: dict) -> bool:
     if name == "/users":
         rows = [f"• <code>{allowlist.owner()}</code> — מנהל ראשי"]
         rows += [f"• <code>{uid}</code>{' — ' + label if label else ''}"
+                 + (" — ⬇️ הורדה בלבד" if allowlist.download_only(uid) else "")
                  for uid, label in allowlist.listing()]
         rows += [f"• <code>{uid}</code> — מ-.env" for uid in config.ALLOW_IDS]
         await localbot.say(chat, "<b>מורשים:</b>\n" + "\n".join(rows))
@@ -874,6 +915,28 @@ def _is_owner(message: dict) -> bool:
     """טורנט רק למנהל, כמו הורדה בלי קידוד."""
     owner = allowlist.owner()
     return bool(owner) and (message.get("from") or {}).get("id") == owner
+
+
+DOWNLOAD_ONLY_HELP = (
+    "🔒 יש לך גישה <b>להורדה מקישורים בלבד</b>.\n\n"
+    "שלח קישור (דרייב או כל קישור אחר) והוא יירד ויעלה אליך כמו שהוא. "
+    "רוצה פוסטר? שלח תמונה תוך כדי ההורדה.")
+
+
+async def _download_only(message: dict, chat) -> None:
+    """כל מה שמשתמש "הורדה בלבד" יכול לעשות: קישור, ותמונה לפוסטר."""
+    if on_wanting_cover and on_wanting_cover(chat):
+        shot, _ = localbot.photo_of(message)
+        if shot:
+            if on_cover:
+                _detach(on_cover(chat, shot), "תמונת תצוגה מקדימה")
+            return
+    text = (message.get("text") or message.get("caption") or "").strip()
+    link = fetch.find_url(text) if text and not text.startswith("/") else ""
+    if link:
+        await greet_link(chat, link)
+        return
+    await localbot.say(chat, DOWNLOAD_ONLY_HELP)
 
 
 async def _incoming(message: dict) -> None:
@@ -892,6 +955,9 @@ async def _incoming(message: dict) -> None:
             else "קישור" if fetch.find_url(message.get("text") or "")
             else "הודעה")
     if not await _permitted(message, kind):
+        return
+    if allowlist.download_only(_who(message)[0]):
+        await _download_only(message, chat)
         return
     # תמונה לתצוגה מקדימה קודמת לכל זיהוי אחר: היא מגיעה כ-photo,
     # ש-media_of מתעלם ממנו לגמרי, ואז ההודעה הייתה נופלת לענף
