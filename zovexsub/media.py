@@ -1974,6 +1974,27 @@ async def _has_encoder(name: str) -> bool:
     return _encoders[name]
 
 
+async def _noise_drop_tool() -> str:
+    """איזה ffmpeg יודע ‎noise=drop‎: זה של המערכת, או החדש שהותקן לצדו
+    (FFMPEG_NEW). ריק = אף אחד מהם."""
+    # תשובה ריקה אינה נשמרת: מי שמריץ ffmpeg_setup.sh באמצע לא צריך
+    # להפעיל את הבוט מחדש כדי שהקרדיט יחזור
+    if not _encoders.get("noise-drop-tool"):
+        tool = ""
+        if await _has_noise_drop():
+            tool = "ffmpeg"
+        elif Path(config.FFMPEG_NEW).exists():
+            try:
+                out = await _run([config.FFMPEG_NEW, "-hide_banner", "-h",
+                                  "bsf=noise"], nice=False)
+                if re.search(r"^\s+-?drop\s", out, re.MULTILINE):
+                    tool = config.FFMPEG_NEW
+            except Exception:  # noqa: BLE001
+                pass
+        _encoders["noise-drop-tool"] = tool
+    return str(_encoders["noise-drop-tool"])
+
+
 async def _has_noise_drop() -> bool:
     """האם ‎noise=drop‎ קיים (ffmpeg 5.1 ומעלה)."""
     if "noise-drop" not in _encoders:
@@ -2043,11 +2064,18 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
     # HEVC צריך לזרוק את הפריימים המובילים של open GOP, וזה דורש את
     # ‎noise=drop‎ — קיים רק מ-ffmpeg 5.1. ב-ffmpeg 4.4 של אובונטו 22.04
     # (השרת) אין אותו, ובלעדיו התוצאה שבורה; עדיף בלי קרדיט מאשר כך
-    hevc_ok = await _has_noise_drop()
+    #
+    # ‏ffmpeg חדש שהותקן לצד הישן (FFMPEG_NEW, ראו ffmpeg_setup.sh) יודע
+    # את זה, ואז הוא שעושה את הזריקה. ‎filter_units‎ של 4.4 אינו תחליף:
+    # נמדד ב-x265 — פריימים מובילים שמסומנים TRAIL ולא RASL, ולכן הוא לא
+    # מזהה אותם, והחיבור יוצא עם פריים כפול ותזמון מוזז
+    drop_tool = await _noise_drop_tool() if codec == "hevc" else ""
+    hevc_ok = bool(drop_tool)
     smart = ("h264",) + (("hevc",) if hevc_ok else ()) + (("av1",) if av1_encoder else ())
     if codec == "hevc" and not hevc_ok:
-        log.warning("HEVC עם ffmpeg ישן (בלי noise=drop) — מחליפים שמע בלי "
-                    "קרדיט, כדי לא לשבור את הסרטון")
+        log.warning("HEVC בלי ffmpeg שיודע noise=drop — מחליפים שמע בלי "
+                    "קרדיט, כדי לא לשבור את הסרטון. להתקנה: "
+                    "bash ffmpeg_setup.sh")
     if config.CREDIT_TEXT.strip() and codec in smart:
         duration = await duration_seconds(video)
         credit = credit_file(work, await letterbox_top(video, duration))
@@ -2117,9 +2145,9 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
                         "-segment_times", f"{edge:.4f}",
                         "-reset_timestamps", "0", str(work / "seg%d.mkv")])
             (work / "seg1.mkv").replace(tail)
-        elif codec == "hevc":
+        elif codec == "hevc" and drop_tool:
             # זריקה לפי זמן תצוגה — הדרך היחידה שעבדה ב-open GOP
-            await _run(["ffmpeg", "-nostdin", "-y", "-i", str(video),
+            await _run([drop_tool, "-nostdin", "-y", "-i", str(video),
                         "-map", "0:v:0", "-an", "-sn", "-c:v", "copy",
                         "-bsf:v",
                         f"{annexb},noise=drop='lt(pts*tb\\,{edge:.4f})'",
