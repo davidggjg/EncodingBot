@@ -366,6 +366,119 @@ def _download_only():
         botmenu._open.pop(50, None)
 
 
+@check("תמונת תצוגה בלי צריבה: סרטון ואז תמונה, לכולם")
+def _quick_cover():
+    from zovexsub import allowlist, botmenu, localbot, quickcover
+    real_path, real_owner = allowlist.PATH, config.BOT_OWNER
+    allowlist.PATH = Path(tempfile.mkdtemp()) / "allow.json"
+    config.BOT_OWNER = "111"
+    calls, said = [], []
+
+    async def call(method, read=600.0, **fields):
+        calls.append((method, fields))
+        return {}
+
+    async def say(chat, text, **kw):
+        said.append(text)
+        return {"message_id": 7}
+
+    async def quiet(*a, **kw):
+        return {}
+    saved = (localbot.call, localbot.say, localbot.edit, localbot.tap,
+             botmenu.on_wanting_cover)
+    localbot.call, localbot.say, localbot.edit, localbot.tap = call, say, quiet, quiet
+    botmenu.on_wanting_cover = lambda chat: False
+
+    def msg(who, **kw):
+        return {"chat": {"id": who}, "from": {"id": who}, **kw}
+    try:
+        assert quickcover.video_of({"video": {"file_id": "v"}})[3] == "video"
+        assert quickcover.video_of({"document": {"file_id": "d", "file_name": "a.mkv"}})[3] == "document"
+        assert not quickcover.video_of({"document": {"file_id": "s", "file_name": "a.srt"}})[0]
+        assert not quickcover.video_of({"document": {"file_id": "p", "mime_type": "image/jpeg"}})[0]
+        # מוגבל: סרטון → בקשת תמונה → נשלח שוב לפי file_id עם cover
+        allowlist.add(222, role=allowlist.DOWNLOAD)
+
+        async def flow():
+            await botmenu._incoming(msg(222, video={"file_id": "VID", "file_size": 9},
+                                        caption="פרק 3"))
+            assert quickcover.wanting(222), "המוגבל לא נשאל על תמונה"
+            await botmenu._incoming(msg(222, photo=[{"file_id": "PIC", "file_size": 5}]))
+            await asyncio.sleep(0.05)
+        asyncio.run(flow())
+        sent = [f for m, f in calls if m == "sendVideo"]
+        assert sent and sent[0]["video"] == "VID" and sent[0]["cover"] == "PIC", calls
+        assert sent[0].get("caption") == "פרק 3", "הכיתוב המקורי אבד"
+        assert not quickcover.wanting(222)
+        # ביטול
+        asyncio.run(quickcover.ask(222, "VID2"))
+        asyncio.run(botmenu._press({"id": "q", "data": "qc:cancel", "from": {"id": 222},
+                                    "message": {"message_id": 70, "chat": {"id": 222}}}))
+        assert not quickcover.wanting(222), "הביטול לא עבד"
+        # משתמש מלא: הכפתור קיים לסרטון ולא לקישור
+        _, keys = botmenu.source_screen(333)
+        assert any(d == "src:qcover" for row in keys for _, d in row)
+        _, keys = botmenu.source_screen(333, link=True)
+        assert not any(d == "src:qcover" for row in keys for _, d in row)
+        allowlist.add(333)
+        botmenu._open[71] = botmenu.Choice(chat_id=333, message_id=71)
+        botmenu._open[71].file_id = "VID3"
+        asyncio.run(botmenu._press({"id": "q", "data": "src:qcover", "from": {"id": 333},
+                                    "message": {"message_id": 71, "chat": {"id": 333}}}))
+        assert quickcover.wanting(333) and 71 not in botmenu._open
+        quickcover.cancel(333)
+    finally:
+        (localbot.call, localbot.say, localbot.edit, localbot.tap,
+         botmenu.on_wanting_cover) = saved
+        allowlist.PATH, config.BOT_OWNER = real_path, real_owner
+        botmenu._open.pop(71, None)
+
+
+@check("קרדיט אישי: רק למי שמוגדר, והכפתור עובר גם אצל מוגבל")
+def _user_credit():
+    from zovexsub import allowlist, botjob, botmenu, localbot
+    assert "המלך של הטלגרם" in config.credit_for(8584553163)
+    assert config.credit_for(111) == "" and config.credit_for("x") == ""
+    import os
+    os.environ["USER_CREDITS"] = "5=שורה א|שורה ב;bad=z;6="
+    try:
+        assert config._user_credits() == {5: "שורה א|שורה ב"}
+    finally:
+        del os.environ["USER_CREDITS"]
+    ass = media.credit_file(Path(tempfile.mkdtemp()), 0.0, "א|ב|ג")
+    assert ass.read_text(encoding="utf-8").count("\\N") == 2, "לא שלוש שורות"
+    real_path, real_owner = allowlist.PATH, config.BOT_OWNER
+    allowlist.PATH = Path(tempfile.mkdtemp()) / "allow.json"
+    config.BOT_OWNER = "111"
+    edited = []
+
+    async def edit(chat, mid, text, **kw):
+        edited.append(text)
+        return {}
+
+    async def quiet(*a, **kw):
+        return {}
+    saved = (localbot.edit, localbot.tap, botmenu.on_credit)
+    localbot.edit, localbot.tap = edit, quiet
+    botmenu.on_credit = botjob.answer_credit
+    try:
+        allowlist.add(222, role=allowlist.DOWNLOAD)
+
+        async def flow():
+            waiting = asyncio.get_running_loop().create_future()
+            botjob._credit_ask[222] = waiting
+            await botmenu._press({"id": "q", "data": "credit:yes", "from": {"id": 222},
+                                  "message": {"message_id": 80, "chat": {"id": 222}}})
+            return waiting.result()
+        assert asyncio.run(flow()) is True, "התשובה לא הגיעה"
+        assert edited and "עם קרדיט" in edited[-1]
+        assert not botjob.answer_credit(222, True), "תשובה בלי שאלה פתוחה"
+    finally:
+        botjob._credit_ask.pop(222, None)
+        (localbot.edit, localbot.tap, botmenu.on_credit) = saved
+        allowlist.PATH, config.BOT_OWNER = real_path, real_owner
+
+
 @check("noise=drop מזוהה רק כשהאופציה באמת קיימת (לא dropamount)")
 def _noise_drop():
     old_ffmpeg = ("Bit stream filter noise\nnoise AVOptions:\n"

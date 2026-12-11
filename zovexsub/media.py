@@ -630,17 +630,19 @@ async def letterbox_top(video: Path, duration: float = 0.0) -> float:
     return share if 0.0 < share < 0.33 else 0.0
 
 
-def credit_file(work: Path, top: float = 0.0) -> Path | None:
+def credit_file(work: Path, top: float = 0.0,
+                text: str | None = None) -> Path | None:
     """קרדיט פתיחה כקובץ ASS נפרד.
 
     נכתב כ-ASS ולא כטקסט על הווידאו כי libass מטפל נכון בכיווניות של
     העברית, בעוד ש-drawtext היה מציג את האותיות הפוכות.
     """
-    if not config.CREDIT_TEXT.strip():
+    text = config.CREDIT_TEXT if text is None else text
+    if not text.strip():
         return None
     # חלק שאין בו אות או ספרה אינו קרדיט אלא תו שנשאר מעריכה — נקודה
     # בודדת, מקף, קו מפריד. הוא הופיע על המסך בפתיחה בלי שאיש התכוון
-    lines = [part.strip() for part in config.CREDIT_TEXT.split("|")
+    lines = [part.strip() for part in text.split("|")
              if any(ch.isalnum() for ch in part)]
     if not lines:
         return None
@@ -2029,8 +2031,28 @@ async def _first_keyframe_after(video: Path, seconds: float) -> float:
     return 0.0
 
 
+async def credit_supported(video: Path) -> tuple[bool, str]:
+    """האם אפשר להוסיף קרדיט בלי לקודד את כל הסרטון. מחזיר (כן/לא, קודק).
+
+    אותם תנאים כמו ב-replace_audio: H.264 תמיד, HEVC רק עם ffmpeg שיודע
+    ‎noise=drop‎, ו-AV1 רק כשיש מקודד AV1 בשרת
+    """
+    info = await probe(video)
+    codec = next((s.get("codec_name", "") for s in info.get("streams", [])
+                  if s.get("codec_type") == "video"), "")
+    if codec == "h264":
+        return True, codec
+    if codec == "hevc":
+        return bool(await _noise_drop_tool()), codec
+    if codec == "av1":
+        return (await _has_encoder("libsvtav1")
+                or await _has_encoder("libaom-av1")), codec
+    return False, codec
+
+
 async def replace_audio(video: Path, audio: Path | None, dst: Path,
-                        on_progress=None) -> Path:
+                        on_progress=None,
+                        credit_text: str | None = None) -> Path:
     """מחליף את השמע ומוסיף קרדיט — בלי לקודד את הסרטון מחדש.
 
     רק הפתיחה, עד פריים המפתח שאחרי הקרדיט, מקודדת מחדש עם הקרדיט עליה.
@@ -2076,9 +2098,10 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
         log.warning("HEVC בלי ffmpeg שיודע noise=drop — מחליפים שמע בלי "
                     "קרדיט, כדי לא לשבור את הסרטון. להתקנה: "
                     "bash ffmpeg_setup.sh")
-    if config.CREDIT_TEXT.strip() and codec in smart:
+    text = config.CREDIT_TEXT if credit_text is None else credit_text
+    if text.strip() and codec in smart:
         duration = await duration_seconds(video)
-        credit = credit_file(work, await letterbox_top(video, duration))
+        credit = credit_file(work, await letterbox_top(video, duration), text)
         cut = await _first_keyframe_after(video, config.CREDIT_SECONDS + 0.3)
         if cut <= 0 or cut > duration - 1:
             cut = 0.0

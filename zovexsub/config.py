@@ -352,6 +352,40 @@ SUB_FONT = os.getenv("SUB_FONT", "Noto Sans Hebrew")
 # שתי שורות בראש התמונה. "|" מפריד בין שורות
 CREDIT_TEXT = os.getenv("CREDIT_TEXT", "עלה וקודד ע״י zovex|& עולם הדרמות הטורקיות")
 CREDIT_SECONDS = float(os.getenv("CREDIT_SECONDS") or 10)
+
+
+def _user_credits() -> dict[int, str]:
+    """קרדיט אישי למשתמשים מסוימים: ‎USER_CREDITS="id=שורה|שורה;id=..."‎.
+
+    מי שמופיע כאן נשאל אחרי הורדה מקישור אם לשים את הקרדיט שלו
+    בפתיחה. ריק (USER_CREDITS=) מבטל את כולם
+    """
+    raw = os.getenv("USER_CREDITS")
+    if raw is None:
+        return {8584553163: "הסרט הובא והועלה באופן בלעדי"
+                            "|ע״י המלך של הטלגרם"
+                            "|עבור ZOVEX ועולם הדרמות הטורקיות"}
+    found: dict[int, str] = {}
+    for part in raw.split(";"):
+        who, _, text = part.partition("=")
+        try:
+            if text.strip():
+                found[int(who.strip())] = text.strip()
+        except ValueError:
+            continue
+    return found
+
+
+USER_CREDITS = _user_credits()
+# כמה זמן לחכות לתשובה על שאלת הקרדיט. בלי תשובה — עולה בלי קרדיט
+CREDIT_ASK_WAIT = float(os.getenv("CREDIT_ASK_WAIT") or 1800)
+
+
+def credit_for(chat_id) -> str:
+    try:
+        return USER_CREDITS.get(int(chat_id), "")
+    except (TypeError, ValueError):
+        return ""
 # החלפת שמע: כמה זמן לחכות לקובץ השמע אחרי שהסרטון ירד
 DUB_WAIT = float(os.getenv("DUB_WAIT") or 1800)
 # הורדת שידור חי בתזמון: קובץ התזמונים (ליד ה-.env, כדי שישרוד

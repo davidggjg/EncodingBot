@@ -612,7 +612,9 @@ async def run(choice) -> None:
             return
 
         if choice.source == "raw":
-            await _deliver_raw(chat_id, source, work, screen)
+            ready = await _maybe_credit(chat_id, source, work, screen)
+            await _deliver_raw(chat_id, ready, work, screen,
+                               like=None if ready == source else source)
             pipeline.cleanup(work)
             return
 
@@ -1543,6 +1545,67 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         pipeline.cleanup(work)
 
 
+# שאלת קרדיט פתוחה לכל צ'אט: Future שמקבל כן/לא מהכפתור
+_credit_ask: dict[int, asyncio.Future] = {}
+
+
+def answer_credit(chat_id, yes: bool) -> bool:
+    """תשובה מהכפתור. מחזיר האם הייתה שאלה פתוחה."""
+    waiting = _credit_ask.get(int(chat_id))
+    if waiting is None or waiting.done():
+        return False
+    waiting.set_result(bool(yes))
+    return True
+
+
+async def _maybe_credit(chat_id, source: Path, work: Path, screen) -> Path:
+    """קרדיט אישי בפתיחה, למי שיש לו (config.USER_CREDITS) — אם ירצה.
+
+    נשאל אחרי שההורדה הסתיימה. "כן": רק הפתיחה מקודדת מחדש עם הקרדיט,
+    באותו קודק כמו המקור, והשאר מועתק כמו שהוא — כמו בהחלפת שמע,
+    אבל השמע המקורי נשאר. "לא", או בלי תשובה: עולה כמו שהוא
+    """
+    text = config.credit_for(chat_id)
+    if not text:
+        return source
+    possible, codec = await media.credit_supported(source)
+    if not possible:
+        await localbot.say(
+            chat_id, f"ℹ️ לסרטון הזה ({localbot.escape(codec or '?')}) אי "
+                     "אפשר להוסיף קרדיט בלי לקודד את כולו — עולה כמו שהוא.")
+        return source
+    chat = int(chat_id)
+    waiting = asyncio.get_running_loop().create_future()
+    _credit_ask[chat] = waiting
+    shown = "\n".join(localbot.escape(line.strip())
+                      for line in text.split("|") if line.strip())
+    await localbot.say(
+        chat_id, "✅ <b>ההורדה הסתיימה.</b>\n\nלשים קרדיט בפתיחת הסרט?\n\n"
+                 f"<i>{shown}</i>",
+        buttons=localbot.keyboard([[("✍️ כן, עם קרדיט", "credit:yes")],
+                                   [("⬇️ לא, כמו שהוא", "credit:no")]]))
+    await screen.show("⏳ ממתין לתשובה: קרדיט או בלי", force=True)
+    try:
+        yes = await asyncio.wait_for(waiting, config.CREDIT_ASK_WAIT)
+    except asyncio.TimeoutError:
+        yes = False
+        await localbot.say(chat_id, "⌛ לא הגיעה תשובה — עולה בלי קרדיט.")
+    finally:
+        _credit_ask.pop(chat, None)
+    if not yes:
+        return source
+    out = work / "credited.mp4"
+
+    async def progress(line: str) -> None:
+        await screen.show(line, force=True)
+
+    sound = source if await media.has_audio(source) else None
+    await media.replace_audio(source, sound, out, on_progress=progress,
+                              credit_text=text)
+    log.info("קרדיט אישי נוסף ל-%s", chat)
+    return out
+
+
 async def _deliver_raw(chat_id, source: Path, work: Path, screen,
                        caption: str = "⬇️ הורדה מקישור",
                        like: Path | None = None) -> None:
@@ -1936,6 +1999,7 @@ def install() -> None:
     botmenu.on_subtitle = take_subtitle
     botmenu.on_waiting = waiting_for
     botmenu.on_cover = take_cover
+    botmenu.on_credit = answer_credit
     botmenu.on_wanting_cover = wanting_cover
     botmenu.on_studio = take_studio
     botmenu.on_audio = take_audio

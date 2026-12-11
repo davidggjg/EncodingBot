@@ -17,7 +17,8 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import allowlist, config, fetch, localbot, memory, prefs, torrent
+from . import (allowlist, config, fetch, localbot, memory, prefs, quickcover,
+               torrent)
 
 log = logging.getLogger(__name__)
 
@@ -228,6 +229,10 @@ def source_screen(chat_id, note: str = "",
                           "src:linked")])
             keys.append([(f"📥 כתוביות {best['name']}{tag} — צרוב כמו שהן",
                           "src:linked_raw")])
+    # תמונת תצוגה בלבד, בלי צריבה — לכולם, רק לסרטון שנשלח (לקישור
+    # אין עדיין file_id אצל טלגרם)
+    if not link:
+        keys.append([("🖼️ רק להחליף תמונת תצוגה — בלי צריבה", "src:qcover")])
     keys += [[("🤖 תייצר לי כתוביות", "src:make")],
             [("📄 יש לי קובץ — צרוב כמו שהוא", "src:own")],
             # המסלול השלישי: הקובץ של המשתמש מסונכרן, והתזמונים שלו
@@ -243,6 +248,8 @@ def source_screen(chat_id, note: str = "",
 on_choice = None
 on_subtitle = None
 on_stop = None
+# תשובה לשאלת הקרדיט האישי: (צ'אט, כן/לא) → האם הייתה שאלה פתוחה
+on_credit = None
 
 # כפתור עצור להודעת ההתקדמות. הוא יושב על הודעה שאינה חלק משיחת
 # התפריט, ולכן הוא מטופל לפני חיפוש ה-Choice
@@ -486,8 +493,22 @@ async def _press(query: dict) -> None:
     await localbot.tap(query.get("id", ""))
     if not await _permitted(query, "לחיצה על כפתור"):
         return
-    # משתמש "הורדה בלבד" לא מקבל תפריטים, ולכן הכפתור היחיד שיכול
-    # להגיע ממנו באמת הוא "עצור". כל לחיצה אחרת היא ניסיון לעקוף
+    chat_here = (message.get("chat") or {}).get("id") or _who(query)[0]
+    # ביטול של "תמונת תצוגה": ההודעה אינה רשומה ב-_open
+    if data == "qc:cancel":
+        quickcover.cancel(chat_here)
+        await localbot.edit(chat_here, message_id, "❌ בוטל")
+        return
+    # תשובה לשאלת הקרדיט האישי, אחרי הורדה מקישור
+    if data.startswith("credit:"):
+        yes = data == "credit:yes"
+        if on_credit and on_credit(chat_here, yes):
+            await localbot.edit(chat_here, message_id,
+                                "✍️ <b>עם קרדיט</b> — מוסיף לפתיחה…" if yes
+                                else "⬇️ <b>בלי קרדיט</b> — עולה כמו שהוא")
+        return
+    # משתמש "הורדה בלבד" לא מקבל תפריטים, ולכן הכפתורים היחידים שיכולים
+    # להגיע ממנו באמת הם "עצור" ואלה שלמעלה. כל לחיצה אחרת היא ניסיון לעקוף
     if (allowlist.download_only(_who(query)[0])
             and not data.startswith("stop:")):
         log.warning("לחיצה חסומה ממשתמש הורדה בלבד %s: %s",
@@ -587,6 +608,13 @@ async def _press(query: dict) -> None:
 
     if data.startswith("src:"):
         choice.source = data.split(":", 1)[1]
+        if choice.source == "qcover":
+            if choice.url or not choice.file_id:
+                return
+            _open.pop(message_id, None)
+            await quickcover.ask(choice.chat_id, choice.file_id, choice.name,
+                                 choice.size_bytes, message_id=message_id)
+            return
         if choice.source in ("raw", "dub"):
             who, _, _ = _who(query)
             allowed = (allowlist.owner() and who == allowlist.owner()) or (
@@ -920,11 +948,18 @@ def _is_owner(message: dict) -> bool:
 DOWNLOAD_ONLY_HELP = (
     "🔒 יש לך גישה <b>להורדה מקישורים בלבד</b>.\n\n"
     "שלח קישור (דרייב או כל קישור אחר) והוא יירד ויעלה אליך כמו שהוא. "
-    "רוצה פוסטר? שלח תמונה תוך כדי ההורדה.")
+    "רוצה פוסטר? שלח תמונה תוך כדי ההורדה.\n\n"
+    "🖼️ אפשר גם לשלוח סרטון ואחריו תמונה — הוא יחזור אליך עם התמונה "
+    "כתצוגה מקדימה, בלי צריבה.")
 
 
 async def _download_only(message: dict, chat) -> None:
-    """כל מה שמשתמש "הורדה בלבד" יכול לעשות: קישור, ותמונה לפוסטר."""
+    """כל מה שמשתמש "הורדה בלבד" יכול לעשות: קישור, ותמונה לפוסטר.
+
+    ובנוסף, כמו כולם: סרטון ואחריו תמונה — תמונת תצוגה בלי צריבה
+    """
+    if await _quick_cover(message, chat):
+        return
     if on_wanting_cover and on_wanting_cover(chat):
         shot, _ = localbot.photo_of(message)
         if shot:
@@ -936,7 +971,24 @@ async def _download_only(message: dict, chat) -> None:
     if link:
         await greet_link(chat, link)
         return
+    video, size, name, kind = quickcover.video_of(message)
+    if video:
+        await quickcover.ask(chat, video, name, size, kind,
+                             message.get("caption") or "")
+        return
     await localbot.say(chat, DOWNLOAD_ONLY_HELP)
+
+
+async def _quick_cover(message: dict, chat) -> bool:
+    """תמונה לסרטון שממתין לתמונת תצוגה. מחזיר האם טופלה."""
+    if not quickcover.wanting(chat):
+        return False
+    shot, _ = localbot.photo_of(message)
+    if not shot:
+        return False
+    _detach(quickcover.take(chat, shot, as_file=bool(message.get("document"))),
+            "תמונת תצוגה בלי צריבה")
+    return True
 
 
 async def _incoming(message: dict) -> None:
@@ -963,6 +1015,8 @@ async def _incoming(message: dict) -> None:
     # ש-media_of מתעלם ממנו לגמרי, ואז ההודעה הייתה נופלת לענף
     # "שלח סרטון או קישור" כאילו לא הבנו אותה
     # פוסטר לשידור שתוזמן זה עתה
+    if await _quick_cover(message, chat):
+        return
     from . import record
     if record.wanting_cover(chat):
         shot, _ = localbot.photo_of(message)
