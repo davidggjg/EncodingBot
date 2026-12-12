@@ -418,6 +418,14 @@ CREDIT_WIDTH = _int("CREDIT_WIDTH", 115)
 
 # תקרת ההעלאה של טלגרם פרימיום, לבחירת פרופיל בלבד (לא תקרת bitrate)
 UPLOAD_CEILING_MB = _int("UPLOAD_CEILING_MB", 3800)
+# הצריבה מכוונת לקצב הווידאו של המקור: בין 90% ל-115% ממנו. ‏CRF לבד
+# "חסך" על מקור נקי עד רבע מהביטים (1.5GB יצא 697MB). תקרת גודל שנבחרה
+# במפורש גוברת. MATCH_SOURCE=0 מבטל
+MATCH_SOURCE = os.getenv("MATCH_SOURCE", "1") != "0"
+MATCH_SOURCE_LOW = float(os.getenv("MATCH_SOURCE_LOW") or 0.90)
+MATCH_SOURCE_HIGH = float(os.getenv("MATCH_SOURCE_HIGH") or 1.15)
+MATCH_SOURCE_MIN_CRF = _int("MATCH_SOURCE_MIN_CRF", 14)
+MATCH_SOURCE_MAX_CRF = _int("MATCH_SOURCE_MAX_CRF", 28)
 # תקרת רזולוציה. המקור אף פעם לא מוגדל — רק 4K וגבוה מזה יורד ל-1080p,
 # כדי שהצריבה לא תימשך נצח. 0 מבטל כל שינוי רזולוציה.
 BURN_MAX_HEIGHT = _int("BURN_MAX_HEIGHT", 1080)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import math
 import json
 import logging
 import os
@@ -1202,6 +1203,115 @@ async def burn(video: Path, srt: Path, dst: Path, on_progress=None,
 
 async def _settings_for(video: Path, duration: float, height: int,
                         profile: str = "", on_progress=None) -> dict:
+    """הגדרות הצריבה, מכוונות לקצב של המקור — אלא אם נבחרה תקרה."""
+    settings = await _choose_settings(video, duration, height, profile,
+                                      on_progress)
+    if settings.get("target_mb") or not config.MATCH_SOURCE:
+        # תקרת גודל שהמשתמש בחר במפורש גוברת על הרצפה
+        return settings
+    try:
+        return await asyncio.wait_for(
+            _match_source(video, settings, duration, height, on_progress),
+            timeout=600)
+    except Exception as exc:  # noqa: BLE001 — בלי רצפה, ההגדרות כמו שהן
+        log.warning("השוואה לביטרייט המקור נכשלה (%s) — ממשיכים בלעדיה", exc)
+        return settings
+
+
+async def source_video_kbps(video: Path, duration: float = 0.0) -> float:
+    """קצב הווידאו של המקור ב-kbps, או 0 כשאי אפשר לדעת.
+
+    ב-MKV אין bit_rate לרצועה, אבל יש תגית BPS. בלעדיה: הקובץ כולו פחות
+    השמע (או 192kbps לכל רצועת שמע שלא ידוע הקצב שלה)
+    """
+    info = await probe(video)
+    streams = info.get("streams", [])
+    main = next((x for x in streams if x.get("codec_type") == "video"), {})
+    tags = {k.upper(): v for k, v in (main.get("tags") or {}).items()}
+    for raw in (main.get("bit_rate"), tags.get("BPS"), tags.get("BPS-ENG")):
+        try:
+            if raw and float(raw) > 0:
+                return float(raw) / 1000
+        except ValueError:
+            continue
+    fmt = info.get("format", {})
+    seconds = duration or float(fmt.get("duration") or 0)
+    size = float(fmt.get("size") or 0) or (video.stat().st_size if video.exists() else 0)
+    if seconds <= 0 or size <= 0:
+        return 0.0
+    sound = 0.0
+    for x in streams:
+        if x.get("codec_type") == "audio":
+            t = {k.upper(): v for k, v in (x.get("tags") or {}).items()}
+            raw = x.get("bit_rate") or t.get("BPS") or t.get("BPS-ENG")
+            try:
+                sound += float(raw) / 1000 if raw else 192.0
+            except ValueError:
+                sound += 192.0
+    return max(0.0, size * 8 / seconds / 1000 - sound)
+
+
+async def _probe_kbps(video: Path, settings: dict, duration: float) -> float:
+    """קצב הווידאו הצפוי, מאותן דגימות של מדידת הגודל."""
+    mb = await _probe_size(video, settings, duration)
+    video_mb = mb - 192_000 / 8 * duration / 1024 ** 2
+    return max(0.0, video_mb * 1024 ** 2 * 8 / duration / 1000)
+
+
+async def _match_source(video: Path, settings: dict, duration: float,
+                        height: int, on_progress=None) -> dict:
+    """מכוון את ה-CRF כך שהפלט יקבל בערך את הביטים של המקור — לא פחות ולא יותר.
+
+    נמדד אצל המשתמש: מקור WEBRip x265 של 1.5GB (וידאו 1787kbps) יצא
+    מהצריבה 697MB (וידאו כ-460kbps) — בלי שום הגבלה שנבחרה. ‏CRF הוא יעד
+    איכות יחסי ולא קצב: הוא לא מסתכל על המקור, ועל מקור נקי הוא "חוסך"
+    עד רבע מהמידע. הדרישה: לשמור על הקובץ כמה שיותר כמו המקור, ולהגביל
+    רק כשהמשתמש בוחר תקרה בעצמו.
+
+    הפלט נמדד בדגימות לאורך הסרט, וה-CRF זז לפי הכלל ש-6 נקודות CRF הן
+    בערך פי שניים בביטרייט, עד שהצפי נכנס לחלון MATCH_SOURCE_LOW..HIGH
+    של קצב המקור. CRF נשאר (ולא קצב קבוע) כדי שסצנה קשה עדיין תקבל
+    יותר ביטים מסצנה קלה — בדיוק כמו במקור
+    """
+    if duration < 60:
+        return settings
+    source = await source_video_kbps(video, duration)
+    if source <= 0:
+        log.info("קצב המקור לא ידוע — בלי התאמה למקור")
+        return settings
+    if config.BURN_MAX_HEIGHT and height > config.BURN_MAX_HEIGHT:
+        # המקור מוקטן בצריבה — פחות פיקסלים, פחות ביטים נדרשים
+        source *= (config.BURN_MAX_HEIGHT / height) ** 2
+    low, high = source * config.MATCH_SOURCE_LOW, source * config.MATCH_SOURCE_HIGH
+    current = dict(settings)
+    crf = float(current["crf"])
+    for _ in range(3):
+        if on_progress:
+            await on_progress(0.0, f"📏 משווה לאיכות המקור (CRF {crf:g})…")
+        got = await _probe_kbps(video, current, duration)
+        log.info("התאמה למקור: מקור %.0fkbps, צפוי %.0fkbps ב-CRF %g",
+                 source, got, crf)
+        if got <= 0 or low <= got <= high:
+            break
+        new = round(crf - 6 * math.log2(source / got))
+        new = max(config.MATCH_SOURCE_MIN_CRF, min(config.MATCH_SOURCE_MAX_CRF, new))
+        if new == crf:
+            break
+        projected_mb = (got * 2 ** ((crf - new) / 6) * duration / 8 / 1024
+                        + 192 * duration / 8 / 1024)
+        if new < crf and projected_mb > config.UPLOAD_CEILING_MB * config.BURN_PROBE_MARGIN:
+            log.warning("התאמה למקור: CRF %d היה עובר את תקרת ההעלאה — נשארים ב-%g",
+                        new, crf)
+            break
+        crf = new
+        current["crf"] = int(crf)
+    if current["crf"] != settings["crf"]:
+        log.info("התאמה למקור: CRF %s → %s", settings["crf"], current["crf"])
+    return current
+
+
+async def _choose_settings(video: Path, duration: float, height: int,
+                           profile: str = "", on_progress=None) -> dict:
     """הגדרות הצריבה: בחירה מפורשת של המשתמש גוברת על הסולם האוטומטי.
 
     בסולם האוטומטי הגודל נמדד ולא מנוחש. הטבלה הקבועה של mbps נמדדה על
