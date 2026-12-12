@@ -2038,7 +2038,8 @@ def _premium_upload_lane():
     finally:
         botapi._lite = None
         config.WORK_DIR = saved_dir
-    assert picks == {"רגיל", "Premium"}, picks
+    # העלאה תמיד ב-Premium: לחשבון רגיל טלגרם מגבילה מהירות העלאה
+    assert picks == {"Premium"}, picks
     assert big == ("PREM", "Premium"), big
 
     # ובהורדה אין פיצול בכלל: Premium תמיד. חשבון ללא מנוי סופג
@@ -3538,41 +3539,21 @@ def _mend_arabic():
     assert "REPAIR_TIMEOUT <= 0" in body, "מלכודת האפס נשארה"
 
 
-@check("ההעלאות מתחלקות בתורות, וקובץ גדול אינו גוזל תור מהחשבון הרגיל")
+@check("כל ההעלאות ב-Premium; החשבון הרגיל רק כשאין Premium")
 def _upload_turns():
-    from zovexsub import botapi, config
+    from zovexsub import botapi
 
-    import tempfile
-    saved_lite, saved_dir = botapi._lite, config.WORK_DIR
-    config.WORK_DIR = Path(tempfile.mkdtemp())
+    saved_lite, saved_prem = botapi._lite, botapi._premium
     botapi._lite = "LITE"
     gig = 1024 ** 3
     try:
-        # התור מתחיל ברגיל ונשמר בקובץ: בזיכרון בלבד הוא התאפס בכל
-        # הפעלה מחדש, והתור הראשון היה של Premium — אז הרגיל לא העלה
-        picks = [botapi.uploader(gig, "PREMIUM")[1] for _ in range(4)]
-        botapi._lite = "LITE"   # "הפעלה מחדש": התור ממשיך מהקובץ
-        picks += [botapi.uploader(gig, "PREMIUM")[1] for _ in range(4)]
-        assert picks == ["רגיל", "רגיל", "Premium", "Premium",
-                         "רגיל", "רגיל", "Premium", "Premium"], picks
-
-        # קובץ מעל התקרה חייב Premium — ואינו מקדם את התור, אחרת
-        # שלושה סרטים גדולים ברצף היו חייבים לחשבון הרגיל שלוש
-        # העלאות שהוא אינו יכול לבצע בכלל
-        botapi._save_turn(0)
-        for _ in range(3):
-            assert botapi.uploader(3 * gig, "PREMIUM")[1] == "Premium"
-        assert botapi._load_turn() == 0
-        # והקטן שאחריהם עדיין מקבל את התור הראשון
-        assert botapi.uploader(gig, "PREMIUM")[1] == "רגיל"
-
-        # בלי חשבון רגיל מחובר הכול עובר ל-Premium
-        botapi._lite = None
-        assert botapi.uploader(gig, "PREMIUM")[1] == "Premium"
+        # נמדד: העלאה בחשבון הרגיל ב-1.2MB/s — טלגרם מגבילה חשבון בלי מנוי
+        for size in (gig // 2, gig, 3 * gig):
+            assert botapi.uploader(size, "PREMIUM") == ("PREMIUM", "Premium")
+        botapi._premium = None
+        assert botapi.uploader(gig, None) == ("LITE", "רגיל")
     finally:
-        botapi._lite, config.WORK_DIR = saved_lite, saved_dir
-
-    assert config.UPLOAD_TURN >= 1
+        botapi._lite, botapi._premium = saved_lite, saved_prem
 
 
 @check("שם הסרטון מגיע לחקר, והחיפוש נדלק רק כשיש מה לחפש")
