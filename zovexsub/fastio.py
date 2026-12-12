@@ -756,7 +756,14 @@ async def _parallel_download(client, message, dst: Path, size: int,
 
 
 async def upload(client, path: Path, on_progress=None):
-    """מעלה בכמה בקשות במקביל ומחזיר קלט מוכן לשליחה, או None לנפילה חזרה."""
+    """מעלה בכמה בקשות במקביל ומחזיר קלט מוכן לשליחה, או None לנפילה חזרה.
+
+    כשסבב מקבילי נכשל — לא מתחילים מאפס בחיבור יחיד. קודם זה בדיוק
+    מה שקרה: כל תקלה זרקה את מה שכבר עלה, וטלתון העלה את הקובץ מחדש
+    בחיבור אחד, בערך 1MB/s. נמדד אצל המשתמש: 1.2MB/s על 1.7GB.
+    עכשיו אותו file_id נשמר בין הניסיונות, החלקים שכבר עלו לא עולים
+    שוב, וכל ניסיון נוסף פותח פחות חיבורים
+    """
     size = path.stat().st_size
     workers = _connections(size, max(1, config.TG_CONNECTIONS))
     parts = -(-size // PART)
@@ -764,24 +771,40 @@ async def upload(client, path: Path, on_progress=None):
     if size < 8 * 1024 * 1024 or workers == 1 or parts > MAX_PARTS:
         return None
 
-    try:
-        return await asyncio.wait_for(
-            _parallel_upload(client, path, size, parts, workers, on_progress),
-            timeout=config.TG_FAST_TIMEOUT or None)
-    except (Exception, asyncio.TimeoutError) as exc:  # noqa: BLE001
-        log.warning("ההעלאה המקבילה נכשלה (%s: %s), עוברים להעלאה רגילה",
-                    type(exc).__name__, exc)
-        return None
+    file_id = int.from_bytes(os.urandom(8), "big", signed=True)
+    landed: set[int] = set()
+    for attempt in range(1, max(1, config.TG_FAST_ATTEMPTS) + 1):
+        before = len(landed)
+        try:
+            return await asyncio.wait_for(
+                _parallel_upload(client, path, size, parts, workers,
+                                 on_progress, file_id, landed),
+                timeout=config.TG_FAST_TIMEOUT or None)
+        except (Exception, asyncio.TimeoutError) as exc:  # noqa: BLE001
+            log.warning("ההעלאה המקבילה נקטעה (%s: %s) — %d/%d חלקים עלו, "
+                        "ניסיון %d", type(exc).__name__, exc, len(landed),
+                        parts, attempt)
+            if len(landed) == before and attempt > 1:
+                break
+            workers = max(2, workers // 2)
+            await asyncio.sleep(3)
+    log.warning("ההעלאה המקבילה נכשלה — עוברים להעלאה רגילה (חיבור יחיד)")
+    return None
 
 
 async def _parallel_upload(client, path: Path, size: int, parts: int,
-                           workers: int, on_progress):
-    file_id = int.from_bytes(os.urandom(8), "big", signed=True)
+                           workers: int, on_progress, file_id: int | None = None,
+                           landed: set | None = None):
+    if file_id is None:
+        file_id = int.from_bytes(os.urandom(8), "big", signed=True)
+    if landed is None:
+        landed = set()
     queue: asyncio.Queue[int] = asyncio.Queue()
     for index in range(parts):
-        queue.put_nowait(index)
+        if index not in landed:
+            queue.put_nowait(index)
 
-    done = 0
+    done = sum(min(PART, size - i * PART) for i in landed)
     lock = asyncio.Lock()
     handle = os.open(path, os.O_RDONLY)
     # אותה בעיה בדיוק כמו בהורדה: client(...) שולח דרך החיבור הראשי
@@ -808,6 +831,19 @@ async def _parallel_upload(client, path: Path, size: int, parts: int,
                             file_total_parts=parts, bytes=block)),
                         timeout=config.TG_READ_TIMEOUT)
                     break
+                except FloodWaitError as flood:
+                    # טלגרם אומר כמה לחכות. קודם זה נספר כ"כשל", העובד
+                    # מת אחרי שלושה, ובסוף כל ההעלאה נפלה לחיבור יחיד
+                    wait = min(float(flood.seconds) + 1, config.TG_FLOOD_MAX)
+                    log.warning("טלגרם מגביל העלאה (%s) — ממתינים %.0f שניות",
+                                type(flood).__name__, wait)
+                    if on_progress:
+                        await on_progress(done, size,
+                                          f"⏳ טלגרם מגבילה, ממתין {wait:.0f}ש")
+                    await asyncio.sleep(wait)
+                    if attempt == config.TG_READ_RETRIES:
+                        queue.put_nowait(index)
+                        raise
                 except Exception as exc:  # noqa: BLE001
                     log.warning("חלק %d בהעלאה נכשל: %s (ניסיון %d/%d)",
                                 index, type(exc).__name__, attempt,
@@ -817,6 +853,7 @@ async def _parallel_upload(client, path: Path, size: int, parts: int,
                         raise
                     await asyncio.sleep(min(8, 2 ** attempt))
             async with lock:
+                landed.add(index)
                 done += len(block)
                 if on_progress:
                     await on_progress(done, size, "")

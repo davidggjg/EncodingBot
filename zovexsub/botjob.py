@@ -1971,8 +1971,11 @@ async def _relay_with(user, which: str, chat_id, dst: Path, info: dict,
         elif handle is not None:
             sent = await user.send_file(where, handle, **common)
         else:
+            # המסלול האיטי — שיראו את זה על המסך ולא יחשבו שזה המהיר
+            async def single(done, total):
+                await on_upload(done, total, "חיבור יחיד")
             sent = await user.send_file(where, str(dst),
-                                        progress_callback=on_upload, **common)
+                                        progress_callback=single, **common)
         await screen.show("📨 מעביר אליך…", force=True)
         await localbot.forward(chat_id, config.STORAGE_CHAT, sent.id)
     except Exception as exc:  # noqa: BLE001 — הקורא יודיע למשתמש
