@@ -7081,6 +7081,67 @@ def _():
     assert "טורקית" in hebrew.REFS_NOTE
 
 
+@check("קישור t.me: מוצא את החשבון שרואה, מעביר אם מותר ומוריד+מעלה אם מוגן")
+def _tglink_flow():
+    import asyncio
+    from types import SimpleNamespace as NS
+    from zovexsub import tglink, botapi, localbot, fastio, botjob
+
+    assert tglink.parse("https://t.me/c/4202951229/97822") == (-1004202951229, 97822)
+    assert tglink.parse("t.me/c/4202951229/5/97822") == (-1004202951229, 97822)
+    assert tglink.parse("https://t.me/joinchat/x/1") is None
+    assert tglink.allowed(8658294616) and not tglink.allowed(123)
+
+    log = []
+
+    class Client:
+        def __init__(self, name, sees, locked):
+            self.name, self.sees, self.locked = name, sees, locked
+        async def get_entity(self, ref):
+            if not self.sees:
+                raise ValueError("not a member")
+            return NS(title="קבוצה", noforwards=self.locked)
+        async def get_dialogs(self, limit=None):
+            return []
+        async def get_messages(self, entity, ids):
+            return NS(id=ids, noforwards=False, media=True, video=True, photo=None,
+                      message="כיתוב", file=NS(name="v.mp4", ext=".mp4",
+                                              size=10, mime_type="video/mp4"))
+        async def forward_messages(self, where, message):
+            log.append(("fwd", self.name))
+            return NS(id=555)
+
+    saved = (botapi._premium, botapi._lite, localbot.say, localbot.forward,
+             localbot.edit, fastio.download, botjob.send_file, botapi.storage)
+    async def say(chat, text, **k):
+        return {"message_id": 1}
+    async def edit(*a, **k):
+        pass
+    async def forward(to, frm, mid):
+        log.append(("bot-fwd", mid))
+    async def download(client, message, dst, on_progress=None):
+        log.append(("dl", client.name)); dst.write_bytes(b"x")
+    async def send_file(chat, raw):
+        log.append(("send", raw.split("|")[1]))
+    async def storage(client):
+        return "STORE"
+    try:
+        localbot.say, localbot.edit, localbot.forward = say, edit, forward
+        fastio.download, botjob.send_file, botapi.storage = download, send_file, storage
+        # Premium לא חבר, הרגיל כן; הצ'אט פתוח — העברה, בלי הורדה
+        botapi._premium, botapi._lite = Client("P", False, False), Client("L", True, False)
+        asyncio.run(tglink.handle(8658294616, "https://t.me/c/42/7"))
+        assert log == [("fwd", "L"), ("bot-fwd", 555)], log
+        # צ'אט מוגבל להעברה — מוריד בחשבון שרואה, ומעלה עם הכיתוב
+        log.clear()
+        botapi._premium, botapi._lite = Client("P", True, True), Client("L", True, True)
+        asyncio.run(tglink.handle(8658294616, "https://t.me/c/42/7"))
+        assert log == [("dl", "P"), ("send", "כיתוב")], log
+    finally:
+        (botapi._premium, botapi._lite, localbot.say, localbot.forward,
+         localbot.edit, fastio.download, botjob.send_file, botapi.storage) = saved
+
+
 @check("קיצור שורות מהירות: רק מה שלא נקרא בזמן, שומר מספרים ועברית, וחוזר על כשל")
 def _():
     import asyncio

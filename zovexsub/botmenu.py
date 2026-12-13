@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import (allowlist, config, fetch, localbot, memory, prefs, quickcover,
+from . import (allowlist, config, fetch, localbot, memory, prefs, quickcover, tglink,
                torrent)
 
 log = logging.getLogger(__name__)
@@ -1002,6 +1002,13 @@ async def _incoming(message: dict) -> None:
     if not chat:
         return
     if await _owner_command(message):
+        return
+    # קישור להודעה בטלגרם — רק למי שמורשה (TGLINK_USERS). לפני זיהוי
+    # הקישורים הרגיל, שהיה מנסה להוריד את t.me כדף אינטרנט
+    said = (message.get("text") or message.get("caption") or "").strip()
+    if (said and tglink.allowed((message.get("from") or {}).get("id"))
+            and tglink.parse(said)):
+        _detach(tglink.handle(chat, said), "קישור טלגרם")
         return
     kind = ("סרטון / קובץ" if localbot.media_of(message)[0]
             else "קישור" if fetch.find_url(message.get("text") or "")
