@@ -2134,6 +2134,37 @@ async def credit_supported(video: Path) -> tuple[bool, str]:
     return False, codec
 
 
+async def _avg_fps(path: Path) -> float:
+    """avg_frame_rate — הקצב הממוצע בפועל, או 0."""
+    try:
+        out = await _run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=avg_frame_rate",
+                          "-of", "default=nw=1:nk=1", str(path)], timeout=60)
+        top, _, bottom = (out.strip().splitlines() or ["0/0"])[0].partition("/")
+        return float(top) / float(bottom or 1) if float(bottom or 1) else 0.0
+    except (FFmpegError, OSError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+async def _frames_before(path: Path, edge: float, cut: float) -> int:
+    """כמה פריימים מוצגים לפני edge — נספר מהחבילות, לא מחושב מהקצב."""
+    try:
+        out = await _run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-read_intervals", f"%+{cut + 5:.3f}",
+                          "-show_entries", "packet=pts_time",
+                          "-of", "csv=p=0", str(path)], timeout=300)
+    except (FFmpegError, OSError):
+        return 0
+    count = 0
+    for line in out.split():
+        try:
+            if float(line.strip(",")) < edge:
+                count += 1
+        except ValueError:
+            continue
+    return count
+
+
 class CreditError(RuntimeError):
     """הקרדיט לא נוסף נקי — עדיף לשלוח בלי קרדיט מאשר סרטון שבור."""
 
@@ -2224,7 +2255,16 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
                     "-x265-params", "log-level=error:repeat-headers=1"])
         if stream.get("pix_fmt"):
             encoder += ["-pix_fmt", stream["pix_fmt"]]
-        if fps > 0:
+        # r_frame_rate אינו תמיד הקצב האמיתי. נמדד אצל המשתמש (קובץ מדרייב):
+        # fps 150, הפתיחה חושבה כ-16.4×150=2456 פריימים — 83 שניות של
+        # סרט אמיתי — וקטע של יותר מדקה הופיע פעמיים. לכן: הקצב הממוצע
+        # כשהשניים לא מסכימים, ומספר הפריימים נספר ולא מחושב
+        average = await _avg_fps(video)
+        if average > 0 and (fps <= 0 or abs(fps - average) > 0.02 * average):
+            log.info("קרדיט: r_frame_rate %.3f מול ממוצע %.3f — לפי הממוצע",
+                     fps, average)
+            fps = average
+        else:
             encoder += ["-r", f"{fps:.6f}"]
         # הפתיחה מקודדת מהמקור עם מספר פריימים מדויק, והשאר מועתק בלי
         # חיפוש בכלל. נמדד: חיפוש עם העתקה ב-MKV נוחת על פריים מפתח לא
@@ -2234,7 +2274,8 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
         # ומוצגים לפניו — בדיוק אלה שהפתיחה המקודדת כבר מכילה. בלי זריקתם
         # נמדדו 47 פריימים חסרים ותמונה מוזזת בכל שאר הסרט
         start = float(stream.get("start_time") or 0.0)
-        frames = round((cut - start) * fps) if fps > 0 else 0
+        edge = cut - (0.5 / fps if fps > 0 else 0.01)
+        frames = await _frames_before(video, edge, cut)
         head = work / f"head{ext}"
         await _run(["ffmpeg", "-nostdin", "-y", "-i", str(video),
                     "-map", "0:v:0", "-an", "-sn"]
@@ -2243,7 +2284,6 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
                    + ["-vf", f"subtitles='{_escape(credit)}'"] + encoder
                    + bsf + ["-f", box, str(head)])
         await say("📼 מעתיק את שאר הסרטון כמו שהוא…")
-        edge = cut - (0.5 / fps if fps > 0 else 0.01)
         tail = work / f"tail{ext}"
         if is_av1:
             # מפצל הקטעים, כמו ב-H.264: ב-AV1 אין פריימים מובילים שתלויים
