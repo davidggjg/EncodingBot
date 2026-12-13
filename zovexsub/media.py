@@ -2134,6 +2134,10 @@ async def credit_supported(video: Path) -> tuple[bool, str]:
     return False, codec
 
 
+class CreditError(RuntimeError):
+    """הקרדיט לא נוסף נקי — עדיף לשלוח בלי קרדיט מאשר סרטון שבור."""
+
+
 async def replace_audio(video: Path, audio: Path | None, dst: Path,
                         on_progress=None,
                         credit_text: str | None = None) -> Path:
@@ -2274,6 +2278,21 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
         await _run(["ffmpeg", "-nostdin", "-y", "-f", "concat", "-safe", "0",
                     "-i", str(listing), "-c", "copy", "-f", box,
                     str(video_part)])
+        # בדיקה אחרי החיבור. נמדד אצל המשתמש (קרדיט אישי, קובץ מדרייב):
+        # הפתיחה הופיעה פעמיים — עם הקרדיט, ואז שוב בלעדיו. כלומר השאר
+        # לא נחתך בנקודת החיבור. לא שוחזר כאן (ffmpeg 6), ולכן: מודדים,
+        # כותבים ללוג את כל הנתונים, ולא שולחים סרטון שבור
+        whole = await duration_seconds(video)
+        got = await duration_seconds(video_part)
+        head_len = await duration_seconds(head)
+        tail_len = await duration_seconds(tail)
+        log.info("קרדיט: קודק %s, חיתוך %.3f (edge %.3f, start %.3f, fps %.3f), "
+                 "פתיחה %.2fש + שאר %.2fש = %.2fש, מקור %.2fש",
+                 codec, cut, edge, start, fps, head_len, tail_len, got, whole)
+        if whole > 0 and got > whole + max(1.0, 0.5 * (cut - start)):
+            raise CreditError(
+                f"החיבור יצא ארוך מהמקור ({got:.1f}ש מול {whole:.1f}ש) — "
+                "הפתיחה הוכפלה")
     else:
         # בלי קרדיט אין מה לחבר, ולכן אין קובץ ביניים בכלל: הווידאו נארז
         # ישר מהמקור. נמדד אצל המשתמש: סרטון מקישור (AV1/VP9 של יוטיוב)

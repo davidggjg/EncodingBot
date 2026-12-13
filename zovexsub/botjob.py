@@ -1600,8 +1600,16 @@ async def _maybe_credit(chat_id, source: Path, work: Path, screen) -> Path:
         await screen.show(line, force=True)
 
     sound = source if await media.has_audio(source) else None
-    await media.replace_audio(source, sound, out, on_progress=progress,
-                              credit_text=text)
+    try:
+        await media.replace_audio(source, sound, out, on_progress=progress,
+                                  credit_text=text)
+    except Exception as exc:  # noqa: BLE001 — בלי קרדיט עדיף על סרטון שבור
+        log.exception("הוספת הקרדיט האישי נכשלה")
+        out.unlink(missing_ok=True)
+        await localbot.say(chat_id, "⚠️ לא הצלחתי להוסיף את הקרדיט בלי לשבור "
+                                    "את הסרטון — עולה כמו שהוא, בלי קרדיט.\n"
+                                    f"<code>{localbot.escape(str(exc))[:300]}</code>")
+        return source
     log.info("קרדיט אישי נוסף ל-%s", chat)
     return out
 
