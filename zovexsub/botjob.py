@@ -1608,7 +1608,7 @@ async def _maybe_credit(chat_id, source: Path, work: Path, screen) -> Path:
         out.unlink(missing_ok=True)
         await localbot.say(chat_id, "⚠️ לא הצלחתי להוסיף את הקרדיט בלי לשבור "
                                     "את הסרטון — עולה כמו שהוא, בלי קרדיט.\n"
-                                    f"<code>{localbot.escape(str(exc))[:300]}</code>")
+                                    + localbot.code(str(exc)[:300]))
         return source
     log.info("קרדיט אישי נוסף ל-%s", chat)
     return out
