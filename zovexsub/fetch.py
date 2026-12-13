@@ -732,10 +732,16 @@ def _proxy_down(text: str) -> bool:
     בצד הפרוקסי, ולכן כותרות אחרות או המתנה של 20 שניות לא עוזרות
     תמיד — אבל הורדה ישירה מהשרת לרוב כן"""
     low = (text or "").lower()
-    return any(k in low for k in ("socks5error", "proxyerror", "socks error",
-                                  "host unreachable", "network unreachable",
-                                  "general socks server failure",
-                                  "unable to connect to proxy"))
+    # נמדד גם: "SocksHTTPSConnection(host=...): Failed to establish a new
+    # connection: [Errno 111] Connection refused" — הפרוקסי עצמו לא מאזין
+    # (WARP נפל). ‏SocksHTTPSConnection אומר שהחיבור נכשל מול הפרוקסי
+    socks_dead = ("socks" in low and "connection" in low
+                  and ("connection refused" in low or "errno 111" in low))
+    return socks_dead or any(k in low for k in (
+        "socks5error", "proxyerror", "socks error",
+        "host unreachable", "network unreachable",
+        "general socks server failure",
+        "unable to connect to proxy"))
 
 
 def _flaky(text: str) -> bool:
@@ -1088,8 +1094,8 @@ def _explain(stderr: str, url: str = "") -> str:
     log.error("yt-dlp נכשל:\n%s", stderr.strip()[-2000:])
     low = stderr.lower()
     if _proxy_down(stderr):
-        return ("הפרוקסי של ההורדות (FETCH_PROXY) לא מצליח להגיע לאתר "
-                "(Host unreachable), וגם ניסיון ישיר מהשרת נכשל.\n"
+        return ("הפרוקסי של ההורדות (FETCH_PROXY) לא זמין — הוא לא עונה "
+                "או לא מגיע לאתר, וגם ניסיון ישיר מהשרת נכשל.\n"
                 "בדרך כלל זה WARP שנפל. בשרת:\n"
                 "<code>warp-cli status</code> ואם מנותק: "
                 "<code>warp-cli connect</code>\n"
