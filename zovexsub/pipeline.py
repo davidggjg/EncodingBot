@@ -301,6 +301,9 @@ async def run(source: Path, work: Path, *, progress: Progress,
                      " · ".join(f"{name} {count}"
                                 for name, count in repaired.items()))
 
+        # [HOUSE_STYLE] אותם כללי כתיב ועיצוב כמו בקובץ שהמשתמש מביא
+        for cue in cues:
+            cue.text = srt.house_style(cue.text)
         srt_path = work / f"{source.stem}.he.srt"
         srt_path.write_text(srt.render(cues), encoding="utf-8")
         (work / "notes.md").write_text(notes, encoding="utf-8")

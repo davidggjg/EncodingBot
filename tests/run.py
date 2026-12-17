@@ -1274,7 +1274,9 @@ def _speaker_gender_table():
     flow = inspect.getsource(hebrew.build_hebrew)
     assert "speaker_genders" in flow, "הטבלה אינה נבנית"
     assert "ADDRESSEE_ALWAYS" in flow, "אין דילוג על מעבר התיקון"
-    assert config.ADDRESSEE_ALWAYS == 0, "ברירת המחדל אמורה לדלג"
+    # [ADDRESSEE_IS_NOT_SPEAKER] הטבלה קובעת מי מדבר, לא אל מי — ולכן
+    # המעבר רץ כברירת מחדל, והדילוג נשאר רק כבחירה מפורשת ב-.env
+    assert config.ADDRESSEE_ALWAYS == 1, "ברירת המחדל אמורה להריץ"
 
 
 @check("כתוביות מורחקות מחיתוכי צילום")
@@ -5265,13 +5267,47 @@ def _dialogue_is_tidied() -> None:
     assert srt.tidy_dialogue("-בסדר. -כן.") == "- בסדר.\n- כן."
     assert srt.tidy_dialogue("קדימה. / היי.") == "- קדימה.\n- היי."
     assert srt.tidy_dialogue("-אוהבת.\n-אוהב.") == "- אוהבת.\n- אוהב."
-    # דובר אחד, ומקף באמצע משפט, נשארים כמו שהם
-    assert srt.tidy_dialogue("- היי.") == "- היי."
+    # [HOUSE_STYLE] דובר אחד אינו דיאלוג, ולכן אין לו מקף
+    assert srt.tidy_dialogue("- היי.") == "היי."
+    assert srt.tidy_dialogue("-טוב, את לא מכירה אותה, אז...") == \
+        "טוב, את לא מכירה אותה, אז..."
+    assert srt.tidy_dialogue("<i>-טוב.</i>") == "<i>טוב.</i>"
+    # מקף באמצע משפט נשאר כמו שהוא
     assert srt.tidy_dialogue("מה שלומך - טוב") == "מה שלומך - טוב"
     assert srt.tidy_dialogue("שלום לך") == "שלום לך"
     # ולא שוברים כשהתוצאה אינה נכנסת ברוחב
     wide = "- " + "א" * 50 + " - כן."
     assert srt.tidy_dialogue(wide) == wide
+
+
+@check("כללי הכתיב הקבועים: מקף, גמגום, הכול")
+def _house_style() -> None:
+    hs = srt.house_style
+    assert hs("אבל - אבל אני...") == "אבל... אבל אני..."
+    assert hs("למה?! למה - למה עזבת?") == "למה?! למה... למה עזבת?"
+    # מקף בין מילים שונות אינו גמגום
+    assert hs("מה שלומך - טוב") == "מה שלומך - טוב"
+    assert hs("הכל בסדר.") == "הכול בסדר."
+    assert hs("והכל שקט, אחרי הכל.") == "והכול שקט, אחרי הכול."
+    assert hs("הכלב נבח.") == "הכלב נבח."
+    assert hs("-כן.\n-לא.") == "- כן.\n- לא."
+    assert hs("-אתה יכול, אה...\nאני לא יכול.") == "- אתה יכול, אה...\nאני לא יכול."
+    # שני דוברים בשורה אחת — tidy_dialogue מפצל, house_style לא נוגע
+    assert hs("- היי. - שלום.") == "- היי. - שלום."
+    assert hs("") == ""
+
+
+@check("מעבר מגדר הפנייה רץ כברירת מחדל")
+def _addressee_runs_by_default() -> None:
+    import importlib
+    import os as _os
+    saved = _os.environ.pop("ADDRESSEE_ALWAYS", None)
+    try:
+        from zovexsub import config as _cfg
+        assert importlib.reload(_cfg).ADDRESSEE_ALWAYS == 1
+    finally:
+        if saved is not None:
+            _os.environ["ADDRESSEE_ALWAYS"] = saved
 
 
 @check("כתוביות שבתוך הקובץ נבחרות נכון, ונשלפות באמת")

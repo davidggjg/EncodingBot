@@ -1137,6 +1137,44 @@ def strip_sdh(cues: list["Cue"]) -> int:
 _TURN = re.compile(r"\s+(?:/\s*|-\s*(?=\S))")
 
 
+# ── [HOUSE_STYLE] מה שתוקן ידנית בכל קובץ מחדש ─────────────────────────
+#
+# נמדד על שבעה סרטים שתוקנו ביד מול הטיוטה של הבוט (10,846 כתוביות):
+#   166 כתוביות של דובר אחד שהתחילו במקף ("-טוב, את...") — 152 תוקנו
+#    86 מקף בלי רווח בתחילת שורה של דיאלוג ("-כן") — 83 תוקנו
+#    30 גמגום עם מקף ("אבל - אבל") — 26 הפכו לשלוש נקודות
+#    46 "הכל" — כתיב מלא תקני הוא "הכול"
+# כל אחד מהם הוא כלל מכני, ולכן הוא כאן ולא בבקשה מהמודל.
+_LONE_DASH = re.compile(r"^((?:<[^>]+>)*)-\s*(?=\S)")
+_ROW_DASH = re.compile(r"^((?:<[^>]+>)*)-(?=[^\s\-.])")
+_STUTTER = re.compile(r"(?<![\u05d0-\u05ea])([\u05d0-\u05ea]+) [-–—] \1(?![\u05d0-\u05ea])")
+_HAKOL = re.compile(r"(?<![\u05d0-\u05ea])([ובלשמכ]?ה?)הכל(?![\u05d0-\u05ea])")
+
+
+def _hakol(m: "re.Match") -> str:
+    pre = m.group(1)
+    # "בהכל"/"והכל" וכו' — הקידומת נשמרת, ה"ה" של הכול עצמו לא מוכפלת
+    return pre + "הכול" if not pre.endswith("ה") else pre[:-1] + "הכול"
+
+
+def house_style(text: str) -> str:
+    """כללי הכתיב והעיצוב הקבועים של הכתוביות. לא נוגע בתוכן."""
+    if not text:
+        return text
+    rows = text.split("\n")
+    rows = [_STUTTER.sub(r"\1... \1", r) for r in rows]
+    rows = [_HAKOL.sub(_hakol, r) for r in rows]
+    dashed = [r for r in rows if _LONE_DASH.match(r)]
+    if len(rows) == 1 and dashed:
+        # דובר אחד: אין דיאלוג, ולכן אין מקף. "- היי. - שלום" בשורה
+        # אחת הם שני דוברים, ואותם tidy_dialogue מפצל — לא נוגעים בהם
+        if not _TURN.search(rows[0].lstrip("- ")):
+            rows = [_LONE_DASH.sub(r"\1", rows[0])]
+    else:
+        rows = [_ROW_DASH.sub(r"\1- ", r) for r in rows]
+    return "\n".join(rows)
+
+
 def tidy_dialogue(text: str) -> str:
     """שני דוברים בכתובית אחת: שורה לכל דובר, ומקף לפני כל אחד.
 
@@ -1145,6 +1183,7 @@ def tidy_dialogue(text: str) -> str:
     שלוש צורות לאותו דבר באותו סרט. מחזיר את הטקסט כמו שהוא כשאין
     בו שני דוברים, או כשהתוצאה אינה נכנסת בשתי שורות
     """
+    text = house_style(text)
     flat = " ".join((text or "").split())
     if "\n" in (text or "").strip():
         rows = [r.strip() for r in text.strip().split("\n")]
