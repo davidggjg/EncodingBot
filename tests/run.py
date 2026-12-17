@@ -5444,6 +5444,13 @@ def _failed_windows_are_rescued() -> None:
             state["down"] = False
 
     gemini.ask_json = fake
+    # [TEST_NO_REAL_FALLBACK] הבדיקה עוסקת בסבבי ההצלה של ג'ימיני בלבד.
+    # בשרת יש מפתחות Groq/OpenRouter ומודל מקומי, וגיבוי אמיתי היה מתרגם
+    # את השורות המזויפות ברשת — ואז "חצי סרט לא נשלח" נכשל רק שם
+    from zovexsub import cloudllm, localllm
+    saved_fb = (cloudllm.providers, localllm.enabled)
+    cloudllm.providers = lambda: []
+    localllm.enabled = lambda: False
     hebrew.WINDOW = 10
     config.TRANSLATE_WINDOW_REST = 0
     config.TRANSLATE_RESCUE_REST = 0
@@ -5468,6 +5475,7 @@ def _failed_windows_are_rescued() -> None:
         (gemini.ask_json, hebrew.WINDOW, config.TRANSLATE_WINDOW_REST,
          config.TRANSLATE_RESCUE_REST, config.TRANSLATE_WINDOW_TRIES,
          config.TRANSLATE_RESCUE_ROUNDS) = saved
+        cloudllm.providers, localllm.enabled = saved_fb
 
     from zovexsub import cleanup
     # מילים טורקיות עם אותיות מורחבות נתפסות כשורה שלא תורגמה
