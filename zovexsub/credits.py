@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 PATH = Path(os.getenv("CREDITS_FILE")
             or Path(config.ALLOWLIST_FILE).with_name("credits.json"))
 NONE = "none"
+BUILTIN = {"mr": "מר XXXX XXXX|ID: 8658294616"}
 
 # הצ'אט שהעבודה הנוכחית רצה בשבילו. נקבע בתחילת העבודה, ועובר
 # אוטומטית לכל משימה שנפתחת ממנה — כך הצריבה יודעת של מי הקרדיט בלי
@@ -62,6 +63,11 @@ def presets() -> dict[str, str]:
     for uid, text in config.USER_CREDITS.items():
         if text.strip() and text.strip() not in seen:
             out[f"u{uid}"] = text
+            seen.add(text.strip())
+    # קרדיטים קבועים, זמינים לבחירה בלי /addcredit
+    for key, text in BUILTIN.items():
+        if text.strip() not in seen:
+            out[key] = text
             seen.add(text.strip())
     for key, text in _load()["custom"].items():
         out[key] = text
