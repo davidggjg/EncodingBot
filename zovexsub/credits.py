@@ -36,6 +36,10 @@ BUILTIN = {"mr": "מר XXXX XXXX|ID: 8658294616"}
 # אוטומטית לכל משימה שנפתחת ממנה — כך הצריבה יודעת של מי הקרדיט בלי
 # להעביר אותו דרך כל הפונקציות שבדרך
 _who: contextvars.ContextVar[int] = contextvars.ContextVar("credit_who", default=0)
+# [CREDIT_PIN] הקרדיט שננעל לעבודה כשהסרט נשלח. החלפת קרדיט ב-/credit
+# באמצע אינה נוגעת בעבודות שכבר בדרך — רק בסרטים שנשלחים אחריה
+_pinned: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "credit_pinned", default=None)
 
 
 def _load() -> dict:
@@ -175,7 +179,15 @@ def text_for_download(user_id) -> str:
 
 def current() -> str:
     """הקרדיט לצריבה של העבודה שרצה עכשיו."""
+    pinned = _pinned.get()
+    if pinned is not None:
+        return pinned
     return text_for_burn(_who.get())
+
+
+def pin(text: str | None) -> None:
+    """נועל את הקרדיט של העבודה הנוכחית (None = לפי הבחירה ברגע הצריבה)."""
+    _pinned.set(text)
 
 
 def use(user_id) -> None:

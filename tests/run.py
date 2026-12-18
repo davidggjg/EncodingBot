@@ -413,6 +413,15 @@ def _credit_choice():
             ass = media.credit_file(tmp)
             assert ass and "מר בדיקה" in ass.read_text(encoding="utf-8")
         assert credits.current() == "ברירת|מחדל"
+        # [CREDIT_PIN] קרדיט שננעל לעבודה לא משתנה כשמחליפים באמצע
+        async def pinned_job():
+            credits.use(111)
+            credits.pin(credits.text_for_burn(111))
+            credits.set_choice(111, credits.NONE)
+            text = credits.current()
+            credits.set_choice(111, key)
+            return text
+        assert asyncio.run(pinned_job()) == "מר בדיקה|ID: 8658294616"
         # משתמש רגיל: אין /credit, ולחיצה מזויפת לא משנה
         allowlist.add(222)
         n = len(said)

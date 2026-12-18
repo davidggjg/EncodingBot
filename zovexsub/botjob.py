@@ -561,6 +561,9 @@ async def run(choice) -> None:
         return
     work = config.WORK_DIR / uuid.uuid4().hex[:10]
     work.mkdir(parents=True, exist_ok=True)
+    # [CREDIT_PIN] הקרדיט של הסרט הזה נקבע עכשיו, כשהוא נשלח
+    _credit_at[str(work)] = credits.text_for_burn(chat_id)
+    credits.pin(_credit_at[str(work)])
     note = await localbot.say(chat_id, "📥 קורא את הסרטון…")
     screen = Screen(chat_id, note.get("message_id", 0),
                     buttons=botmenu.stop_keys(chat_id))
@@ -1422,6 +1425,7 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
     chat = int(chat_id)
     # [CREDITS] הצריבה מגיעה לפעמים ממשימה אחרת (כתוביות שנשלחו אחר כך)
     credits.use(chat)
+    credits.pin(_credit_at.get(str(work), credits.text_for_burn(chat)))
     poster = _cover.pop(chat, None)
     full_cover = _cover_full.pop(chat, None)
     _unlock(chat, id(choice))
@@ -1611,6 +1615,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         if not _live(int(chat_id)):
             _cover_wait.discard(int(chat_id))
         _names.pop(str(work), None)
+        _credit_at.pop(str(work), None)
         pipeline.cleanup(work)
 
 
@@ -1928,6 +1933,8 @@ CUT_HELP = ("שימוש: <code>/cut /נתיב/לקובץ.mp4 0:00-1:00 27:19-30:
 # [FILE_NAME] שם הקובץ המקורי לכל עבודה (לפי תיקיית העבודה), כדי שהכיתוב
 # יגיד איזה פרק זה. בלעדיו עשרה פרקים של סדרה חזרו עם אותו כיתוב בדיוק
 _names: dict[str, str] = {}
+# [CREDIT_PIN] תיקיית עבודה → הקרדיט שננעל לה כשהסרט נשלח
+_credit_at: dict[str, str] = {}
 _GENERIC = {"link", "source", "video", "file", "movie", ""}
 
 
