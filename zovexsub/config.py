@@ -490,7 +490,8 @@ BURN_PARALLEL_MIN_MINUTES = _int("BURN_PARALLEL_MIN_MINUTES", 3)
 BURN_JOBS = _int("BURN_JOBS", 2)
 # בוט: כמה צריבות רצות בבת אחת (השאר מחכות בתור לפי הסדר), וכמה עבודות
 # אפשר לשלוח לפני שהתור מלא
-BOT_BURN_JOBS = _int("BOT_BURN_JOBS", 1)
+# [PARALLEL_BURNS] עד ארבע צריבות במקביל, החמישית נכנסת לתור
+BOT_BURN_JOBS = _int("BOT_BURN_JOBS", 4)
 BOT_QUEUE_MAX = _int("BOT_QUEUE_MAX", 10)
 # נתיב מהיר: צריבה "מהירה" (H.264) לא מחכה בתור מאחורי צריבה ארוכה.
 # היא נכנסת מיד לצידה, מקבלת עד FAST_LANE_SLOTS מקומות (כל מקום = שני

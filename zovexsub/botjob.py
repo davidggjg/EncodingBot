@@ -620,6 +620,7 @@ async def run(choice) -> None:
             pipeline.cleanup(work)
             return
 
+        _remember_name(work, choice.name, source.name)
         if choice.source == "raw":
             ready = await _maybe_credit(chat_id, source, work, screen)
             await _deliver_raw(chat_id, ready, work, screen,
@@ -1556,6 +1557,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
                 log.info("תצוגה מקדימה: תמונה שנשלחה תוך כדי הצריבה")
             # תמונה שהמשתמש שלח גוברת על פריים מהסרטון
             poster, full_cover = chosen_poster, chosen_full
+            burned_caption = _with_name("🔥 וידאו עם כתוביות צרובות", work)
             if poster is not None and poster.exists():
                 log.info("תצוגה מקדימה: תמונה שהמשתמש שלח")
             else:
@@ -1572,7 +1574,8 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
             if config.UPLOAD_VIA_ACCOUNT or big:
                 log.info("מוסר %.2fGB דרך ערוץ האחסון (חשבון)", size_gb)
                 relayed = await _relay_video(chat_id, dst, info, stream,
-                                             poster, screen, full_cover)
+                                             poster, screen, full_cover,
+                                             caption=burned_caption)
                 if not relayed and big:
                     raise RuntimeError(
                         f"{size_gb:.2f}GB מעל תקרת הבוט, והמסירה דרך ערוץ "
@@ -1583,7 +1586,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
             if not relayed:
                 pulse = asyncio.create_task(beat())
                 _delivered[int(chat_id)] = await localbot.send_video(
-                    chat_id, dst, caption="🔥 וידאו עם כתוביות צרובות",
+                    chat_id, dst, caption=burned_caption,
                     duration=int(float(info.get("format", {}).get("duration", 0) or 0)),
                     width=int(stream.get("width", 0) or 0),
                     height=int(stream.get("height", 0) or 0),
@@ -1607,6 +1610,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
             shutil.rmtree(chosen_poster.parent, ignore_errors=True)
         if not _live(int(chat_id)):
             _cover_wait.discard(int(chat_id))
+        _names.pop(str(work), None)
         pipeline.cleanup(work)
 
 
@@ -1695,6 +1699,8 @@ async def _deliver_raw(chat_id, source: Path, work: Path, screen,
                    if s.get("codec_type") == "video"), {})
     # תמונה שהמשתמש שלח תוך כדי ההורדה גוברת על פריים מהסרטון, ונשלחת
     # גם כעטיפה במלוא הרזולוציה — כמו בסרטון צרוב
+    caption = _with_name(caption, work)
+    _names.pop(str(work), None)
     _cover_wait.discard(int(chat_id))
     poster = _cover.pop(int(chat_id), None)
     full_cover = _cover_full.pop(int(chat_id), None)
@@ -1919,6 +1925,27 @@ CUT_HELP = ("שימוש: <code>/cut /נתיב/לקובץ.mp4 0:00-1:00 27:19-30:
             "<code>| כיתוב</code>. בלי קידוד — דקות ספורות, והמקור נשאר.")
 
 
+# [FILE_NAME] שם הקובץ המקורי לכל עבודה (לפי תיקיית העבודה), כדי שהכיתוב
+# יגיד איזה פרק זה. בלעדיו עשרה פרקים של סדרה חזרו עם אותו כיתוב בדיוק
+_names: dict[str, str] = {}
+_GENERIC = {"link", "source", "video", "file", "movie", ""}
+
+
+def _remember_name(work: Path, *names: str) -> None:
+    for name in names:
+        stem = Path(name or "").stem.strip()
+        if stem.lower() not in _GENERIC and not stem.lower().startswith("source"):
+            _names[str(work)] = stem
+            return
+
+
+def _with_name(caption: str, work: Path) -> str:
+    name = _names.get(str(work), "")
+    if not name:
+        return caption
+    return f"{caption}\n📁 {name}"[:1000]
+
+
 # [SHARP_COVER] ההודעה האחרונה שנמסרה לכל צ'אט (מהבוט או מהעברה)
 _delivered: dict[int, dict] = {}
 
@@ -2040,7 +2067,8 @@ async def _relay_with(user, which: str, chat_id, dst: Path, info: dict,
     attributes = fastio.video_attributes(
         dst, seconds, int(stream.get("width", 0) or 0),
         int(stream.get("height", 0) or 0))
-    common = dict(caption=caption,
+    # parse_mode=None: שם קובץ עם __ או ** לא יהפוך לעיצוב
+    common = dict(caption=caption, parse_mode=None,
                   supports_streaming=True, attributes=attributes,
                   thumb=str(thumb) if thumb else None)
     async def with_cover(handle):
@@ -2073,7 +2101,7 @@ async def _relay_with(user, which: str, chat_id, dst: Path, info: dict,
                     file_reference=photo.file_reference),
             )
             out = await user.send_file(
-                where, parcel, caption=common["caption"])
+                where, parcel, caption=common["caption"], parse_mode=None)
             log.info("עטיפה במלוא הרזולוציה נשלחה (%dKB)",
                      Path(full_cover).stat().st_size // 1024)
             return out
