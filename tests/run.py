@@ -7255,14 +7255,19 @@ def _():
 
     async def rel():
         released.append(1)
-    old = (localllm.translate, localllm.ensure, localllm.release, config.LOCAL_LLM_URL)
+    # [TEST_NO_REAL_FALLBACK] בשרת יש מפתחות OpenRouter/Groq אמיתיים, והם
+    # תרגמו את שורות הבדיקה לפני שהמודל המקומי המדומה קיבל אותן
+    from zovexsub import cloudllm
+    old = (localllm.translate, localllm.ensure, localllm.release,
+           config.LOCAL_LLM_URL, cloudllm.providers)
     try:
         localllm.translate, localllm.ensure, localllm.release = fake, yes, rel
         config.LOCAL_LLM_URL = "http://x"
+        cloudllm.providers = lambda: []
         n = asyncio.run(hebrew._local_rescue(segs, "אנגלית", "", out, failed))
     finally:
         (localllm.translate, localllm.ensure, localllm.release,
-         config.LOCAL_LLM_URL) = old
+         config.LOCAL_LLM_URL, cloudllm.providers) = old
     assert seen == [["I'm serious", "Run"]], seen
     assert n == 1 and out[1] == "אני רצינית" and out[2] == "Run" and failed == [2]
     assert released == [1], "השירות לא כובה בסוף"
