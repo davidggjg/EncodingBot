@@ -1582,7 +1582,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
                     log.warning("מסלול החשבון לא זמין — נופלים לבוט")
             if not relayed:
                 pulse = asyncio.create_task(beat())
-                await localbot.send_video(
+                _delivered[int(chat_id)] = await localbot.send_video(
                     chat_id, dst, caption="🔥 וידאו עם כתוביות צרובות",
                     duration=int(float(info.get("format", {}).get("duration", 0) or 0)),
                     width=int(stream.get("width", 0) or 0),
@@ -1591,6 +1591,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         finally:
             if pulse is not None:
                 pulse.cancel()
+        await _sharpen_cover(chat_id, full_cover)
         await screen.show("✅ הסתיים", force=True)
     except asyncio.CancelledError:
         log.warning("הצריבה בוטלה על ידי המשתמש")
@@ -1713,12 +1714,13 @@ async def _deliver_raw(chat_id, source: Path, work: Path, screen,
             raise RuntimeError(
                 f"{size_gb:.2f}GB מעל תקרת הבוט, והמסירה דרך ערוץ "
                 "האחסון לא זמינה.")
-        await localbot.send_video(
+        _delivered[int(chat_id)] = await localbot.send_video(
             chat_id, source, caption=caption,
             duration=int(float(info.get("format", {}).get("duration", 0) or 0)),
             width=int(stream.get("width", 0) or 0),
             height=int(stream.get("height", 0) or 0), thumb=poster,
             cover=full_cover)
+    await _sharpen_cover(chat_id, full_cover)
     await screen.show("✅ הועלה", force=True)
 
 
@@ -1917,6 +1919,51 @@ CUT_HELP = ("שימוש: <code>/cut /נתיב/לקובץ.mp4 0:00-1:00 27:19-30:
             "<code>| כיתוב</code>. בלי קידוד — דקות ספורות, והמקור נשאר.")
 
 
+# [SHARP_COVER] ההודעה האחרונה שנמסרה לכל צ'אט (מהבוט או מהעברה)
+_delivered: dict[int, dict] = {}
+
+
+async def _sharpen_cover(chat_id, full_cover) -> None:
+    """[SHARP_COVER] שולח שוב את הסרטון שנמסר, לפי file_id, עם התמונה ששלח
+    המשתמש כתצוגה מקדימה — ומוחק את ההודעה הקודמת.
+
+    זה בדיוק מה שהמשתמש עשה ידנית אחרי כל צריבה: התמונה שיוצאת
+    מההעלאה (ובמיוחד אחרי העברה מערוץ האחסון) מטושטשת, ו"רק להחליף
+    תמונת תצוגה" — sendVideo לפי file_id עם cover — מוציא אותה חדה.
+    התמונה המוטמעת (thumbnail) נשארת בקובץ כמו קודם, ולכן גם מי
+    שמעביר את הסרטון הלאה הלאה, ושם ה-cover נשבר, עדיין רואה אותה.
+    כל כשל כאן רך: הסרטון כבר אצל המשתמש"""
+    got = _delivered.pop(int(chat_id), None) or {}
+    if not config.SHARP_COVER or not full_cover or not Path(full_cover).exists():
+        return
+    item = got.get("video") or {}
+    file_id = item.get("file_id", "")
+    if not file_id:
+        log.info("תצוגה חדה: אין file_id של סרטון בהודעה שנמסרה — מדלג")
+        return
+    fields = {"chat_id": str(chat_id), "video": file_id,
+              "supports_streaming": "true",
+              "cover": localbot._to_container(Path(full_cover))}
+    if got.get("caption"):
+        fields["caption"] = got["caption"]
+        if got.get("caption_entities"):
+            fields["caption_entities"] = json.dumps(got["caption_entities"],
+                                                    ensure_ascii=False)
+    try:
+        await localbot.call("sendVideo", read=120.0, **fields)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("תצוגה חדה נכשלה (%s) — נשאר הסרטון הראשון", exc)
+        return
+    log.info("תצוגה חדה: הסרטון נשלח שוב עם התמונה במלוא האיכות")
+    if got.get("message_id"):
+        try:
+            await localbot.call("deleteMessage", read=30.0,
+                                chat_id=str(chat_id),
+                                message_id=str(got["message_id"]))
+        except Exception as exc:  # noqa: BLE001
+            log.info("מחיקת ההודעה הקודמת נכשלה: %s", exc)
+
+
 async def _relay_video(chat_id, dst: Path, info: dict, stream: dict,
                        thumb, screen: "Screen", full_cover=None,
                        caption: str = "🔥 וידאו עם כתוביות צרובות") -> bool:
@@ -2050,7 +2097,8 @@ async def _relay_with(user, which: str, chat_id, dst: Path, info: dict,
             sent = await user.send_file(where, str(dst),
                                         progress_callback=single, **common)
         await screen.show("📨 מעביר אליך…", force=True)
-        await localbot.forward(chat_id, config.STORAGE_CHAT, sent.id)
+        got = await localbot.forward(chat_id, config.STORAGE_CHAT, sent.id)
+        _delivered[int(chat_id)] = got if isinstance(got, dict) else {}
     except Exception as exc:  # noqa: BLE001 — הקורא יודיע למשתמש
         log.warning("המסירה דרך האחסון נכשלה (%s: %s)",
                     type(exc).__name__, exc)

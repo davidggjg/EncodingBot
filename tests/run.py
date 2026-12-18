@@ -510,6 +510,48 @@ def _roles():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@check("אחרי מסירה עם תמונה: נשלח שוב לפי file_id עם cover חד, והראשון נמחק")
+def _sharp_cover():
+    # [SHARP_COVER]
+    from zovexsub import botjob, localbot
+    calls = []
+
+    async def call(method, read=600.0, **fields):
+        calls.append((method, fields))
+        return {}
+    saved = (localbot.call, localbot._to_container)
+    localbot.call = call
+    localbot._to_container = lambda p: "file://" + str(p)
+    tmp = Path(tempfile.mkdtemp())
+    pic = tmp / "full.jpg"
+    pic.write_bytes(b"x")
+    try:
+        botjob._delivered[7] = {"message_id": 55, "caption": "🔥 כיתוב",
+                                "video": {"file_id": "VID"}}
+        asyncio.run(botjob._sharpen_cover(7, pic))
+        assert calls[0][0] == "sendVideo" and calls[0][1]["video"] == "VID"
+        assert calls[0][1]["cover"].endswith("full.jpg")
+        assert calls[0][1]["caption"] == "🔥 כיתוב"
+        assert calls[1] == ("deleteMessage", {"chat_id": "7", "message_id": "55"})
+        # בלי תמונה מהמשתמש — לא נוגעים
+        calls.clear()
+        botjob._delivered[7] = {"message_id": 56, "video": {"file_id": "V2"}}
+        asyncio.run(botjob._sharpen_cover(7, None))
+        assert not calls and 7 not in botjob._delivered
+        # השליחה החוזרת נכשלה — הראשון נשאר
+        async def broken(method, read=600.0, **fields):
+            calls.append((method, fields))
+            raise RuntimeError("no")
+        localbot.call = broken
+        botjob._delivered[7] = {"message_id": 57, "video": {"file_id": "V3"}}
+        asyncio.run(botjob._sharpen_cover(7, pic))
+        assert [m for m, _ in calls] == ["sendVideo"], calls
+    finally:
+        localbot.call, localbot._to_container = saved
+        botjob._delivered.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 @check("תמונה שנשלחה לפני הסרטון או תוך כדי עבודה הופכת לתצוגה המקדימה")
 def _auto_cover():
     # [AUTO_COVER]

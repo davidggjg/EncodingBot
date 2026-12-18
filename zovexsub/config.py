@@ -362,6 +362,9 @@ UPLOAD_LIMIT_MB = _int("UPLOAD_LIMIT_MB", 0)
 SUB_SIZE = (os.getenv("SUB_SIZE") or "קטן").strip()
 SUB_FONT = os.getenv("SUB_FONT", "Noto Sans Hebrew")
 # שתי שורות בראש התמונה. "|" מפריד בין שורות
+# [SHARP_COVER] אחרי מסירה עם תמונה ששלח המשתמש: שליחה חוזרת לפי file_id
+# עם התמונה כ-cover (חדה), ומחיקת ההודעה הראשונה. 0 = רק המסירה הרגילה
+SHARP_COVER = _int("SHARP_COVER", 1)
 CREDIT_TEXT = os.getenv("CREDIT_TEXT", "עלה וקודד ע״י zovex|& עולם הדרמות הטורקיות")
 CREDIT_SECONDS = float(os.getenv("CREDIT_SECONDS") or 10)
 
