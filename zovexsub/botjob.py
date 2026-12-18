@@ -20,7 +20,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from . import (allowlist, botapi, botmenu, config, fastio, fetch, fileid,
+from . import (allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
                learn, localbot, media, memory, pipeline)
 from . import progress as prog
 from . import srt as srt_tools
@@ -547,6 +547,7 @@ async def _fetch(chat_id, file_id: str, name: str, work: Path,
 async def run(choice) -> None:
     """מריץ עבודה שהתחילה בלחיצה על כפתור."""
     chat_id = choice.chat_id
+    credits.use(chat_id)
     missing = _pending_input(int(chat_id))
     if missing:
         await localbot.say(
@@ -564,6 +565,12 @@ async def run(choice) -> None:
     screen = Screen(chat_id, note.get("message_id", 0),
                     buttons=botmenu.stop_keys(chat_id))
     claim(chat_id)
+    _prelock.setdefault(int(chat_id), set()).add(id(choice))
+    # [AUTO_COVER] תמונה שנשלחה לפני הסרטון — היא התצוגה המקדימה, ואין
+    # צורך לבקש תמונה שוב
+    early_shot = take_loose(chat_id)
+    if early_shot is not None:
+        await take_cover(chat_id, early_shot[0])
 
     # נרשמים כממתינים לפני ההורדה ולא אחריה: הקובץ של המשתמש מגיע
     # כמעט תמיד תוך כדי, וקודם הוא נפל בין הכיסאות
@@ -579,12 +586,14 @@ async def run(choice) -> None:
     # שתי הבקשות נפתחו במקביל ואף אחת לא ידעה על השנייה — המשתמש ראה
     # שני דברים פתוחים ולא ידע מה לשלוח ראשון
     both = choice.cover == "כן" and _brings_own(choice)
+    if early_shot is not None and int(chat_id) in _cover:
+        both = False
     if choice.source == "dub":
         _audio_wait[int(chat_id)] = asyncio.get_running_loop().create_future()
     if choice.cover == "אופציונלי":
         # הורדה בלבד: מקבלים תמונה אם תגיע, ולא מחכים לה
         _cover_wait.add(int(chat_id))
-    if choice.cover == "כן":
+    if choice.cover == "כן" and int(chat_id) not in _cover:
         _cover_wait.add(int(chat_id))
         _cover_need.add(int(chat_id))
         await localbot.say(
@@ -720,6 +729,7 @@ async def run(choice) -> None:
         _forget_inputs(int(chat_id))
         pipeline.cleanup(work)
     finally:
+        _unlock(int(chat_id), id(choice))
         release(chat_id)
 
 
@@ -887,7 +897,49 @@ _cover_full: dict[int, Path] = {}
 
 
 def wanting_cover(chat_id) -> bool:
-    return int(chat_id) in _cover_wait
+    """האם תמונה שנשלחה עכשיו שייכת לעבודה. [AUTO_COVER] גם כשלא נשאלה
+    שאלת תמונה, או שהתשובה הייתה "לא": תמונה שנשלחת בזמן שהבוט עובד
+    בשבילך היא תמונת התצוגה של הסרטון — בלי לבחור שום דבר"""
+    chat = int(chat_id)
+    return chat in _cover_wait or bool(_live(chat))
+
+
+# [AUTO_COVER] תמונה שנשלחה כשאין שום עבודה — לפני הסרטון. נשמרת לעבודה
+# הבאה של אותו צ'אט: צריבה, הורדה או "רק להחליף תמונת תצוגה".
+# צ'אט → (file_id, זמן, נשלחה כקובץ)
+_loose: dict[int, tuple[str, float, bool]] = {}
+LOOSE_TTL = 3 * 3600
+
+
+async def hold_photo(chat_id, file_id: str, as_file: bool = False) -> None:
+    _loose[int(chat_id)] = (file_id, time.time(), bool(as_file))
+    log.info("תמונה נשמרה לעבודה הבאה של %s", chat_id)
+    await localbot.say(
+        chat_id, "🖼️ <b>קיבלתי את התמונה.</b>\n"
+                 "שלח עכשיו את הסרטון או הקישור — התמונה תהיה התצוגה "
+                 "המקדימה שלו, בכל מה שתבחר (צריבה, הורדה, או רק החלפת "
+                 "תמונת תצוגה).")
+
+
+def take_loose(chat_id) -> tuple[str, bool] | None:
+    """התמונה ששמורה לצ'אט, אם יש ולא פג תוקפה. מוציאה אותה מהשמירה."""
+    held = _loose.pop(int(chat_id), None)
+    if held is None or time.time() - held[1] > LOOSE_TTL:
+        return None
+    return held[0], held[2]
+
+
+# עבודות שעוד לא נעלו לעצמן תמונה. תמונה שמגיעה באמצע צריבה נלקחת
+# לצריבה רק כשאין עבודה אחרת בצ'אט שהתמונה יכולה להיות שלה
+_prelock: dict[int, set[int]] = {}
+
+
+def _unlock(chat: int, token: int) -> None:
+    held = _prelock.get(chat)
+    if held is not None:
+        held.discard(token)
+        if not held:
+            _prelock.pop(chat, None)
 
 
 async def take_cover(chat_id, file_id: str) -> None:
@@ -1367,8 +1419,11 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
     אחרת התמונה של הסרט הבא, שנשלחת בזמן שזה מחכה, הייתה נתפסת כאן"""
     global _burns_waiting
     chat = int(chat_id)
+    # [CREDITS] הצריבה מגיעה לפעמים ממשימה אחרת (כתוביות שנשלחו אחר כך)
+    credits.use(chat)
     poster = _cover.pop(chat, None)
     full_cover = _cover_full.pop(chat, None)
+    _unlock(chat, id(choice))
     gate = _lane_gate(choice)
     fast = _fast_lane(choice)
     if fast and _burn_gate().locked() and not gate.locked():
@@ -1490,6 +1545,15 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         # את ההתקדמות האמיתית מהבהבת ונעלמת
         pulse = None
         try:
+            # [AUTO_COVER] תמונה שנשלחה תוך כדי הצריבה, אחרי שהעבודה
+            # כבר נעלה את התמונה שלה. נלקחת רק כשאין בצ'אט עבודה אחרת
+            # שעוד מחכה לתמונה — אחרת זו התמונה של הסרט הבא
+            if ((chosen_poster is None or not chosen_poster.exists())
+                    and not _prelock.get(int(chat_id))
+                    and int(chat_id) in _cover):
+                chosen_poster = _cover.pop(int(chat_id))
+                chosen_full = _cover_full.pop(int(chat_id), None)
+                log.info("תצוגה מקדימה: תמונה שנשלחה תוך כדי הצריבה")
             # תמונה שהמשתמש שלח גוברת על פריים מהסרטון
             poster, full_cover = chosen_poster, chosen_full
             if poster is not None and poster.exists():
@@ -1565,7 +1629,7 @@ async def _maybe_credit(chat_id, source: Path, work: Path, screen) -> Path:
     באותו קודק כמו המקור, והשאר מועתק כמו שהוא — כמו בהחלפת שמע,
     אבל השמע המקורי נשאר. "לא", או בלי תשובה: עולה כמו שהוא
     """
-    text = config.credit_for(chat_id)
+    text = credits.text_for_download(chat_id)
     if not text:
         return source
     possible, codec = await media.credit_supported(source)
@@ -1789,6 +1853,7 @@ async def cut_file(chat_id, text: str) -> None:
     כל טווח שנכתב נחתך החוצה; השאר מחובר כמו שהוא. אם נחתכה הפתיחה
     (ושם יושב הקרדיט), הקרדיט נוסף מחדש — רק הפתיחה מקודדת. התוצאה
     נשמרת ליד המקור בשם ‎<שם>.cut.mp4‎, והמקור לא נוגע"""
+    credits.use(chat_id)
     try:
         raw, cuts, caption = parse_cut(text)
     except ValueError as exc:
@@ -2012,6 +2077,8 @@ def install() -> None:
     botmenu.on_cover = take_cover
     botmenu.on_credit = answer_credit
     botmenu.on_wanting_cover = wanting_cover
+    botmenu.on_loose_photo = hold_photo
+    botmenu.on_take_loose = take_loose
     botmenu.on_studio = take_studio
     botmenu.on_audio = take_audio
     botmenu.on_live_cover = take_live_cover

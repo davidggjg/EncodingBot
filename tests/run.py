@@ -366,6 +366,219 @@ def _download_only():
         botmenu._open.pop(50, None)
 
 
+@check("קרדיט אישי ב-/credit: לכל אחד שלו, רק מי שהותר, והצריבה משתמשת בו")
+def _credit_choice():
+    # [CREDITS]
+    from zovexsub import allowlist, botmenu, credits, localbot, media
+    tmp = Path(tempfile.mkdtemp())
+    real = (allowlist.PATH, credits.PATH, config.BOT_OWNER, config.USER_CREDITS,
+            config.CREDIT_TEXT)
+    allowlist.PATH, credits.PATH = tmp / "allow.json", tmp / "credits.json"
+    config.BOT_OWNER, config.CREDIT_TEXT = "111", "ברירת|מחדל"
+    config.USER_CREDITS = {555: "אישי|של 555"}
+    said, edits = [], []
+
+    async def say(chat, text, **kw):
+        said.append((chat, text, kw.get("buttons", "")))
+        return {"message_id": 9}
+
+    async def edit(chat, mid, text, **kw):
+        edits.append((chat, text, kw.get("buttons", "")))
+        return {}
+
+    async def quiet(*a, **kw):
+        return {}
+    saved = (localbot.say, localbot.edit, localbot.tap, localbot.call)
+    localbot.say, localbot.edit, localbot.tap, localbot.call = say, edit, quiet, quiet
+
+    def msg(who, text):
+        return {"chat": {"id": who}, "from": {"id": who}, "text": text}
+
+    def press(who, data):
+        asyncio.run(botmenu._press({"id": "q", "data": data, "from": {"id": who},
+                                    "message": {"message_id": 9, "chat": {"id": who}}}))
+    try:
+        assert credits.text_for_burn(111) == "ברירת|מחדל"
+        assert credits.text_for_download(555) == "אישי|של 555"
+        # המנהל מוסיף קרדיט ובוחר אותו — רק לעצמו
+        asyncio.run(botmenu._incoming(msg(111, "/addcredit מר בדיקה|ID: 8658294616")))
+        key = next(k for k, v in credits.presets().items() if "מר בדיקה" in v)
+        asyncio.run(botmenu._incoming(msg(111, "/credit")))
+        assert f"crd:111:{key}" in said[-1][2], said[-1]
+        press(111, f"crd:111:{key}")
+        assert credits.text_for_burn(111) == "מר בדיקה|ID: 8658294616"
+        assert credits.text_for_burn(222) == "ברירת|מחדל", "הבחירה שינתה לאחרים"
+        with credits.using(111):
+            assert credits.current() == "מר בדיקה|ID: 8658294616"
+            ass = media.credit_file(tmp)
+            assert ass and "מר בדיקה" in ass.read_text(encoding="utf-8")
+        assert credits.current() == "ברירת|מחדל"
+        # משתמש רגיל: אין /credit, ולחיצה מזויפת לא משנה
+        allowlist.add(222)
+        n = len(said)
+        asyncio.run(botmenu._people_command(msg(222, "/credit")))
+        assert len(said) == n, "/credit עבד למי שלא הותר"
+        press(222, f"crd:222:{key}")
+        assert credits.choice_of(222) == ""
+        press(222, f"crd:111:{credits.NONE}")
+        assert credits.choice_of(111) == key, "משתמש שינה את הקרדיט של המנהל"
+        # המנהל מתיר — עכשיו הוא בוחר לעצמו בלבד
+        asyncio.run(botmenu._incoming(msg(111, "/allowcredit 222")))
+        press(222, f"crd:222:{credits.NONE}")
+        assert credits.text_for_burn(222) == "" and credits.text_for_download(222) == ""
+        assert credits.choice_of(111) == key
+        press(222, "crd:222:reset")
+        assert credits.text_for_burn(222) == "ברירת|מחדל"
+        # המנהל קובע למשתמש אחר
+        press(111, f"crd:555:{key}")
+        assert credits.text_for_download(555) == "מר בדיקה|ID: 8658294616"
+        asyncio.run(botmenu._incoming(msg(111, "/denycredit 222")))
+        assert not credits.may_choose(222)
+        # מחיקה מחזירה את מי שבחר לברירת המחדל
+        assert credits.remove(key) and credits.choice_of(111) == ""
+    finally:
+        (allowlist.PATH, credits.PATH, config.BOT_OWNER, config.USER_CREDITS,
+         config.CREDIT_TEXT) = real
+        localbot.say, localbot.edit, localbot.tap, localbot.call = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@check("תפקידים: צריבה בלבד, הורדה וצריבה, ומנהל משתמשים מוגבל")
+def _roles():
+    # [ROLES][MANAGERS]
+    from zovexsub import allowlist, botmenu, localbot
+    tmp = Path(tempfile.mkdtemp())
+    real = (allowlist.PATH, config.BOT_OWNER)
+    allowlist.PATH, config.BOT_OWNER = tmp / "allow.json", "111"
+    said = []
+
+    async def say(chat, text, **kw):
+        said.append((chat, text))
+        return {"message_id": 9}
+
+    async def quiet(*a, **kw):
+        return {}
+    saved = (localbot.say, localbot.edit, localbot.tap, localbot.call)
+    localbot.say, localbot.edit, localbot.tap, localbot.call = say, quiet, quiet, quiet
+
+    def msg(who, text):
+        return {"chat": {"id": who}, "from": {"id": who}, "text": text}
+
+    def sources(who, link=False, subs=None):
+        _, keys = botmenu.source_screen(who, link=link, subs=subs)
+        return {d[4:] for row in keys for _, d in row if d.startswith("src:")}
+    heb = [{"code": "he", "name": "עברית", "auto": False}]
+    try:
+        asyncio.run(botmenu._incoming(msg(111, "/role 301 צריבה")))
+        asyncio.run(botmenu._incoming(msg(111, "/role 302 הורדה+צריבה")))
+        asyncio.run(botmenu._incoming(msg(111, "/approve 303")))
+        assert allowlist.role(301) == allowlist.BURN and allowlist.is_allowed(301)
+        assert allowlist.role(302) == allowlist.DLBURN
+        assert sources(301) == {"own", "qcover"}, sources(301)
+        assert sources(302) == {"own", "qcover"}
+        assert sources(302, link=True, subs=heb) == {"raw", "own", "linked_raw"}
+        assert {"make", "translate", "own"} <= sources(303)
+        assert not allowlist.may_link(301) and allowlist.may_link(302)
+        # צריבה בלבד: קישור נחסם בהודעה
+        asyncio.run(botmenu.greet_link(301, "https://example.com/a.mp4"))
+        assert "צריבה בלבד" in said[-1][1]
+        # לחיצה מזויפת על ייצור כתוביות נחסמת
+        botmenu._open[90] = botmenu.Choice(chat_id=301, message_id=90)
+        asyncio.run(botmenu._press({"id": "q", "data": "src:make", "from": {"id": 301},
+                                    "message": {"message_id": 90, "chat": {"id": 301}}}))
+        assert botmenu._open[90].source != "make" and 90 in botmenu._open
+        botmenu._open.pop(90, None)
+        # מנהל משתמשים: מאשר וקובע תפקיד, אבל לא נוגע במנהל או במנהלים
+        asyncio.run(botmenu._incoming(msg(111, "/manager 400")))
+        assert allowlist.is_manager(400) and allowlist.is_allowed(400)
+        asyncio.run(botmenu._incoming(msg(400, "/role 304 הורדה")))
+        assert allowlist.download_only(304)
+        asyncio.run(botmenu._incoming(msg(111, "/manager 401")))
+        asyncio.run(botmenu._incoming(msg(400, "/remove 401")))
+        assert allowlist.is_manager(401), "מנהל משתמשים הסיר מנהל אחר"
+        asyncio.run(botmenu._incoming(msg(400, "/role 111 הורדה")))
+        assert allowlist.role(111) == ""
+        assert not asyncio.run(botmenu._people_command(msg(400, "/manager 304")))
+        assert not allowlist.is_manager(304), "מנהל משתמשים מינה מנהל"
+        assert not asyncio.run(botmenu._people_command(msg(303, "/approve 305")))
+        assert not allowlist.is_allowed(305), "משתמש רגיל אישר משתמש"
+        asyncio.run(botmenu._incoming(msg(111, "/unmanager 400")))
+        assert not allowlist.is_manager(400) and allowlist.is_allowed(400)
+    finally:
+        allowlist.PATH, config.BOT_OWNER = real
+        localbot.say, localbot.edit, localbot.tap, localbot.call = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@check("תמונה שנשלחה לפני הסרטון או תוך כדי עבודה הופכת לתצוגה המקדימה")
+def _auto_cover():
+    # [AUTO_COVER]
+    from zovexsub import botjob, botmenu, localbot, quickcover
+    calls, said = [], []
+
+    async def call(method, read=600.0, **fields):
+        calls.append((method, fields))
+        return {}
+
+    async def say(chat, text, **kw):
+        said.append(text)
+        return {"message_id": 7}
+
+    async def quiet(*a, **kw):
+        return {}
+    saved = (localbot.call, localbot.say, localbot.edit, botmenu.on_loose_photo,
+             botmenu.on_take_loose, botmenu.on_wanting_cover)
+    localbot.call, localbot.say, localbot.edit = call, say, quiet
+    botmenu.on_loose_photo = botjob.hold_photo
+    botmenu.on_take_loose = botjob.take_loose
+    botmenu.on_wanting_cover = botjob.wanting_cover
+    try:
+        # בלי עבודה: התמונה נשמרת לסרטון הבא, ולא נזרקת
+        assert not botjob.wanting_cover(444)
+        assert asyncio.run(botmenu._hold_photo(
+            {"chat": {"id": 444}, "photo": [{"file_id": "P1", "file_size": 3}]}, 444))
+        asyncio.run(asyncio.sleep(0))
+        asyncio.run(botjob.hold_photo(444, "P1"))
+        assert any("קיבלתי את התמונה" in t for t in said), said
+        # "רק להחליף תמונת תצוגה" עם התמונה השמורה — מוצמדת מיד
+        botmenu._open[81] = botmenu.Choice(chat_id=444, message_id=81)
+        botmenu._open[81].file_id = "VID9"
+
+        async def flow():
+            await botmenu._press({"id": "q", "data": "src:qcover", "from": {"id": 444},
+                                  "message": {"message_id": 81, "chat": {"id": 444}}})
+            await asyncio.sleep(0.05)
+        real_owner = config.BOT_OWNER
+        config.BOT_OWNER = "444"
+        try:
+            asyncio.run(flow())
+        finally:
+            config.BOT_OWNER = real_owner
+        sent = [f for m, f in calls if m == "sendVideo"]
+        assert sent and sent[0]["video"] == "VID9" and sent[0]["cover"] == "P1", calls
+        assert not quickcover.wanting(444) and botjob.take_loose(444) is None
+        # תמונה ישנה פגה
+        botjob._loose[444] = ("OLD", time.time() - botjob.LOOSE_TTL - 5, False)
+        assert botjob.take_loose(444) is None
+        # עבודה רצה: תמונה נקלטת גם בלי ששאלו עליה
+        async def running():
+            botjob.claim(445)
+            try:
+                return botjob.wanting_cover(445)
+            finally:
+                botjob.release(445)
+        assert asyncio.run(running()), "תמונה בזמן עבודה לא נקלטת"
+        # נעילה: עבודה אחרת שעוד לא נעלה תמונה חוסמת לקיחה מאוחרת
+        botjob._prelock.setdefault(446, set()).add(1)
+        botjob._unlock(446, 1)
+        assert 446 not in botjob._prelock
+    finally:
+        (localbot.call, localbot.say, localbot.edit, botmenu.on_loose_photo,
+         botmenu.on_take_loose, botmenu.on_wanting_cover) = saved
+        botjob._loose.clear()
+        botmenu._open.pop(81, None)
+
+
 @check("תמונת תצוגה בלי צריבה: סרטון ואז תמונה, לכולם")
 def _quick_cover():
     from zovexsub import allowlist, botmenu, localbot, quickcover

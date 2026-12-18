@@ -637,7 +637,10 @@ def credit_file(work: Path, top: float = 0.0,
     נכתב כ-ASS ולא כטקסט על הווידאו כי libass מטפל נכון בכיווניות של
     העברית, בעוד ש-drawtext היה מציג את האותיות הפוכות.
     """
-    text = config.CREDIT_TEXT if text is None else text
+    if text is None:
+        # [CREDITS] הקרדיט שבעל העבודה בחר ב-/credit
+        from . import credits
+        text = credits.current()
     if not text.strip():
         return None
     # חלק שאין בו אות או ספרה אינו קרדיט אלא תו שנשאר מעריכה — נקודה
@@ -2217,7 +2220,11 @@ async def replace_audio(video: Path, audio: Path | None, dst: Path,
         log.warning("HEVC בלי ffmpeg שיודע noise=drop — מחליפים שמע בלי "
                     "קרדיט, כדי לא לשבור את הסרטון. להתקנה: "
                     "bash ffmpeg_setup.sh")
-    text = config.CREDIT_TEXT if credit_text is None else credit_text
+    if credit_text is None:
+        from . import credits
+        text = credits.current()
+    else:
+        text = credit_text
     if text.strip() and codec in smart:
         duration = await duration_seconds(video)
         credit = credit_file(work, await letterbox_top(video, duration), text)

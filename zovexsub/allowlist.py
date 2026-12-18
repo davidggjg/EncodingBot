@@ -56,6 +56,8 @@ def add(user_id: int, label: str = "", role: str = "") -> bool:
 def remove(user_id: int) -> bool:
     data = _load()
     data["roles"].pop(str(user_id), None)
+    if str(user_id) in (data.get("managers") or []):
+        data["managers"] = [x for x in data["managers"] if x != str(user_id)]
     if data["users"].pop(str(user_id), None) is None:
         _save(data)
         return False
@@ -101,11 +103,94 @@ def permitted(user_id: int) -> bool:
 
 
 DOWNLOAD = "download"
+# [ROLES] תפקידים נוספים, נקבעים ב-/role:
+#   burn   — צריבה בלבד: סרטון + קובץ כתוביות משלו, בלי קישורים ובלי AI
+#   dlburn — הורדה וצריבה: קישורים וקבצים, צריבה של כתוביות קיימות, בלי AI
+# "AI" = ייצור כתוביות ותרגום, שעולים במכסה של ג'מיני
+BURN = "burn"
+DLBURN = "dlburn"
+FULL = ""
+ROLE_LABELS = {FULL: "גישה מלאה", DOWNLOAD: "הורדה בלבד",
+               BURN: "צריבה בלבד", DLBURN: "הורדה וצריבה"}
+# שמות שאפשר לכתוב בפקודה, בעברית ובאנגלית
+ROLE_NAMES = {"full": FULL, "מלא": FULL, "הכל": FULL, "הכול": FULL,
+              "download": DOWNLOAD, "הורדה": DOWNLOAD,
+              "burn": BURN, "צריבה": BURN,
+              "dlburn": DLBURN, "הורדה+צריבה": DLBURN, "הורדה_וצריבה": DLBURN,
+              "הורדה-וצריבה": DLBURN, "הורדהוצריבה": DLBURN}
+
+# מקורות במסך הפתיחה, ומי רשאי לכל אחד. מה שלא מופיע כאן (raw, dub)
+# נשאר בשער של המנהל כמו קודם
+_SOURCES = {
+    FULL: {"make", "own", "translate", "linked", "linked_raw", "qcover"},
+    BURN: {"own", "qcover"},
+    DLBURN: {"own", "linked_raw", "qcover"},
+    DOWNLOAD: set(),
+}
 
 
 def role(user_id: int) -> str:
     """התפקיד של משתמש מאושר. ריק = גישה מלאה."""
     return str(_load()["roles"].get(str(user_id), ""))
+
+
+def set_role(user_id: int, new_role: str, label: str = "") -> None:
+    """קובע תפקיד, ומאשר את המשתמש אם עוד לא היה מאושר."""
+    add(user_id, label, new_role)
+
+
+def may_source(user_id: int, source: str) -> bool:
+    """האם המשתמש רשאי לבחור את המקור הזה במסך הפתיחה."""
+    who = int(user_id or 0)
+    if who and who == owner():
+        return True
+    return source in _SOURCES.get(role(who), set())
+
+
+def may_link(user_id: int) -> bool:
+    """האם מותר לו לשלוח קישור להורדה. "צריבה בלבד" — לא."""
+    who = int(user_id or 0)
+    if who and who == owner():
+        return True
+    return role(who) != BURN
+
+
+# ── [MANAGERS] מנהלי משתמשים ─────────────────────────────────────────
+# מנהל משתמשים מאשר, מסיר וקובע תפקידים — אבל לא נוגע במנהל הראשי,
+# לא במנהלים אחרים, ולא במפתחות, בשידורים או בקבצים בשרת. רק המנהל
+# הראשי ממנה ומסיר מנהלים.
+def managers() -> set[int]:
+    out = set()
+    for key in _load().get("managers") or []:
+        try:
+            out.add(int(key))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def is_manager(user_id: int) -> bool:
+    who = int(user_id or 0)
+    return bool(who) and (who == owner() or who in managers())
+
+
+def set_manager(user_id: int, on: bool) -> bool:
+    """מחזיר True אם משהו השתנה. מינוי מאשר גם גישה מלאה."""
+    data = _load()
+    have = {str(x) for x in data.get("managers") or []}
+    key = str(int(user_id))
+    if on == (key in have):
+        return False
+    if on:
+        have.add(key)
+        data["users"].setdefault(key, "")
+        data["roles"].pop(key, None)
+    else:
+        have.discard(key)
+    data["managers"] = sorted(have)
+    _save(data)
+    log.info("מנהל משתמשים: %s %s", key, "מונה" if on else "הוסר")
+    return True
 
 
 def download_only(user_id: int) -> bool:

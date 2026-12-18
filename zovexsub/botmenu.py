@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import (allowlist, config, fetch, localbot, memory, prefs, quickcover, tglink,
+from . import (allowlist, config, credits, fetch, localbot, memory, prefs, quickcover, tglink,
                torrent)
 
 log = logging.getLogger(__name__)
@@ -207,6 +207,9 @@ def source_screen(chat_id, note: str = "",
     # אינו רואה את הכפתור בכלל, וגם לחיצה מזויפת נחסמת ב-_press
     if link and allowlist.owner() and int(chat_id) == allowlist.owner():
         keys.append([("⬇️ רק הורדה — בלי קידוד (רק לך)", "src:raw")])
+    elif link and allowlist.role(int(chat_id)) == allowlist.DLBURN:
+        # [ROLES] הורדה וצריבה: גם הורדה כמו שהיא
+        keys.append([("⬇️ רק הורדה — בלי קידוד", "src:raw")])
     # החלפת שמע: מוחק כתוביות ושמע, מצמיד קובץ שמע שהמנהל שולח, ומוסיף
     # קרדיט — בלי לצרוב את הסרט. גם לקישור וגם לקובץ, רק למנהל
     if allowlist.owner() and int(chat_id) == allowlist.owner():
@@ -241,6 +244,11 @@ def source_screen(chat_id, note: str = "",
             [("🌐 יש לי קובץ — תרגם לעברית", "src:translate")],
             [("⚙️ שנה הגדרות", "settings")],
             [("❌ ביטול", "cancel")]]
+    # [ROLES] כל אחד רואה רק את מה שמותר לו
+    keys = [row for row in keys
+            if not row[0][1].startswith("src:")
+            or row[0][1] in ("src:raw", "src:dub")
+            or allowlist.may_source(int(chat_id), row[0][1][4:])]
     return text, keys
 
 # נקראים מבחוץ. on_choice כשהמשתמש בחר מה לעשות עם סרטון,
@@ -260,6 +268,9 @@ on_waiting = None
 # לדעת אם מחכים לאחת
 on_cover = None
 on_wanting_cover = None
+# [AUTO_COVER] תמונה בלי שום עבודה פתוחה נשמרת לעבודה הבאה
+on_loose_photo = None
+on_take_loose = None
 # on_studio כשהמנהל שלח כתוביות אולפן בלי וידאו, כדי שהבוט יתאמן
 # עליהן. גם קובץ בודד וגם חבילת ZIP
 on_studio = None
@@ -383,6 +394,9 @@ async def greet_link(chat_id, url: str) -> None:
     # בדרייב אין מה לבחור: הקובץ הוא אחד, ואנחנו ממילא כופים את
     # תבנית source. שאלת האיכות שם היא לחיצה מיותרת על שאלה שאין לה
     # תשובה, ו"בודק אילו איכויות זמינות" הוא גם משפט לא נכון
+    if not allowlist.may_link(int(chat_id)):
+        await localbot.say(chat_id, NO_LINKS)
+        return
     if not torrent.is_torrent(url):
         url = await asyncio.to_thread(fetch.expand, url)
     single = fetch._is_drive(url) or torrent.is_torrent(url)
@@ -507,6 +521,10 @@ async def _press(query: dict) -> None:
                                 "✍️ <b>עם קרדיט</b> — מוסיף לפתיחה…" if yes
                                 else "⬇️ <b>בלי קרדיט</b> — עולה כמו שהוא")
         return
+    # [CREDITS] בחירת קרדיט מ-/credit
+    if data.startswith("crd:"):
+        await _credit_press(query, data, chat_here, message_id)
+        return
     # משתמש "הורדה בלבד" לא מקבל תפריטים, ולכן הכפתורים היחידים שיכולים
     # להגיע ממנו באמת הם "עצור" ואלה שלמעלה. כל לחיצה אחרת היא ניסיון לעקוף
     if (allowlist.download_only(_who(query)[0])
@@ -607,18 +625,31 @@ async def _press(query: dict) -> None:
         return
 
     if data.startswith("src:"):
-        choice.source = data.split(":", 1)[1]
+        wanted = data.split(":", 1)[1]
+        if wanted not in ("raw", "dub") and not allowlist.may_source(
+                _who(query)[0], wanted):
+            log.warning("לחיצה חסומה לפי תפקיד %s: %s", _who(query)[0], data)
+            return
+        choice.source = wanted
         if choice.source == "qcover":
             if choice.url or not choice.file_id:
                 return
             _open.pop(message_id, None)
             await quickcover.ask(choice.chat_id, choice.file_id, choice.name,
                                  choice.size_bytes, message_id=message_id)
+            # [AUTO_COVER] התמונה כבר נשלחה לפני הסרטון — מצמידים מיד
+            held = on_take_loose(choice.chat_id) if on_take_loose else None
+            if held is not None:
+                _detach(quickcover.take(choice.chat_id, held[0],
+                                        as_file=held[1]),
+                        "תמונת תצוגה בלי צריבה")
             return
         if choice.source in ("raw", "dub"):
             who, _, _ = _who(query)
             allowed = (allowlist.owner() and who == allowlist.owner()) or (
-                choice.source == "raw" and allowlist.download_only(who))
+                choice.source == "raw" and (
+                    allowlist.download_only(who)
+                    or allowlist.role(who) == allowlist.DLBURN))
             if not allowed:
                 log.warning("לחיצה על הורדה בלבד ממי שאינו המנהל: %s", who)
                 return
@@ -792,7 +823,15 @@ ADMIN_MENU = (
     "<code>/delkey gemini 3</code> — מחיקה לפי מספר\n\n"
     "<b>👥 משתמשים</b>\n"
     "/users — מורשים · <code>/approve מזהה</code> · <code>/remove מזהה</code>\n"
-    "<code>/downloader מזהה</code> — הורדה מקישורים בלבד (ופוסטר)\n\n"
+    "<code>/role מזהה מלא|צריבה|הורדה+צריבה|הורדה</code> — תפקיד\n"
+    "<code>/downloader מזהה</code> — הורדה מקישורים בלבד (ופוסטר)\n"
+    "<code>/manager מזהה</code> · <code>/unmanager מזהה</code> — מנהל משתמשים\n\n"
+    "<b>✍️ קרדיטים</b>\n"
+    "/credit — בחירת הקרדיט שלך · <code>/credit מזהה</code> — למשתמש אחר\n"
+    "/credits — הרשימה · <code>/addcredit שורה|שורה</code> · "
+    "<code>/delcredit c1</code>\n"
+    "<code>/allowcredit מזהה</code> · <code>/denycredit מזהה</code> — "
+    "מי יכול לבחור קרדיט לעצמו\n\n"
     "<b>📡 שידור חי</b>\n"
     "/records — מתוזמנים · <code>/record</code> — תזמון · "
     "<code>/unrecord מזהה</code>\n\n"
@@ -809,6 +848,8 @@ OWNER_COMMANDS = [
     ("addkey", "הוספת מפתח"),
     ("delkey", "מחיקת מפתח"),
     ("users", "משתמשים מורשים"),
+    ("credit", "בחירת קרדיט"),
+    ("credits", "רשימת הקרדיטים"),
     ("records", "שידורים מתוזמנים"),
 ]
 
@@ -901,42 +942,263 @@ async def _owner_command(message: dict) -> bool:
                                  "🖼️ רוצה פוסטר? שלח תמונה עכשיו (עדיף כקובץ). "
                                  "לא חובה.")
         return True
-    if name == "/approve" and target:
-        was_limited = allowlist.download_only(target)
-        fresh = allowlist.add(target)
+    return False
+
+
+NO_LINKS = ("🔒 ההרשאה שלך היא <b>צריבה בלבד</b>: שלח סרטון, ואחריו את "
+            "קובץ הכתוביות. קישורים להורדה אינם כלולים.")
+
+ROLE_HELP = {
+    allowlist.BURN: "🔥 יש לך גישה ל<b>צריבה בלבד</b>.\n\nשלח סרטון, בחר "
+                    "\"יש לי קובץ — צרוב כמו שהוא\" ושלח את קובץ הכתוביות.\n"
+                    "🖼️ תמונה ששולחים לפני הסרטון או תוך כדי — תהיה התצוגה "
+                    "המקדימה.",
+    allowlist.DLBURN: "⬇️🔥 יש לך גישה ל<b>הורדה וצריבה</b>.\n\nשלח קישור או "
+                      "סרטון: אפשר להוריד כמו שהוא, או לצרוב קובץ כתוביות "
+                      "משלך / כתוביות עבריות מהקישור.\n🖼️ תמונה ששולחים לפני "
+                      "הסרטון או תוך כדי — תהיה התצוגה המקדימה.",
+}
+
+
+def credit_screen(target: int, note: str = "") -> tuple[str, str]:
+    """[CREDITS] מסך הבחירה: הקרדיט הנוכחי, וכפתור לכל קרדיט."""
+    now = credits.choice_of(target)
+    shown = credits.text_for_burn(target)
+    whose = ("שלך" if target == allowlist.owner() or not note.startswith("👤")
+             else f"של <code>{target}</code>")
+    text = ((note + "\n\n" if note else "")
+            + f"✍️ <b>הקרדיט {whose}</b>\n"
+            + ("<i>בלי קרדיט</i>" if not shown.strip() else
+               "\n".join(localbot.escape(p.strip()) for p in shown.split("|")
+                         if p.strip()))
+            + ("\n<i>(ברירת המחדל — לא נבחר קרדיט)</i>" if not now else "")
+            + "\n\nבחר קרדיט. הבחירה נשארת עד שתבחר אחר, ומשנה רק "
+              + ("לך." if whose == "שלך" else "לו."))
+    rows = []
+    for key in credits.presets():
+        mark = "✅ " if now == key else ""
+        rows.append([(mark + credits.label(key), f"crd:{target}:{key}")])
+    rows.append([(("✅ " if now == credits.NONE else "") + "🚫 בלי קרדיט",
+                  f"crd:{target}:{credits.NONE}")])
+    rows.append([("↩️ ברירת מחדל (כמו כולם)", f"crd:{target}:reset")])
+    return text, localbot.keyboard(rows)
+
+
+async def _credit_press(query: dict, data: str, chat_here, message_id) -> None:
+    presser, _, _ = _who(query)
+    try:
+        _, target_raw, key = data.split(":", 2)
+        target = int(target_raw)
+    except ValueError:
+        return
+    owner = allowlist.owner()
+    if not (presser == owner or (presser == target and credits.may_choose(presser))):
+        log.warning("בחירת קרדיט חסומה: %s ל-%s", presser, target)
+        return
+    if key == "reset":
+        credits.set_choice(target, None)
+    elif key == credits.NONE or key in credits.presets():
+        credits.set_choice(target, key)
+    else:
+        return
+    note = "✅ נשמר." if presser == target else f"👤 נשמר ל-{target}."
+    text, keys = credit_screen(target, note)
+    await localbot.edit(chat_here, message_id, text, buttons=keys)
+
+
+def _role_name(uid: int) -> str:
+    if uid == allowlist.owner():
+        return "מנהל ראשי"
+    if uid in allowlist.managers():
+        return "מנהל משתמשים"
+    return allowlist.ROLE_LABELS.get(allowlist.role(uid), "גישה מלאה")
+
+
+async def _tell(uid: int, text: str) -> None:
+    if uid <= 0:
+        return
+    try:
+        await localbot.say(uid, text)
+    except Exception as exc:  # noqa: BLE001 — עוד לא פתח את הבוט
+        log.info("לא הצלחתי לשלוח הודעה ל-%s: %s", uid, exc)
+
+
+async def _install_for(uid: int) -> None:
+    """תפריט "/" למי שקיבל הרשאת קרדיט או ניהול. לא תנאי לשום דבר."""
+    if uid <= 0 or uid == allowlist.owner():
+        return
+    cmds = []
+    if credits.may_choose(uid):
+        cmds.append(("credit", "בחירת קרדיט"))
+    if allowlist.is_manager(uid):
+        cmds += [("users", "משתמשים מורשים")]
+    try:
+        if cmds:
+            await localbot.call(
+                "setMyCommands", read=30.0,
+                commands=json.dumps([{"command": c, "description": d}
+                                     for c, d in cmds], ensure_ascii=False),
+                scope=json.dumps({"type": "chat", "chat_id": uid}))
+        else:
+            await localbot.call("deleteMyCommands", read=30.0,
+                                scope=json.dumps({"type": "chat", "chat_id": uid}))
+    except Exception as exc:  # noqa: BLE001
+        log.info("תפריט פקודות ל-%s נכשל: %s", uid, exc)
+
+
+MANAGER_MENU = (
+    "<b>👥 ניהול משתמשים</b>\n\n"
+    "/users — מורשים\n"
+    "<code>/approve מזהה</code> — גישה מלאה\n"
+    "<code>/role מזהה מלא|צריבה|הורדה+צריבה|הורדה</code>\n"
+    "<code>/downloader מזהה</code> — הורדה בלבד\n"
+    "<code>/remove מזהה</code> — הסרה")
+
+
+async def _people_command(message: dict) -> bool:
+    """[ROLES][CREDITS] פקודות משתמשים וקרדיט.
+
+    המנהל הראשי — הכל. מנהל משתמשים — אישור, הסרה ותפקידים, אבל לא על
+    המנהל הראשי ולא על מנהלים אחרים. מי שהותר לו — /credit לעצמו."""
+    who, _, _ = _who(message)
+    text = (message.get("text") or "").strip()
+    chat = (message.get("chat") or {}).get("id")
+    if not who or not text.startswith("/"):
+        return False
+    parts = text.split()
+    name = parts[0].split("@", 1)[0].lower()
+    target = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 0
+    owner = allowlist.owner()
+    is_owner = bool(owner) and who == owner
+    manager = allowlist.is_manager(who)
+
+    # ── קרדיט ─────────────────────────────────────────────
+    if name == "/credit":
+        if target and is_owner:
+            screen, keys = credit_screen(target, f"👤 משתמש <code>{target}</code>")
+        elif credits.may_choose(who):
+            screen, keys = credit_screen(who)
+        else:
+            return False
+        await localbot.say(chat, screen, buttons=keys)
+        return True
+    if name in ("/credits", "/addcredit", "/delcredit", "/allowcredit",
+                "/denycredit", "/manager", "/unmanager"):
+        if not is_owner:
+            return False
+        if name == "/credits":
+            rows = []
+            for key, body in credits.presets().items():
+                flat = " | ".join(p.strip() for p in body.split("|") if p.strip())
+                users = [u for u, k in credits._load()["choice"].items() if k == key]
+                rows.append(f"<code>{key}</code> — {localbot.escape(flat)}"
+                            + (f"\n   👤 {', '.join(users)}" if users else ""))
+            nobody = [u for u, k in credits._load()["choice"].items() if k == credits.NONE]
+            if nobody:
+                rows.append(f"🚫 בלי קרדיט: {', '.join(nobody)}")
+            pick = sorted(credits.choosers())
+            rows.append("\n🔓 בוחרים לעצמם: "
+                        + (", ".join(f"<code>{u}</code>" for u in pick) or "רק אתה"))
+            await localbot.say(chat, "<b>✍️ קרדיטים</b>\n\n" + "\n".join(rows))
+            return True
+        if name == "/addcredit":
+            body = text.split(None, 1)[1] if len(parts) > 1 else ""
+            body = "|".join(p.strip() for p in body.replace("\n", "|").split("|")
+                            if p.strip())
+            if not body:
+                await localbot.say(chat, "שימוש: <code>/addcredit שורה ראשונה|שורה שנייה</code>\n"
+                                         "(או כל שורה בשורה נפרדת)")
+                return True
+            key = credits.add(body)
+            await localbot.say(chat, f"✅ נוסף כ-<code>{key}</code>. לבחירה: /credit")
+            return True
+        if name == "/delcredit":
+            key = parts[1] if len(parts) > 1 else ""
+            ok = credits.remove(key)
+            await localbot.say(chat, "🗑️ נמחק." if ok else
+                               "לא נמצא. אפשר למחוק רק קרדיט שנוסף ב-/addcredit "
+                               "(c1, c2…). הרשימה: /credits")
+            return True
+        if not target:
+            await localbot.say(chat, f"שימוש: <code>{name} מזהה</code>")
+            return True
+        if name in ("/allowcredit", "/denycredit"):
+            on = name == "/allowcredit"
+            credits.allow(target, on)
+            await localbot.say(chat, f"{'🔓' if on else '🔒'} <code>{target}</code> "
+                               + ("יכול לבחור קרדיט לעצמו ב-/credit." if on else
+                                  "כבר לא בוחר קרדיט — חזר לברירת המחדל."))
+            if on:
+                await _tell(target, "✍️ קיבלת אפשרות לבחור את הקרדיט שלך: /credit")
+            await _install_for(target)
+            return True
+        on = name == "/manager"
+        if target == owner:
+            return True
+        allowlist.set_manager(target, on)
         _alerted.pop(target, None)
-        await localbot.say(chat, f"✅ <code>{target}</code> "
-                                 + ("אושר — גישה מלאה." if fresh
-                                    else "קיבל גישה מלאה." if was_limited
-                                    else "היה מאושר כבר."))
+        await localbot.say(chat, f"{'🛡️' if on else '👤'} <code>{target}</code> "
+                           + ("מנהל משתמשים: מאשר, מסיר וקובע תפקידים." if on
+                              else "כבר לא מנהל משתמשים."))
+        if on:
+            await _tell(target, MANAGER_MENU)
+        await _install_for(target)
         return True
-    if name in ("/downloader", "/dlonly") and target:
-        allowlist.add(target, role=allowlist.DOWNLOAD)
-        _alerted.pop(target, None)
-        await localbot.say(chat, f"⬇️ <code>{target}</code> — "
-                                 "<b>הורדה בלבד</b>: קישור ופוסטר, בלי "
-                                 "כתוביות ובלי צריבה.\n"
-                                 f"לגישה מלאה: <code>/approve {target}</code>")
-        if target > 0:
-            try:
-                await localbot.say(target, DOWNLOAD_ONLY_HELP)
-            except Exception as exc:  # noqa: BLE001 — עוד לא פתח את הבוט
-                log.info("לא הצלחתי לשלוח הסבר ל-%s: %s", target, exc)
-        return True
-    if name in ("/deny", "/remove") and target:
-        gone = allowlist.remove(target)
-        await localbot.say(chat, f"🚫 <code>{target}</code> "
-                                 + ("הוסר." if gone else "לא היה ברשימה."))
-        return True
+
+    # ── ניהול משתמשים: מנהל ראשי ומנהלי משתמשים ───────────
+    if name not in ("/users", "/approve", "/downloader", "/dlonly", "/deny",
+                    "/remove", "/role"):
+        return False
+    if not manager:
+        return False
     if name == "/users":
-        rows = [f"• <code>{allowlist.owner()}</code> — מנהל ראשי"]
-        rows += [f"• <code>{uid}</code>{' — ' + label if label else ''}"
-                 + (" — ⬇️ הורדה בלבד" if allowlist.download_only(uid) else "")
-                 for uid, label in allowlist.listing()]
+        rows = [f"• <code>{owner}</code> — מנהל ראשי"]
+        for uid, label in allowlist.listing():
+            extra = []
+            if credits.may_choose(uid):
+                extra.append("✍️ בוחר קרדיט")
+            rows.append(f"• <code>{uid}</code>{' — ' + label if label else ''}"
+                        f" — {_role_name(uid)}"
+                        + (" · " + " · ".join(extra) if extra else ""))
         rows += [f"• <code>{uid}</code> — מ-.env" for uid in config.ALLOW_IDS]
         await localbot.say(chat, "<b>מורשים:</b>\n" + "\n".join(rows))
         return True
-    return False
+    if not target:
+        await localbot.say(chat, MANAGER_MENU)
+        return True
+    # מנהל משתמשים אינו נוגע במנהל הראשי, במנהלים אחרים או בעצמו
+    if not is_owner and (target == owner or target in allowlist.managers()
+                         or target == who):
+        await localbot.say(chat, "⛔ רק המנהל הראשי יכול לשנות את המשתמש הזה.")
+        return True
+    if name in ("/deny", "/remove"):
+        gone = allowlist.remove(target)
+        credits.allow(target, False)
+        await localbot.say(chat, f"🚫 <code>{target}</code> "
+                                 + ("הוסר." if gone else "לא היה ברשימה."))
+        await _install_for(target)
+        return True
+    if name == "/approve":
+        new_role = allowlist.FULL
+    elif name in ("/downloader", "/dlonly"):
+        new_role = allowlist.DOWNLOAD
+    else:
+        wanted = parts[2].lower() if len(parts) > 2 else ""
+        if wanted not in allowlist.ROLE_NAMES:
+            await localbot.say(chat, "שימוש: <code>/role מזהה מלא|צריבה|הורדה+צריבה|הורדה</code>")
+            return True
+        new_role = allowlist.ROLE_NAMES[wanted]
+    was = int(target) in {int(u) for u, _ in allowlist.listing()}
+    allowlist.set_role(target, new_role)
+    _alerted.pop(target, None)
+    label = allowlist.ROLE_LABELS[new_role]
+    await localbot.say(chat, f"✅ <code>{target}</code> — <b>{label}</b>"
+                             + ("" if was else " · אושר עכשיו"))
+    if new_role == allowlist.DOWNLOAD:
+        await _tell(target, DOWNLOAD_ONLY_HELP)
+    elif new_role in ROLE_HELP:
+        await _tell(target, ROLE_HELP[new_role])
+    return True
 
 
 def _is_owner(message: dict) -> bool:
@@ -966,6 +1228,8 @@ async def _download_only(message: dict, chat) -> None:
             if on_cover:
                 _detach(on_cover(chat, shot), "תמונת תצוגה מקדימה")
             return
+    if await _hold_photo(message, chat):
+        return
     text = (message.get("text") or message.get("caption") or "").strip()
     link = fetch.find_url(text) if text and not text.startswith("/") else ""
     if link:
@@ -977,6 +1241,16 @@ async def _download_only(message: dict, chat) -> None:
                              message.get("caption") or "")
         return
     await localbot.say(chat, DOWNLOAD_ONLY_HELP)
+
+
+async def _hold_photo(message: dict, chat) -> bool:
+    """[AUTO_COVER] תמונה כשאין עבודה שמחכה לה: נשמרת לסרטון הבא."""
+    shot, _ = localbot.photo_of(message)
+    if not shot or not on_loose_photo:
+        return False
+    _detach(on_loose_photo(chat, shot, bool(message.get("document"))),
+            "תמונה לסרטון הבא")
+    return True
 
 
 async def _quick_cover(message: dict, chat) -> bool:
@@ -1002,6 +1276,8 @@ async def _incoming(message: dict) -> None:
     if not chat:
         return
     if await _owner_command(message):
+        return
+    if await _people_command(message):
         return
     # קישור להודעה בטלגרם — רק למי שמורשה (TGLINK_USERS). לפני זיהוי
     # הקישורים הרגיל, שהיה מנסה להוריד את t.me כדף אינטרנט
@@ -1036,6 +1312,8 @@ async def _incoming(message: dict) -> None:
             if on_cover:
                 _detach(on_cover(chat, shot), "תמונת תצוגה מקדימה")
             return
+    if await _hold_photo(message, chat):
+        return
 
     # קובץ שמע לעבודת החלפת שמע שממתינה — לפני כל זיהוי אחר, כי שמע
     # שנשלח כמסמך היה נבלע כ"סרטון"

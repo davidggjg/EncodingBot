@@ -483,7 +483,9 @@ async def record(item: dict, work: Path, on_progress=None) -> Path:
     # השמע נלקח מאותו קובץ עצמו, ולכן נשאר מסונכרן
     out = work / f"live-{item['id']}.mp4"
     sound = merged if await media.has_audio(merged) else None
-    await media.replace_audio(merged, sound, out, on_progress=on_progress)
+    from . import credits
+    with credits.using(item.get("chat") or 0):
+        await media.replace_audio(merged, sound, out, on_progress=on_progress)
     merged.unlink(missing_ok=True)
     log.info("שידור %s ירד: %.2fGB ב-%.0f דקות", item["id"],
              out.stat().st_size / 1024 ** 3, (time.monotonic() - began) / 60)
