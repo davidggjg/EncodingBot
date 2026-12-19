@@ -68,6 +68,10 @@ BOT_API_URL = os.getenv("BOT_API_URL", "").strip()
 BOT_CHAT = os.getenv("BOT_CHAT", "").strip()
 # כל כמה שניות לעדכן הודעת התקדמות בבוט. טלגרם חוסם עריכות תכופות
 BOT_EDIT_EVERY = float(os.getenv("BOT_EDIT_EVERY") or 5)
+# [FLOOD] מרווח מינימלי בין שתי הודעות/עריכות לאותו צ'אט, ובין שני עדכוני
+# התקדמות בצ'אט (משותף לכל המסכים שבו — סדרה שלמה בתור היא עשרות מסכים)
+BOT_SEND_GAP = float(os.getenv("BOT_SEND_GAP") or 1.1)
+BOT_CHAT_EDIT_GAP = float(os.getenv("BOT_CHAT_EDIT_GAP") or 3)
 # השרת המקומי רץ בדוקר ומדווח נתיבים כפי שהוא רואה אותם בתוכו.
 # BOT_API_DATA הוא אותה תיקייה כפי שהמארח רואה אותה, ו-BOT_API_INSIDE
 # היא כפי שהקונטיינר רואה אותה. ראו localbot._translate

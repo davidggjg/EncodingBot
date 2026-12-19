@@ -70,7 +70,7 @@ class Screen:
         self.last, self.shown = now, text
         try:
             await localbot.edit(self.chat_id, self.message_id, text,
-                                buttons=self.buttons)
+                                buttons=self.buttons, quiet=not force)
         except Exception as exc:  # noqa: BLE001 — דיווח לא מפיל עבודה
             log.debug("עדכון מסך נכשל: %s", exc)
 
@@ -442,7 +442,7 @@ async def _send_extras(chat_id, work: Path) -> None:
         except Exception as exc:  # noqa: BLE001 — קובץ נלווה אינו תנאי
             log.warning("שליחת %s נכשלה: %s", item.name, exc)
         finally:
-            localbot.clear_outbox(item.name)
+            localbot.clear_outbox(item)
 
 
 async def _from_link(choice, work: Path, screen: "Screen") -> Path | None:
@@ -1199,7 +1199,7 @@ async def _make_subtitles(chat_id, source: Path, work: Path, screen,
             await localbot.call("sendDocument", chat_id=str(chat_id),
                                 document=localbot._to_container(srt_file))
         finally:
-            localbot.clear_outbox(srt_file.name)
+            localbot.clear_outbox(srt_file)
         if result.suspects:
             from . import qa_checks
             await localbot.say(chat_id, "🔎 <b>כדאי לבדוק בעין</b> "
@@ -1301,7 +1301,7 @@ async def _after_subtitle(chat_id, source: Path, srt_path: Path,
         await localbot.call("sendDocument", chat_id=str(chat_id),
                             document=localbot._to_container(hebrew_srt))
     finally:
-        localbot.clear_outbox(hebrew_srt.name)
+        localbot.clear_outbox(hebrew_srt)
     await _offer_memory(chat_id, work, srt_path.name)
     await _offer_burn(chat_id, source, hebrew_srt, work, track)
 
@@ -1321,7 +1321,7 @@ async def send_draft(chat_id, exc: BaseException) -> None:
     except Exception as exc2:  # noqa: BLE001 — הטיוטה היא בונוס
         log.warning("שליחת הטיוטה נכשלה: %s", exc2)
     finally:
-        localbot.clear_outbox(Path(draft).name)
+        localbot.clear_outbox(Path(draft))
 
 
 async def _offer_memory(chat_id, work: Path, label: str) -> None:
@@ -1978,6 +1978,7 @@ async def _sharpen_cover(chat_id, full_cover) -> None:
     fields = {"chat_id": str(chat_id), "video": file_id,
               "supports_streaming": "true",
               "cover": localbot._to_container(Path(full_cover))}
+    staged_cover = Path(full_cover)
     if got.get("caption"):
         fields["caption"] = got["caption"]
         if got.get("caption_entities"):
@@ -1988,6 +1989,8 @@ async def _sharpen_cover(chat_id, full_cover) -> None:
     except Exception as exc:  # noqa: BLE001
         log.warning("תצוגה חדה נכשלה (%s) — נשאר הסרטון הראשון", exc)
         return
+    finally:
+        localbot.clear_outbox(staged_cover)
     log.info("תצוגה חדה: הסרטון נשלח שוב עם התמונה במלוא האיכות")
     if got.get("message_id"):
         try:

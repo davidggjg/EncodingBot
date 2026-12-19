@@ -748,7 +748,11 @@ def _detach(coro, label: str) -> None:
     הכפתור האחרון הבוט הפסיק להגיב לכל הודעה — הורדה, תרגום וצריבה
     החזיקו את הלולאה היחידה. מהמשתמש זה נראה כמו בוט מת.
     """
-    task = asyncio.ensure_future(coro)
+    async def free():
+        # [FLOOD] עבודה ברקע רשאית להמתין לסוף חסימה; רק הלולאה לא
+        localbot.PUMP.set(False)
+        return await coro
+    task = asyncio.ensure_future(free())
     _running.add(task)
 
     def finished(done) -> None:
@@ -1376,6 +1380,7 @@ async def _incoming(message: dict) -> None:
 
 async def _pump() -> None:
     """מושך עדכונים מהבוט ומטפל בלחיצות."""
+    localbot.PUMP.set(True)
     offset = 0
     misses = 0
     while True:

@@ -3465,6 +3465,72 @@ def _download_ledger():
         assert not any(fastio._ledger_load(dst, size, part, total))
 
 
+@check("חסימת שליחה של טלגרם (429): הודעה ממתינה ולא מפילה עבודה, עדכון התקדמות מדלג")
+def _flood_wait():
+    # [FLOOD]
+    from zovexsub import localbot
+    calls = []
+    state = {"fail": 1}
+
+    async def call(method, read=600.0, **fields):
+        calls.append(method)
+        if state["fail"]:
+            state["fail"] -= 1
+            localbot._hold_from(fields, 0.2)
+            raise localbot.FloodWait("Too Many Requests: retry after 1", 0.2)
+        return {"message_id": 5}
+    saved = (localbot.call, config.BOT_SEND_GAP, config.BOT_CHAT_EDIT_GAP)
+    localbot.call, config.BOT_SEND_GAP, config.BOT_CHAT_EDIT_GAP = call, 0.0, 0.0
+    try:
+        got = asyncio.run(localbot.say(901, "שלום"))
+        assert got == {"message_id": 5} and calls == ["sendMessage", "sendMessage"], calls
+        # בזמן חסימה: עדכון התקדמות מדלג מיד, בלי לשלוח
+        calls.clear()
+        localbot._hold_from({"chat_id": "902"}, 30)
+        assert asyncio.run(localbot.edit(902, 1, "x", quiet=True)) == {} and not calls
+
+        # בלולאת העדכונים לא ממתינים חסימה ארוכה
+        async def in_pump():
+            localbot.PUMP.set(True)
+            await localbot.say(902, "x")
+        try:
+            asyncio.run(in_pump())
+            raise AssertionError("הלולאה המתינה לחסימה ארוכה")
+        except localbot.FloodWait:
+            pass
+        # מרווח משותף לעדכוני התקדמות בצ'אט
+        config.BOT_CHAT_EDIT_GAP = 60.0
+        asyncio.run(localbot.edit(903, 1, "a", quiet=True))
+        asyncio.run(localbot.edit(903, 2, "b", quiet=True))
+        assert calls == ["editMessageText"], calls
+    finally:
+        localbot.call, config.BOT_SEND_GAP, config.BOT_CHAT_EDIT_GAP = saved
+        localbot._hold.clear(); localbot._last_quiet.clear()
+
+
+@check("קבצים לשליחה מונחים כל אחד בתיקייה משלו — עבודות במקביל לא מוחקות זו לזו")
+def _outbox_unique():
+    # [OUTBOX_UNIQUE]
+    from zovexsub import localbot
+    tmp = Path(tempfile.mkdtemp())
+    saved = (config.BOT_API_DATA, config.BOT_API_INSIDE)
+    config.BOT_API_DATA, config.BOT_API_INSIDE = str(tmp / "data"), "/var/lib/x"
+    try:
+        a, b = tmp / "a" / "full.jpg", tmp / "b" / "full.jpg"
+        for f in (a, b):
+            f.parent.mkdir(parents=True); f.write_bytes(b"x")
+        ua, ub = localbot._to_container(a), localbot._to_container(b)
+        assert ua != ub and ua.endswith("/full.jpg") and ub.endswith("/full.jpg")
+        localbot.clear_outbox(a)
+        left = list((tmp / "data" / "outbox").rglob("full.jpg"))
+        assert len(left) == 1 and ub.endswith("/".join(left[0].parts[-2:])), left
+        localbot.clear_outbox(b)
+        assert not list((tmp / "data" / "outbox").rglob("*.jpg"))
+    finally:
+        config.BOT_API_DATA, config.BOT_API_INSIDE = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 @check("כפתור עצור שורד כל עדכון התקדמות, ונעצר גם מהודעה שאינה בתפריט")
 def _stop_button_survives():
     import asyncio
@@ -3476,7 +3542,7 @@ def _stop_button_survives():
     # נמחק שניות אחרי שהופיע, וזה מה שנראה כמו "פג תוקף"
     sent: list = []
 
-    async def fake_edit(chat_id, message_id, text, *, buttons=""):
+    async def fake_edit(chat_id, message_id, text, *, buttons="", quiet=False):
         sent.append(buttons)
         return {}
 

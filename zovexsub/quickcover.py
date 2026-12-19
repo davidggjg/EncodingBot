@@ -86,7 +86,11 @@ async def _by_id(chat_id, item: dict, photo_id: str, photo_path: Path | None) ->
                         else photo_id)}
     if item.get("caption"):
         fields["caption"] = item["caption"]
-    await localbot.call("sendVideo", read=120.0, **fields)
+    try:
+        await localbot.call("sendVideo", read=120.0, **fields)
+    finally:
+        if photo_path:
+            localbot.clear_outbox(photo_path)
 
 
 async def _from_disk(chat_id, item: dict, photo: Path, work: Path) -> None:

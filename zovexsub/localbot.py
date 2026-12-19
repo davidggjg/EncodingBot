@@ -11,10 +11,15 @@
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import os
+import re
 import shutil
+import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -35,6 +40,58 @@ def _url(method: str) -> str:
     return f"{config.BOT_API_URL.rstrip('/')}/bot{config.BOT_TOKEN}/{method}"
 
 
+class FloodWait(RuntimeError):
+    """טלגרם חסמה שליחה לצ'אט ל-seconds שניות (429)."""
+
+    def __init__(self, text: str, seconds: float):
+        super().__init__(text)
+        self.seconds = seconds
+
+
+# [FLOOD] ויסות שליחה לכל צ'אט. הבאג: סדרה שלמה בתור, כל פרק עם מסך
+# התקדמות משלו, וכל מסך נערך כל כמה שניות — יחד זה עבר את התקרה של
+# טלגרם, והיא חסמה את הצ'אט לעשר דקות ("retry after 646"). כל הודעה
+# שנשלחה בזמן החסימה זרקה שגיאה, וכל העבודות שהתחילו אז נפלו.
+# עכשיו: מרווח מינימלי בין הודעות לאותו צ'אט, עדכוני התקדמות משותפים
+# לכל המסכים בצ'אט ומדולגים כשמוקדם מדי, ובחסימה — ממתינים ולא נופלים
+_hold: dict[str, float] = {}
+_last: dict[str, float] = {}
+_last_quiet: dict[str, float] = {}
+_locks: dict[str, asyncio.Lock] = {}
+# בלולאת העדכונים אין להמתין דקות ארוכות — היא משרתת את כל המשתמשים
+PUMP: contextvars.ContextVar[bool] = contextvars.ContextVar("pump", default=False)
+
+
+def _hold_from(fields: dict, seconds: float) -> None:
+    chat = str(fields.get("chat_id", "*"))
+    _hold[chat] = max(_hold.get(chat, 0.0), time.monotonic() + seconds)
+    log.warning("טלגרם חסמה שליחה לצ'אט %s ל-%.0f שניות", chat, seconds)
+
+
+async def _pace(chat_id, quiet: bool) -> bool:
+    """ממתין לתורו של הצ'אט. False = לדלג (עדכון התקדמות כשאין מקום)."""
+    chat = str(chat_id)
+    now = time.monotonic()
+    held = _hold.get(chat, 0.0) - now
+    if held > 0:
+        if quiet:
+            return False
+        if PUMP.get() and held > 20:
+            raise FloodWait(f"הצ'אט חסום עוד {held:.0f} שניות", held)
+        await asyncio.sleep(held)
+    if quiet:
+        if time.monotonic() - _last_quiet.get(chat, 0.0) < config.BOT_CHAT_EDIT_GAP:
+            return False
+        _last_quiet[chat] = time.monotonic()
+    lock = _locks.setdefault(chat, asyncio.Lock())
+    async with lock:
+        wait = _last.get(chat, 0.0) + config.BOT_SEND_GAP - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last[chat] = time.monotonic()
+    return True
+
+
 async def call(method: str, read: float = 600.0, **fields):
     """קריאה אחת לשרת המקומי. מחזירה את ה-result או זורקת.
 
@@ -46,7 +103,15 @@ async def call(method: str, read: float = 600.0, **fields):
         reply = await web.post(_url(method), data=fields)
     body = reply.json()
     if not body.get("ok"):
-        raise RuntimeError(f"{method}: {body.get('description', reply.text[:200])}")
+        text = f"{method}: {body.get('description', reply.text[:200])}"
+        if body.get("error_code") == 429 or "too many requests" in text.lower():
+            seconds = float((body.get("parameters") or {}).get("retry_after") or 0)
+            if not seconds:
+                found = re.search(r"retry after (\d+)", text)
+                seconds = float(found.group(1)) if found else 30.0
+            _hold_from(fields, seconds)
+            raise FloodWait(text, seconds)
+        raise RuntimeError(text)
     # "or {}" הפך רשימה ריקה למילון, כלומר getUpdates בלי עדכונים החזיר
     # טיפוס אחר מ-getUpdates עם עדכונים. כאן נשמר הטיפוס כמו שהוא
     result = body.get("result")
@@ -120,11 +185,11 @@ async def send_video(chat_id, path: Path, *, caption: str = "",
             fields.pop("cover")
             return await call("sendVideo", **fields)
     finally:
-        clear_outbox(path.name)
+        clear_outbox(path)
         if thumb:
-            clear_outbox(thumb.name)
+            clear_outbox(thumb)
         if cover:
-            clear_outbox(cover.name)
+            clear_outbox(cover)
 
 
 async def find_chat() -> list[dict]:
@@ -179,7 +244,7 @@ async def say(chat_id, text: str, *, buttons: str = "",
     if reply_to:
         fields["reply_to_message_id"] = str(reply_to)
     try:
-        return await call("sendMessage", **fields)
+        return await _send_paced(chat_id, "sendMessage", fields)
     except RuntimeError as exc:
         # רשת ביטחון: הודעה שלא נשלחה בגלל תגית לא חוקית תישלח בלי
         # עיצוב. הודעת שגיאה שנעלמת גרועה בהרבה מהודעה בלי הדגשה
@@ -187,17 +252,35 @@ async def say(chat_id, text: str, *, buttons: str = "",
             raise
         log.warning("הודעה נדחתה בגלל עיצוב (%s) — נשלחת כטקסט רגיל", exc)
         fields.pop("parse_mode")
-        return await call("sendMessage", **fields)
+        return await _send_paced(chat_id, "sendMessage", fields)
+
+
+async def _send_paced(chat_id, method: str, fields: dict,
+                      quiet: bool = False) -> dict:
+    """שליחה בתור של הצ'אט. בחסימה ממתינים וחוזרים — עבודה לא נופלת
+    בגלל הודעת סטטוס. עדכון התקדמות (quiet) פשוט מדלג"""
+    for _ in range(4):
+        if not await _pace(chat_id, quiet):
+            return {}
+        try:
+            return await call(method, **fields)
+        except FloodWait:
+            if quiet:
+                return {}
+            continue
+    return await call(method, **fields)
 
 
 async def edit(chat_id, message_id: int, text: str,
-               *, buttons: str = "") -> dict:
-    """עורך הודעה קיימת. כך שאלה הופכת לשאלה הבאה בלי להציף את הצ'אט."""
+               *, buttons: str = "", quiet: bool = False) -> dict:
+    """עורך הודעה קיימת. כך שאלה הופכת לשאלה הבאה בלי להציף את הצ'אט.
+
+    quiet: עדכון התקדמות שאפשר לדלג עליו כשהצ'אט עמוס"""
     fields = {"chat_id": str(chat_id), "message_id": str(message_id),
               "text": text, "parse_mode": "HTML"}
     fields["reply_markup"] = buttons or json.dumps({"inline_keyboard": []})
     try:
-        return await call("editMessageText", **fields)
+        return await _send_paced(chat_id, "editMessageText", fields, quiet)
     except RuntimeError as exc:
         # טלגרם דוחה עריכה לטקסט זהה. זה לא כשל אמיתי
         if "not modified" in str(exc).lower():
@@ -205,7 +288,7 @@ async def edit(chat_id, message_id: int, text: str,
         if "parse entities" in str(exc).lower():
             log.warning("עריכה נדחתה בגלל עיצוב (%s) — ללא עיצוב", exc)
             fields.pop("parse_mode")
-            return await call("editMessageText", **fields)
+            return await _send_paced(chat_id, "editMessageText", fields, quiet)
         raise
 
 
@@ -292,28 +375,35 @@ def _to_container(path: Path) -> str:
     """
     if not config.BOT_API_DATA:
         return path.resolve().as_uri()
-    outbox = Path(config.BOT_API_DATA) / "outbox"
+    # [OUTBOX_UNIQUE] תיקייה נפרדת לכל הנחה. קודם כולם הונחו באותה תיקייה
+    # בשמם — ועבודות במקביל עם תמונה בשם full.jpg מחקו זו לזו את הקובץ
+    # ("can't be opened for reading"). השם עצמו נשמר: הוא שם הקובץ בטלגרם
+    box = uuid.uuid4().hex[:10]
+    outbox = Path(config.BOT_API_DATA) / "outbox" / box
     outbox.mkdir(parents=True, exist_ok=True)
     staged = outbox / path.name
-    if staged.exists():
-        staged.unlink()
     try:
         os.link(path, staged)
     except OSError:
         shutil.copy2(path, staged)
+    _staged.setdefault(str(path), []).append(staged)
     inside = config.BOT_API_INSIDE.rstrip("/")
-    return f"file://{inside}/outbox/{staged.name}"
+    return f"file://{inside}/outbox/{box}/{staged.name}"
 
 
-def clear_outbox(name: str) -> None:
-    """מסיר את הקישור שהונח לשליחה."""
+_staged: dict[str, list[Path]] = {}
+
+
+def clear_outbox(path) -> None:
+    """מסיר את מה שהונח לשליחה של הקובץ הזה (Path), ואת התיקייה שלו."""
     if not config.BOT_API_DATA:
         return
-    staged = Path(config.BOT_API_DATA) / "outbox" / name
-    try:
-        staged.unlink(missing_ok=True)
-    except OSError as exc:
-        log.debug("ניקוי outbox נכשל: %s", exc)
+    for staged in _staged.pop(str(path), []):
+        try:
+            staged.unlink(missing_ok=True)
+            staged.parent.rmdir()
+        except OSError as exc:
+            log.debug("ניקוי outbox נכשל: %s", exc)
 
 
 # סיומות וטיפוסי MIME של קובצי כתוביות
