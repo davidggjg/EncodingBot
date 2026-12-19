@@ -356,9 +356,11 @@ def _menu(index: int, choice: "Choice") -> tuple[str, str]:
     return text, localbot.keyboard(marked + [[("❌ ביטול", "cancel")]])
 
 
-async def offer(chat_id, on_done) -> None:
-    """שולח את שאלת הצריבה עם כפתורים."""
-    sent = await localbot.say(chat_id, ASK,
+async def offer(chat_id, on_done, title: str = "") -> None:
+    """שולח את שאלת הצריבה עם כפתורים. title — שם הקובץ, כדי שכשיש כמה
+    סרטים במקביל יהיה ברור לאיזה מהם התפריט שייך [ONE_MESSAGE]"""
+    head = f"📁 <b>{localbot.escape(title[:80])}</b>\n" if title else ""
+    sent = await localbot.say(chat_id, head + ASK,
                               buttons=localbot.keyboard(ASK_KEYS))
     message_id = sent.get("message_id")
     if not message_id:

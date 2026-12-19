@@ -3531,6 +3531,49 @@ def _outbox_unique():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@check("הודעה אחת לכל עבודה: שלב חדש עורך או מעביר לתחתית, עם שם הקובץ — לא עוד הודעות")
+def _one_message_per_job():
+    # [ONE_MESSAGE]
+    import asyncio
+    import time as _t
+    from zovexsub import botjob, localbot
+    log_ = []
+
+    async def say(chat_id, text, *, buttons="", **kw):
+        log_.append(("say", text)); return {"message_id": 10 + len(log_)}
+
+    async def edit(chat_id, message_id, text, *, buttons="", quiet=False):
+        log_.append(("edit", message_id, text)); return {}
+
+    async def call(method, read=600.0, **fields):
+        log_.append((method, fields.get("message_id"))); return {}
+    saved = (localbot.say, localbot.edit, localbot.call)
+    localbot.say, localbot.edit, localbot.call = say, edit, call
+    work = Path("/tmp/zovexsub-test/onemsg")
+    try:
+        botjob._names[str(work)] = "Kurulus.Osman.S07E12"
+        screen = botjob.Screen(77, 5, work=work)
+        screen.born = _t.monotonic()
+        botjob._screens[str(work)] = screen
+        # הודעה טרייה: עריכה במקום, עם שם הפרק
+        got = asyncio.run(botjob._job_screen(77, work, "⏳ בתור"))
+        assert got is screen and log_[-1][0] == "edit", log_
+        assert "Kurulus.Osman.S07E12" in log_[-1][2] and "⏳ בתור" in log_[-1][2]
+        # הודעה ישנה (נקברה בצ'אט): נשלחת חדשה, והישנה נמחקת
+        screen.born -= botjob.MOVE_AFTER + 1
+        log_.clear()
+        got = asyncio.run(botjob._job_screen(77, work, "🔥 צורב…"))
+        assert [e[0] for e in log_] == ["say", "deleteMessage"], log_
+        assert log_[1][1] == "5" and got.message_id == 11, (log_, got.message_id)
+        assert "Kurulus.Osman.S07E12" in log_[0][1]
+        # בסוף העבודה הכול נשכח
+        botjob._forget_job(work)
+        assert str(work) not in botjob._screens and str(work) not in botjob._names
+    finally:
+        localbot.say, localbot.edit, localbot.call = saved
+        botjob._forget_job(work)
+
+
 @check("כפתור עצור שורד כל עדכון התקדמות, ונעצר גם מהודעה שאינה בתפריט")
 def _stop_button_survives():
     import asyncio
@@ -6589,7 +6632,8 @@ def _():
                 pic.write_bytes(b"x")
                 botjob._cover[7] = pic             # התמונה של הסרט הזה
                 jobs.append(asyncio.create_task(botjob._burn(
-                    7, d / f"movie{n}.mkv", d / "s.srt", d, SimpleNamespace())))
+                    7, d / f"movie{n}.mkv", d / "s.srt", d / f"w{n}",
+                    SimpleNamespace())))
                 await asyncio.sleep(0)             # הנעילה קורית מיד
             await asyncio.gather(*jobs)
         asyncio.run(scenario())

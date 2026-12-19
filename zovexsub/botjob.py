@@ -50,9 +50,14 @@ def _brings_own(choice) -> bool:
 class Screen:
     """הודעה אחת שמתעדכנת, עם ויסות כדי לא להציף את טלגרם."""
 
-    def __init__(self, chat_id, message_id: int, buttons: str = ""):
+    def __init__(self, chat_id, message_id: int, buttons: str = "",
+                 work: Path | None = None):
         self.chat_id = chat_id
         self.message_id = message_id
+        # [ONE_MESSAGE] תיקיית העבודה, כדי שכל עדכון יישא את שם הקובץ:
+        # כשרצות כמה עבודות במקביל אחרת אי אפשר לדעת איזו הודעה של מי
+        self.work = work
+        self.tag = ""
         self.last = 0.0
         self.shown = ""
         # הכפתורים נשלחים מחדש בכל עריכה, ולא פעם אחת. ‏localbot.edit
@@ -62,7 +67,7 @@ class Screen:
         self.buttons = buttons
 
     async def show(self, text: str, *, force: bool = False) -> None:
-        text = _banner(self.chat_id) + text
+        text = _banner(self.chat_id) + _head(self.work, self.tag) + text
         now = time.monotonic()
         if not force and (now - self.last < config.BOT_EDIT_EVERY
                           or text == self.shown):
@@ -171,6 +176,59 @@ def _banner(chat_id) -> str:
             return "👉 <b>עכשיו: שלח לי את קובץ הכתוביות</b>\n\n"
         return "⏳ אבקש את קובץ הכתוביות ברגע שההורדה תסתיים\n\n"
     return ""
+
+
+def _head(work, tag: str = "") -> str:
+    """[ONE_MESSAGE] שורת השם בראש הודעת העבודה: איזה סרט/פרק זה."""
+    name = _names.get(str(work), "") if work is not None else ""
+    if not name:
+        return f"{tag}\n" if tag else ""
+    line = f"📁 <b>{localbot.escape(name[:80])}</b>"
+    return f"{line} · {tag}\n" if tag else line + "\n"
+
+
+# [ONE_MESSAGE] הודעת המצב של כל עבודה, לפי תיקיית העבודה. קודם כל שלב
+# שלח הודעה חדשה ("קורא", "בתור", "נתיב מהיר", "צורב", "מתרגם") והקודמת
+# נשארה קפואה באמצע הצ'אט — עם כמה עבודות במקביל זה נראה "מבולגן רצח".
+# עכשיו לכל עבודה יש הודעה אחת חיה: שלב חדש מעביר אותה לתחתית הצ'אט
+# (שולח חדשה ומוחק את הקודמת), ושאר העדכונים עורכים אותה במקום
+_screens: dict[str, "Screen"] = {}
+MOVE_AFTER = 60.0
+
+
+async def _job_screen(chat_id, work: Path, text: str, *,
+                      buttons: str = "", tag: str | None = None) -> "Screen":
+    key = str(work)
+    screen = _screens.get(key)
+    if screen is None:
+        screen = Screen(chat_id, 0, buttons=buttons, work=work)
+        _screens[key] = screen
+    screen.buttons = buttons
+    if tag is not None:
+        screen.tag = tag
+    fresh = time.monotonic() - getattr(screen, "born", 0.0) < MOVE_AFTER
+    if screen.message_id and fresh:
+        # ההודעה עוד בתחתית — עורכים במקום, בלי לשלוח עוד אחת
+        await screen.show(text, force=True)
+        return screen
+    old = screen.message_id
+    body = _banner(chat_id) + _head(work, screen.tag) + text
+    note = await localbot.say(chat_id, body, buttons=buttons)
+    screen.message_id = note.get("message_id", 0)
+    screen.shown, screen.last = body, time.monotonic()
+    screen.born = time.monotonic()
+    if old and old != screen.message_id:
+        try:
+            await localbot.call("deleteMessage", read=30.0,
+                                chat_id=str(chat_id), message_id=str(old))
+        except Exception as exc:  # noqa: BLE001 — הודעה ישנה היא לא תקלה
+            log.debug("מחיקת הודעת המצב הקודמת נכשלה: %s", exc)
+    return screen
+
+
+def _forget_job(work: Path) -> None:
+    for table in (_names, _credit_at, _screens):
+        table.pop(str(work), None)
 
 
 def _folder_size(folder: str) -> int:
@@ -566,7 +624,9 @@ async def run(choice) -> None:
     credits.pin(_credit_at[str(work)])
     note = await localbot.say(chat_id, "📥 קורא את הסרטון…")
     screen = Screen(chat_id, note.get("message_id", 0),
-                    buttons=botmenu.stop_keys(chat_id))
+                    buttons=botmenu.stop_keys(chat_id), work=work)
+    screen.born = time.monotonic()
+    _screens[str(work)] = screen
     claim(chat_id)
     _prelock.setdefault(int(chat_id), set()).add(id(choice))
     # [AUTO_COVER] תמונה שנשלחה לפני הסרטון — היא התצוגה המקדימה, ואין
@@ -620,6 +680,7 @@ async def run(choice) -> None:
             _given.pop(int(chat_id), None)
             _translating.discard(int(chat_id))
             _track.pop(int(chat_id), None)
+            _forget_job(work)
             pipeline.cleanup(work)
             return
 
@@ -725,12 +786,14 @@ async def run(choice) -> None:
         # לביטול להמשיך — תהליך שמתעלם מביטול הוא תהליך שלא נעצר
         log.warning("העבודה בוטלה על ידי המשתמש")
         _forget_inputs(int(chat_id))
+        _forget_job(work)
         pipeline.cleanup(work)
         raise
     except Exception as exc:  # noqa: BLE001 — מדווחים ולא מפילים את הבוט
         log.exception("עבודת הבוט נכשלה")
         await screen.show(f"❌ {exc}", force=True)
         _forget_inputs(int(chat_id))
+        _forget_job(work)
         pipeline.cleanup(work)
     finally:
         _unlock(int(chat_id), id(choice))
@@ -1275,11 +1338,10 @@ async def _after_subtitle(chat_id, source: Path, srt_path: Path,
         return
 
     _translating.discard(int(chat_id))
-    note = await localbot.say(
-        chat_id, "🌐 מתרגם את הכתוביות שלך לעברית…\n"
-                 "<i>התזמונים שלך יישמרו בדיוק כפי שהם.</i>")
-    screen = Screen(chat_id, note.get("message_id", 0),
-                    buttons=botmenu.stop_keys(chat_id))
+    screen = await _job_screen(
+        chat_id, work, "🌐 מתרגם את הכתוביות שלך לעברית…\n"
+                       "<i>התזמונים שלך יישמרו בדיוק כפי שהם.</i>",
+        buttons=botmenu.stop_keys(chat_id))
 
     async def say(text: str) -> None:
         await screen.show(text, force=True)
@@ -1361,6 +1423,7 @@ async def _offer_burn(chat_id, source: Path, srt_path: Path, work: Path,
                       track: int = 0) -> None:
     async def chosen(choice) -> None:
         if choice.cancelled:
+            _forget_job(work)
             pipeline.cleanup(work)
             return
         # הרצועה נבחרה לפני התמלול, והבחירה הזאת חייבת להגיע גם
@@ -1368,7 +1431,7 @@ async def _offer_burn(chat_id, source: Path, srt_path: Path, work: Path,
         choice.track = track
         await _burn(chat_id, source, srt_path, work, choice)
 
-    await botmenu.offer(chat_id, chosen)
+    await botmenu.offer(chat_id, chosen, title=_names.get(str(work), ""))
 
 
 # תור צריבה: כמה סרטים נשלחים אחד אחרי השני (עד BOT_QUEUE_MAX), כל אחד
@@ -1432,21 +1495,23 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
     gate = _lane_gate(choice)
     fast = _fast_lane(choice)
     if fast and _burn_gate().locked() and not gate.locked():
-        await localbot.say(
-            chat_id, "⚡ <b>נתיב מהיר</b> · צריבה אחרת רצה, אבל H.264 "
-                     "לא מחכה — נכנס לצידה על כמה ליבות.")
+        # [ONE_MESSAGE] תגית בשורת השם, ולא הודעה נפרדת
+        if str(work) in _screens:
+            _screens[str(work)].tag = "⚡ נתיב מהיר"
     if gate.locked():
         _burns_waiting += 1
         claim(chat_id)
         try:
-            await localbot.say(
-                chat_id, f"⏳ <b>בתור לצריבה</b> · מקום {_burns_waiting}\n"
-                         "יתחיל לבד כשהצריבה שלפניו תסתיים — אפשר לשלוח "
-                         "את הסרט הבא.")
+            await _job_screen(
+                chat_id, work,
+                f"⏳ <b>בתור לצריבה</b> · מקום {_burns_waiting}\n"
+                "יתחיל לבד כשהצריבה שלפניו תסתיים — אפשר לשלוח "
+                "את הסרט הבא.", buttons=botmenu.stop_keys(chat_id))
             await gate.acquire()
         except asyncio.CancelledError:
             if poster is not None:
                 shutil.rmtree(poster.parent, ignore_errors=True)
+            _forget_job(work)
             pipeline.cleanup(work)
             raise
         finally:
@@ -1470,9 +1535,8 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
 async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
                     choice, chosen_poster: Path | None = None,
                     chosen_full: Path | None = None) -> None:
-    note = await localbot.say(chat_id, "🔥 צורב…")
-    screen = Screen(chat_id, note.get("message_id", 0),
-                    buttons=botmenu.stop_keys(chat_id))
+    screen = await _job_screen(chat_id, work, "🔥 צורב…",
+                               buttons=botmenu.stop_keys(chat_id))
     # הצריבה וההעלאה הן השלבים הארוכים, ובהם כפתור עצור נחוץ יותר
     # מכל. הן רצות מנותקות מהתפריט, ולכן יש להן משימה משלהן לבטל
     claim(chat_id)
@@ -1599,12 +1663,15 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
             if pulse is not None:
                 pulse.cancel()
         await _sharpen_cover(chat_id, full_cover)
-        await screen.show("✅ הסתיים", force=True)
+        # [ONE_MESSAGE] בלי כפתור "עצור" על עבודה שהסתיימה
+        screen.buttons = ""
+        await screen.show("✅ הסתיים — הסרטון נשלח למטה", force=True)
     except asyncio.CancelledError:
         log.warning("הצריבה בוטלה על ידי המשתמש")
         raise
     except Exception as exc:  # noqa: BLE001
         log.exception("הצריבה בבוט נכשלה")
+        screen.buttons = ""
         await screen.show(f"❌ {exc}", force=True)
     finally:
         release(chat_id)
@@ -1614,8 +1681,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
             shutil.rmtree(chosen_poster.parent, ignore_errors=True)
         if not _live(int(chat_id)):
             _cover_wait.discard(int(chat_id))
-        _names.pop(str(work), None)
-        _credit_at.pop(str(work), None)
+        _forget_job(work)
         pipeline.cleanup(work)
 
 
@@ -1705,7 +1771,7 @@ async def _deliver_raw(chat_id, source: Path, work: Path, screen,
     # תמונה שהמשתמש שלח תוך כדי ההורדה גוברת על פריים מהסרטון, ונשלחת
     # גם כעטיפה במלוא הרזולוציה — כמו בסרטון צרוב
     caption = _with_name(caption, work)
-    _names.pop(str(work), None)
+    _forget_job(work)
     _cover_wait.discard(int(chat_id))
     poster = _cover.pop(int(chat_id), None)
     full_cover = _cover_full.pop(int(chat_id), None)
