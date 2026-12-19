@@ -1105,6 +1105,22 @@ async def take_subtitle(chat_id, file_id: str, name: str) -> None:
         await localbot.say(chat_id,
                            "לא הצלחתי לקרוא את קובץ הכתוביות.\n" + localbot.code(why))
         return
+    # [BIG_SUB_GUARD] רשת ביטחון אחרונה: קובץ ענק אינו כתוביות. לא
+    # מפענחים אותו בכלל — פענוח שלו תקע את כל הבוט
+    from . import multisub
+    try:
+        weight = found.stat().st_size
+    except OSError:
+        weight = 0
+    if weight > localbot.SUBTITLE_MAX_BYTES and not multisub.is_zip(found):
+        log.warning("קובץ של %.0fMB נשלח ככתוביות (%s) — נדחה",
+                    weight / 1048576, name)
+        await localbot.say(
+            chat_id, f"✋ <b>{localbot.escape(name or 'הקובץ')}</b> שוקל "
+                     f"{weight / 1048576:.0f}MB — זה לא קובץ כתוביות (סרטון?).\n"
+                     "הסרט הקודם עדיין מחכה לקובץ ה-SRT שלו. שלח את "
+                     "הכתוביות, ואת הפרק הבא אחרי זה.")
+        return
 
     source = _waiting[chat]
     if source is None:

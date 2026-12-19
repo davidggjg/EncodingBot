@@ -457,6 +457,34 @@ def looks_like_bundle(message: dict) -> bool:
     return mime in ("application/zip", "application/x-zip-compressed")
 
 
+# [BIG_SUB_GUARD] קובץ כתוביות אמיתי של סרט שלם שוקל עשרות עד מאות KB.
+# מסמך גדול מזה הוא סרטון (פרק של סדרה נשלח כמסמך MKV), לא כתוביות
+SUBTITLE_MAX_BYTES = 20 * 1024 * 1024
+_VIDEO_NAMES = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts",
+                ".m2ts", ".wmv", ".flv", ".mpg", ".mpeg")
+
+
+def looks_like_video(message: dict) -> bool:
+    """האם המסמך הוא בעצם סרטון: לפי שם, MIME או גודל.
+
+    נמדד אצל המשתמש: פרק ששלח כמסמך בזמן שפרק קודם חיכה לכתוביות נתפס
+    כ"קובץ הכתוביות" שלו. 900MB של וידאו פוענחו כטקסט, והבוט נתקע
+    לגמרי — לא ענה אפילו ל-/start"""
+    if message.get("video"):
+        return True
+    item = message.get("document")
+    if not item:
+        return False
+    name = (item.get("file_name") or "").lower()
+    if name.endswith(SUBTITLE_SUFFIXES):
+        return False
+    mime = (item.get("mime_type") or "").lower()
+    if name.endswith(_VIDEO_NAMES) or mime.startswith("video/"):
+        return True
+    return (int(item.get("file_size", 0) or 0) > SUBTITLE_MAX_BYTES
+            and not looks_like_bundle(message))
+
+
 def looks_like_subtitle(message: dict) -> bool:
     """האם ההודעה נושאת קובץ כתוביות.
 

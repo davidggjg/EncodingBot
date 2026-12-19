@@ -1360,7 +1360,8 @@ async def _incoming(message: dict) -> None:
         return
     # עבודה שממתינה לכתוביות גוברת על כל זיהוי: אם המשתמש ביקש לצרוב
     # קובץ משלו ושלח מסמך, זה הקובץ — גם כשהשם חסר או מטעה
-    expected = bool(on_waiting and on_waiting(chat) and message.get("document"))
+    expected = bool(on_waiting and on_waiting(chat) and message.get("document")
+                    and not localbot.looks_like_video(message))
     # כתוביות אולפן שנשלחו בלי וידאו, כדי שהבוט יתאמן עליהן. רק
     # המנהל, וכמובן רק כשאין עבודה שממתינה דווקא לקובץ הזה: שם
     # הכתוביות הן לצריבה ולא ללימוד

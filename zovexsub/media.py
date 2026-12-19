@@ -1518,6 +1518,11 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             credit = credit_file(work, top_bar)
     card.write_text(json.dumps(plan), encoding="utf-8")
 
+    # [BIG_SUB_GUARD] הכתוביות נקראות פעם אחת, ומחוץ ללולאת האירועים.
+    # קודם כל קטע קרא ופענח את כל הקובץ מחדש בתוך הלולאה, וקובץ גדול
+    # הקפיא את הבוט כולו — הוא לא ענה לשום הודעה
+    all_cues = await asyncio.to_thread(
+        lambda: srt_tools.parse(srt_tools.read_subtitle(marked)))
     done = [0.0] * segments
     # מונה הקטעים הגמורים, ברשימה כדי שהסגור יוכל לעדכן אותו
     finished = [0]
@@ -1543,7 +1548,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         # כלומר כ-15 אלפיות לכל קטע, וסרט של שעתיים נחתך ל-56 קטעים
         piece_frames = (frames - per_segment * (segments - 1)
                         if index == segments - 1 else per_segment)
-        piece_srt = srt_tools.slice_file(marked, begin, begin + length,
+        piece_srt = srt_tools.slice_cues(all_cues, begin, begin + length,
                                          work / f"seg{index:02d}.srt")
         # הקרדיט מופיע רק בפתיחת הסרט, כלומר רק בקטע הראשון
         filters = _video_filters(piece_srt, credit if index == 0 else None, style)

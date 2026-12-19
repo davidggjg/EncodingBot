@@ -881,8 +881,14 @@ def _seconds(stamp: str) -> float:
 
 def slice_file(source: Path, start: float, end: float, dst: Path) -> Path:
     """עותק של הכתוביות לקטע אחד, מוזז כך שהקטע מתחיל בזמן אפס."""
+    return slice_cues(parse(read_subtitle(source)), start, end, dst)
+
+
+def slice_cues(cues: list[Cue], start: float, end: float, dst: Path) -> Path:
+    """כמו slice_file, מכתוביות שכבר נקראו. הצריבה המקבילית קוראת את
+    הקובץ פעם אחת ולא פעם לכל קטע [BIG_SUB_GUARD]"""
     kept: list[Cue] = []
-    for cue in parse(read_subtitle(source)):
+    for cue in cues:
         if cue.end <= start or cue.start >= end:
             continue
         kept.append(Cue(

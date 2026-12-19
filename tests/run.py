@@ -3531,6 +3531,60 @@ def _outbox_unique():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@check("פרק MKV שנשלח כמסמך בזמן שסרט מחכה לכתוביות לא נתפס ככתוביות ולא מקפיא את הבוט")
+def _big_sub_guard():
+    # [BIG_SUB_GUARD]
+    import asyncio
+    import inspect
+    import tempfile
+    from zovexsub import botjob, localbot, media
+    from zovexsub import srt as S
+    mkv = {"document": {"file_name": "Chicago.P.D.S13E14.mkv",
+                        "mime_type": "video/x-matroska", "file_size": 928 << 20}}
+    nameless = {"document": {"file_name": "", "mime_type": "application/octet-stream",
+                             "file_size": 900 << 20}}
+    srt = {"document": {"file_name": "ep.srt", "mime_type": "", "file_size": 90_000}}
+    assert localbot.looks_like_video(mkv) and localbot.looks_like_video(nameless)
+    assert not localbot.looks_like_video(srt)
+    assert "looks_like_video" in inspect.getsource(botmenu_incoming())
+    # רשת ביטחון: קובץ ענק שהגיע בכל זאת נדחה בלי לפענח אותו
+    d = Path(tempfile.mkdtemp())
+    big = d / "x.bin"
+    with open(big, "wb") as f:
+        f.truncate(localbot.SUBTITLE_MAX_BYTES + 1)
+    said = []
+
+    async def locate(file_id):
+        return big, ""
+
+    async def say(chat, text, **k):
+        said.append(text); return {}
+    saved = (localbot.locate, localbot.say)
+    localbot.locate, localbot.say = locate, say
+    botjob._waiting[555] = None
+    try:
+        asyncio.run(botjob.take_subtitle(555, "f", "Chicago.P.D.S13E14.mkv"))
+        assert said and "לא קובץ כתוביות" in said[0], said
+        assert 555 not in botjob._given and botjob._waiting.get(555, 1) is None
+    finally:
+        localbot.locate, localbot.say = saved
+        botjob._waiting.pop(555, None)
+    # הצריבה המקבילית קוראת את הכתוביות פעם אחת, מחוץ ללולאה
+    src = inspect.getsource(media._burn_parallel)
+    assert "to_thread" in src and "slice_cues(all_cues" in src
+    one = d / "a.srt"
+    one.write_text("1\n00:00:01,000 --> 00:00:03,000\nשלום\n\n"
+                   "2\n00:02:01,000 --> 00:02:03,000\nעוד\n", encoding="utf-8")
+    a = S.slice_file(one, 120, 240, d / "p1.srt").read_text(encoding="utf-8")
+    b = S.slice_cues(S.parse(S.read_subtitle(one)), 120, 240, d / "p2.srt").read_text(encoding="utf-8")
+    assert a == b and "00:00:01,000" in a and "עוד" in a
+
+
+def botmenu_incoming():
+    from zovexsub import botmenu
+    return botmenu._incoming
+
+
 @check("הודעה אחת לכל עבודה: שלב חדש עורך או מעביר לתחתית, עם שם הקובץ — לא עוד הודעות")
 def _one_message_per_job():
     # [ONE_MESSAGE]
