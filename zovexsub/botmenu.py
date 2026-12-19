@@ -261,8 +261,10 @@ on_credit = None
 
 # כפתור עצור להודעת ההתקדמות. הוא יושב על הודעה שאינה חלק משיחת
 # התפריט, ולכן הוא מטופל לפני חיפוש ה-Choice
-def stop_keys(chat_id) -> str:
-    return localbot.keyboard([[("🛑 עצור", f"stop:{int(chat_id)}")]])
+def stop_keys(chat_id, job: str = "") -> str:
+    """[STOP_ONE] עם job — הכפתור עוצר רק את העבודה הזאת, לא את כל הצ'אט."""
+    data = f"stop:{int(chat_id)}:{job}" if job else f"stop:{int(chat_id)}"
+    return localbot.keyboard([[("🛑 עצור", data)]])
 on_waiting = None
 # on_cover כשהמשתמש שלח תמונה לתצוגה מקדימה, on_wanting_cover כדי
 # לדעת אם מחכים לאחת
@@ -539,7 +541,9 @@ async def _press(query: dict) -> None:
     # ולכן הוא היה נופל על ה-return שלמטה בלי לעשות דבר
     if data.startswith("stop:"):
         if on_stop:
-            _detach(on_stop(int(data.split(":", 1)[1] or 0)), "עצירת עבודה")
+            _, _, rest = data.partition(":")
+            chat_part, _, job = rest.partition(":")
+            _detach(on_stop(int(chat_part or 0), job), "עצירת עבודה")
         return
 
     # הזיכרון המובחר יושב על הודעה משל עצמו, שאינה רשומה ב-_open —

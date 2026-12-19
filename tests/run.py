@@ -3667,6 +3667,63 @@ def _stop_button_survives():
     assert "release(chat_id)" in inspect.getsource(botjob)
 
 
+@check("עצור עוצר רק את העבודה שעליה הוא יושב — שאר העבודות בצ'אט ממשיכות")
+def _stop_one_job():
+    # [STOP_ONE]
+    import asyncio
+    from zovexsub import botjob, botmenu, localbot
+    assert "stop:5:abcdef0123" in botmenu.stop_keys(5, "abcdef0123")
+    said, edits = [], []
+
+    async def say(chat, text, **k):
+        said.append(text); return {"message_id": 1}
+
+    async def edit(chat, mid, text, *, buttons="", quiet=False):
+        edits.append(text); return {}
+    saved = (localbot.say, localbot.edit)
+    localbot.say, localbot.edit = say, edit
+    root = config.WORK_DIR
+    jobs = ["aaaaaaaaa1", "bbbbbbbbb2", "ccccccccc3"]
+    try:
+        async def scenario():
+            stopped = []
+
+            async def job(name):
+                work = root / name
+                work.mkdir(parents=True, exist_ok=True)
+                botjob._screens[str(work)] = botjob.Screen(9, 1, work=work)
+                botjob.claim(9, work)
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    stopped.append(name)
+                    raise
+                finally:
+                    botjob.release(9)
+            tasks = [asyncio.create_task(job(n)) for n in jobs]
+            await asyncio.sleep(0.01)
+            await botjob.stop(9, "bbbbbbbbb2")
+            await asyncio.sleep(0.01)
+            alive = [t for t in tasks if not t.done()]
+            assert stopped == ["bbbbbbbbb2"], stopped
+            assert len(alive) == 2, alive
+            assert not (root / "bbbbbbbbb2").exists()
+            assert (root / "aaaaaaaaa1").exists() and (root / "ccccccccc3").exists()
+            assert any("נעצר" in e for e in edits), edits
+            # מזהה לא תקין לא נוגע בדיסק ולא עוצר כלום
+            await botjob.stop(9, "..")
+            assert all(not t.done() for t in alive)
+            for t in alive:
+                t.cancel()
+            await asyncio.gather(*alive, return_exceptions=True)
+        asyncio.run(scenario())
+    finally:
+        localbot.say, localbot.edit = saved
+        for n in jobs:
+            botjob._forget_job(root / n)
+            shutil.rmtree(root / n, ignore_errors=True)
+
+
 @check("הצריבה האיכותית היא CRF טהור בלי תקרת ביטרייט")
 def _quality_profile_uncapped():
     import inspect

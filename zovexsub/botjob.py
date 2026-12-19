@@ -17,6 +17,7 @@ import re
 import shutil
 import time
 import uuid
+import weakref
 import zipfile
 from pathlib import Path
 
@@ -119,11 +120,24 @@ def _publish() -> None:
         log.debug("רישום העבודות הפעילות נכשל: %s", exc)
 
 
-def claim(chat_id) -> None:
+# [STOP_ONE] משימה → העבודה שהיא שייכת לה (שם תיקיית העבודה). עבודה אחת
+# עוברת בין כמה משימות (הורדה, תרגום, תור, צריבה), וכולן נושאות אותו שם
+_task_job: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# מי העבודה שמחכה עכשיו לקלט מהמשתמש (כתוביות/תמונה/שמע) בכל צ'אט
+_input_owner: dict[int, str] = {}
+
+
+def _job_id(work) -> str:
+    return Path(work).name if work else ""
+
+
+def claim(chat_id, work=None) -> None:
     """רושם את העבודה הנוכחית כאחת מעבודות הצ'אט."""
     task = asyncio.current_task()
     if task is not None:
         _jobs.setdefault(int(chat_id), set()).add(task)
+        if work is not None:
+            _task_job[task] = _job_id(work)
         _publish()
 
 
@@ -138,8 +152,15 @@ def release(chat_id) -> None:
     _publish()
 
 
-async def stop(chat_id) -> None:
-    """מבטל את כל העבודות שרצות בצ'אט. נקרא מכפתור עצור."""
+async def stop(chat_id, job: str = "") -> None:
+    """מבטל עבודה. עם job — רק אותה; בלי — את כל העבודות בצ'אט.
+
+    [STOP_ONE] קודם לכל הודעת התקדמות היה כפתור עצור, וכל אחד מהם עצר
+    את כל העבודות בצ'אט: לחיצה על "עצור" בפרק אחד ביטלה גם את הצריבה
+    של הפרק השני ואת ההורדה של השלישי"""
+    if job:
+        await _stop_one(int(chat_id), job)
+        return
     tasks = _live(int(chat_id))
     _jobs.pop(int(chat_id), None)
     _publish()
@@ -152,6 +173,41 @@ async def stop(chat_id) -> None:
         task.cancel()
     await localbot.say(chat_id, "🛑 העבודה נעצרה." if len(tasks) == 1
                        else f"🛑 נעצרו {len(tasks)} עבודות.")
+
+
+async def _stop_one(chat: int, job: str) -> None:
+    # שם עבודה הוא תמיד 10 תווי hex (uuid). כל דבר אחר — לא נוגעים בדיסק
+    if not re.fullmatch(r"[0-9a-f]{10}", job or ""):
+        log.warning("כפתור עצור עם מזהה לא תקין: %r", (job or "")[:40])
+        return
+    work = config.WORK_DIR / job
+    screen = _screens.get(str(work))
+    tasks = {t for t in _live(chat) if _task_job.get(t) == job}
+    owned = _input_owner.get(chat) == str(work)
+    if not tasks and screen is None and not owned:
+        await localbot.say(chat, "העבודה הזאת כבר הסתיימה.")
+        return
+    log.warning("המשתמש עצר עבודה אחת (%s) בצ'אט %s — %d משימות",
+                job, chat, len(tasks))
+    if screen is not None:
+        screen.buttons = ""
+        await screen.show("🛑 <b>נעצר</b> — רק העבודה הזאת. השאר ממשיכות.",
+                          force=True)
+    for task in tasks:
+        _jobs.get(chat, set()).discard(task)
+        task.cancel()
+    _publish()
+    if owned:
+        _forget_inputs(chat)
+    if tasks:
+        # כל שלב מנקה אחרי עצמו כשהוא מבוטל, אבל לא כולם (תרגום, למשל).
+        # מחכים שיסיימו ומוודאים שלא נשאר כלום מהעבודה הזאת
+        await asyncio.wait(tasks, timeout=30)
+    # עבודה שלא רצה כרגע (מחכה לכתוביות או לבחירה בתפריט) אין לה משימה
+    # לבטל, ולכן גם היא מנוקה כאן
+    _forget_job(work)
+    if work.is_dir() and work.parent == config.WORK_DIR:
+        pipeline.cleanup(work)
 
 
 def _banner(chat_id) -> str:
@@ -624,10 +680,12 @@ async def run(choice) -> None:
     credits.pin(_credit_at[str(work)])
     note = await localbot.say(chat_id, "📥 קורא את הסרטון…")
     screen = Screen(chat_id, note.get("message_id", 0),
-                    buttons=botmenu.stop_keys(chat_id), work=work)
+                    buttons=botmenu.stop_keys(chat_id, _job_id(work)), work=work)
     screen.born = time.monotonic()
     _screens[str(work)] = screen
-    claim(chat_id)
+    claim(chat_id, work)
+    # רק עבודה אחת בצ'אט מחכה לקלט בכל רגע (ראו _pending_input למעלה)
+    _input_owner[int(chat_id)] = str(work)
     _prelock.setdefault(int(chat_id), set()).add(id(choice))
     # [AUTO_COVER] תמונה שנשלחה לפני הסרטון — היא התצוגה המקדימה, ואין
     # צורך לבקש תמונה שוב
@@ -785,14 +843,14 @@ async def run(choice) -> None:
         # כפתור עצור. מנקים את תיקיית העבודה ומודיעים, ואז נותנים
         # לביטול להמשיך — תהליך שמתעלם מביטול הוא תהליך שלא נעצר
         log.warning("העבודה בוטלה על ידי המשתמש")
-        _forget_inputs(int(chat_id))
+        _forget_inputs(int(chat_id), work)
         _forget_job(work)
         pipeline.cleanup(work)
         raise
     except Exception as exc:  # noqa: BLE001 — מדווחים ולא מפילים את הבוט
         log.exception("עבודת הבוט נכשלה")
         await screen.show(f"❌ {exc}", force=True)
-        _forget_inputs(int(chat_id))
+        _forget_inputs(int(chat_id), work)
         _forget_job(work)
         pipeline.cleanup(work)
     finally:
@@ -800,8 +858,15 @@ async def run(choice) -> None:
         release(chat_id)
 
 
-def _forget_inputs(chat: int) -> None:
-    """עבודה שנפלה לא משאירה את הצ'אט נעול בהמתנה לכתוביות או לתמונה."""
+def _forget_inputs(chat: int, work=None) -> None:
+    """עבודה שנפלה לא משאירה את הצ'אט נעול בהמתנה לכתוביות או לתמונה.
+
+    עם work — רק אם ההמתנה שייכת לעבודה הזאת [STOP_ONE]. אחרת עצירה של
+    פרק שבתמלול מחקה את ההמתנה לכתוביות של פרק אחר"""
+    owner = _input_owner.get(chat)
+    if work is not None and owner is not None and owner != str(work):
+        return
+    _input_owner.pop(chat, None)
     _waiting.pop(chat, None)
     _cover_need.discard(chat)
     _cover_wait.discard(chat)
@@ -1324,7 +1389,7 @@ async def _with_track(chat_id, source: Path, work: Path, screen,
         # הבחירה רצה במשימה חדשה, אחרי ש-run כבר יצא ושחרר את הצ'אט.
         # בלי רישום מחדש כפתור העצירה לא מצא אותה, והיא המשיכה לרוץ
         # ברקע גם אחרי "עצור" — ונערמה מתחת לעבודה הבאה שנשלחה
-        claim(chat_id)
+        claim(chat_id, work)
         try:
             await then(pick.track)
         except asyncio.CancelledError:
@@ -1354,10 +1419,13 @@ async def _after_subtitle(chat_id, source: Path, srt_path: Path,
         return
 
     _translating.discard(int(chat_id))
+    # [STOP_ONE] התרגום רץ במשימה של קובץ הכתוביות, שלא הייתה רשומה —
+    # כפתור העצירה שעל הודעת התרגום לא מצא אותה ולא עשה דבר
+    claim(chat_id, work)
     screen = await _job_screen(
         chat_id, work, "🌐 מתרגם את הכתוביות שלך לעברית…\n"
                        "<i>התזמונים שלך יישמרו בדיוק כפי שהם.</i>",
-        buttons=botmenu.stop_keys(chat_id))
+        buttons=botmenu.stop_keys(chat_id, _job_id(work)))
 
     async def say(text: str) -> None:
         await screen.show(text, force=True)
@@ -1380,6 +1448,7 @@ async def _after_subtitle(chat_id, source: Path, srt_path: Path,
                             document=localbot._to_container(hebrew_srt))
     finally:
         localbot.clear_outbox(hebrew_srt)
+    release(chat_id)
     await _offer_memory(chat_id, work, srt_path.name)
     await _offer_burn(chat_id, source, hebrew_srt, work, track)
 
@@ -1516,13 +1585,14 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
             _screens[str(work)].tag = "⚡ נתיב מהיר"
     if gate.locked():
         _burns_waiting += 1
-        claim(chat_id)
+        claim(chat_id, work)
         try:
             await _job_screen(
                 chat_id, work,
                 f"⏳ <b>בתור לצריבה</b> · מקום {_burns_waiting}\n"
                 "יתחיל לבד כשהצריבה שלפניו תסתיים — אפשר לשלוח "
-                "את הסרט הבא.", buttons=botmenu.stop_keys(chat_id))
+                "את הסרט הבא.",
+                buttons=botmenu.stop_keys(chat_id, _job_id(work)))
             await gate.acquire()
         except asyncio.CancelledError:
             if poster is not None:
@@ -1552,10 +1622,10 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
                     choice, chosen_poster: Path | None = None,
                     chosen_full: Path | None = None) -> None:
     screen = await _job_screen(chat_id, work, "🔥 צורב…",
-                               buttons=botmenu.stop_keys(chat_id))
+                               buttons=botmenu.stop_keys(chat_id, _job_id(work)))
     # הצריבה וההעלאה הן השלבים הארוכים, ובהם כפתור עצור נחוץ יותר
     # מכל. הן רצות מנותקות מהתפריט, ולכן יש להן משימה משלהן לבטל
-    claim(chat_id)
+    claim(chat_id, work)
     dst = work / f"{source.stem}.he.mp4"
     try:
         said_fallback = False
