@@ -1353,7 +1353,7 @@ def _senders_parallel():
     assert "senders.append(await one(key, where=media))" in body, \
         "חסר המסלול הסדרתי"
     # הראשון תמיד לבדו — הוא מייצא את ההרשאה
-    assert body.index("first = await one(key,") < body.index("count > 1")
+    assert body.index("first = (ready.pop() if ready") < body.index("count > 1")
     assert "ExportAuthorizationRequest" in body
 
     # פסק הזמן לבייט הראשון חייב להכיל הקמה סדרתית מלאה
@@ -1390,7 +1390,7 @@ def _download_revives():
     assert "while not pending.empty()" in body, \
         "הלולאה עדיין יוצאת כשהחיבורים מתים"
     assert "revivals" in body and "config.TG_REVIVALS" in body
-    assert "_open_senders(client, dc_id, fresh)" in body, \
+    assert "_open_senders(client, dc_id, fresh, media_ok=True)" in body, \
         "אין פתיחה מחדש של חיבורים"
     # והמספר חסום, אחרת הורדה אבודה תסתובב לנצח
     assert "revivals >= config.TG_REVIVALS" in body, "אין תקרה לסבבים"
@@ -2348,10 +2348,9 @@ def _media_dc():
         _use_ipv6 = False
 
     client = Client()
-    # כבוי כברירת מחדל: זו הייתה הנחה שלא מופיעה בתיעוד, ובשרת היא
-    # נמדדה כ"לא התחיל להוריד תוך 240 שניות" — אף בייט מ-16 חיבורים
-    assert config.TG_MEDIA_DC == 0, \
-        "כתובת הקבצים הודלקה בברירת המחדל אף שלא אומתה בפועל"
+    # [MEDIA_DC] דולק כברירת מחדל, עם בדיקה מהירה ונפילה לכתובת הרגילה
+    assert config.TG_MEDIA_DC == 1
+    fastio._media_bad.clear()
 
     saved = config.TG_MEDIA_DC
     try:
@@ -2362,6 +2361,20 @@ def _media_dc():
         assert chosen is not None and chosen.ip_address == "media", chosen
         # CDN אינו מסלול שיש לנו תמיכה בו, ו-DC אחר אינו רלוונטי
         assert fastio._media_option(client, 3) is None
+        # כתובת לחיבור מוסווה בלבד לא תענה ל-TcpFull — מדלגים
+        Client._config = SimpleNamespace(dc_options=[
+            opt(ip_address="obf", media_only=True, tcpo_only=True),
+            opt(ip_address="media2", media_only=True)])
+        assert fastio._media_option(client, 2).ip_address == "media2"
+        # הרשימה של החשבון עצמו גוברת על זו שעל המחלקה
+        client._zovex_config = SimpleNamespace(dc_options=[
+            opt(ip_address="mine", media_only=True)])
+        assert fastio._media_option(client, 2).ip_address == "mine"
+        del client._zovex_config
+        # כתובת שנכשלה לא נוסה שוב עד שתעבור ההפסקה
+        fastio._media_bad[2] = time.monotonic() + 60
+        assert fastio._media_option(client, 2) is None
+        fastio._media_bad.clear()
         # ובלי כתובת כזו נשארים על ההתנהגות של טלתון
         Client._config = SimpleNamespace(dc_options=[opt()])
         assert fastio._media_option(client, 2) is None
@@ -2372,6 +2385,76 @@ def _media_dc():
         assert fastio._media_option(client, 2) is None
     finally:
         config.TG_MEDIA_DC = saved
+
+
+@check("כתובת הקבצים: כל חיבור מאותחל ב-initConnection, ובכתובת תקועה נופלים מיד לרגילה")
+def _media_dc_senders():
+    # [MEDIA_DC]
+    import asyncio
+    from types import SimpleNamespace
+    from zovexsub import fastio
+    from telethon.tl import functions
+
+    def opt(**kw):
+        base = dict(id=2, ip_address="general", port=443, media_only=False,
+                    cdn=False, ipv6=False, tcpo_only=False, secret=None)
+        base.update(kw)
+        return SimpleNamespace(**base)
+    opened, inits = [], []
+
+    class FakeSender:
+        def __init__(self, key, loggers=None):
+            self.auth_key = key
+        async def connect(self, conn):
+            self.ip = conn; opened.append(conn)
+        async def send(self, req):
+            inits.append((self.ip, req))
+            assert isinstance(req, functions.InvokeWithoutUpdatesRequest)
+            assert isinstance(req.query, functions.InvokeWithLayerRequest)
+            if self.ip == "stuck":
+                await asyncio.sleep(5)
+        async def disconnect(self):
+            pass
+
+    class Client:
+        _use_ipv6 = False
+        _log = None
+        _proxy = None
+        _init_request = functions.InitConnectionRequest(
+            api_id=1, device_model="x", system_version="x", app_version="x",
+            system_lang_code="en", lang_pack="", lang_code="en", query=None)
+        session = SimpleNamespace(dc_id=2, auth_key=b"k")
+        def __init__(self, media_ip):
+            self._zovex_config = SimpleNamespace(dc_options=[
+                opt(), opt(ip_address=media_ip, media_only=True)])
+            self._zovex_config_at = time.monotonic()
+        async def _get_dc(self, dc_id):
+            return opt()
+        def _connection(self, ip, port, dc, loggers=None, proxy=None):
+            return ip
+    saved = (fastio.MTProtoSender, config.TG_MEDIA_INIT_TIMEOUT, config.TG_MEDIA_DC)
+    fastio.MTProtoSender = FakeSender
+    config.TG_MEDIA_INIT_TIMEOUT, config.TG_MEDIA_DC = 0.05, 1
+    fastio._media_bad.clear()
+    try:
+        got = asyncio.run(fastio._open_senders(Client("media"), 2, 3, media_ok=True))
+        assert len(got) == 3 and opened == ["media"] * 3, opened
+        assert [ip for ip, _ in inits] == ["media"] * 3
+        assert 2 in fastio._media_live
+        # העלאה (media_ok=False) נשארת בכתובת הרגילה ובלי שום שינוי
+        fastio._media_live.clear()
+        opened.clear(); inits.clear()
+        asyncio.run(fastio._open_senders(Client("media"), 2, 2))
+        assert opened == ["general"] * 2 and not inits
+        # כתובת שלא עונה: בדיקה אחת קצרה, ואז הכול ברגילה
+        opened.clear(); inits.clear()
+        got = asyncio.run(fastio._open_senders(Client("stuck"), 2, 3, media_ok=True))
+        assert len(got) == 3 and opened == ["stuck", "general", "general", "general"], opened
+        assert fastio._media_bad.get(2, 0) > time.monotonic()
+        assert 2 not in fastio._media_live
+    finally:
+        fastio.MTProtoSender, config.TG_MEDIA_INIT_TIMEOUT, config.TG_MEDIA_DC = saved
+        fastio._media_bad.clear(); fastio._media_live.clear()
 
 
 @check("מרווח הבהוב בין כתוביות נסגר לשני פריימים, כחוק התזמון")

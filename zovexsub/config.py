@@ -660,7 +660,15 @@ TG_PART_MAX = _int("TG_PART_MAX", 1024 * 1024)
 # בלי אימות מחדש, אבל הוא אינו אומר זאת על כתובת media_only — זו
 # הייתה הנחה, ובשרת זה נמדד כ"לא התחיל להוריד תוך 240 שניות".
 # TG_MEDIA_DC=1 מדליק בחזרה, למי שרוצה למדוד
-TG_MEDIA_DC = _int("TG_MEDIA_DC", 0)
+# [MEDIA_DC] עודכן: gotd מדד דרך הכתובות הרגילות כ-5MiB/s לחשבון, גם
+# בפרימיום, ובכתובות הקבצים 40-52MiB/s (1211MiB מ-DC 2, חלקים של 1MiB).
+# אצלנו נמדד בדיוק 4.9MB/s. מה שחסר בניסיון הקודם: initConnection בכל
+# חיבור, רשימת הכתובות של החשבון עצמו, וסינון כתובות tcpo_only. עכשיו
+# דולק, עם בדיקה מהירה ונפילה לכתובת הרגילה. TG_MEDIA_DC=0 מכבה
+TG_MEDIA_DC = _int("TG_MEDIA_DC", 1)
+TG_MEDIA_INIT_TIMEOUT = float(os.getenv("TG_MEDIA_INIT_TIMEOUT") or 15)
+# כמה זמן לא לנסות כתובת קבצים שלא ענתה
+TG_MEDIA_REST = float(os.getenv("TG_MEDIA_REST") or 3600)
 
 # תקרה עליונה ל-maxrate, ב-kbps. bufsize הוא פי שתיים ממנה, ו-ffmpeg
 # מקבל אותו כמספר שלם 32 ביט — ראו media._bitrate_cap

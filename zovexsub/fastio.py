@@ -69,6 +69,7 @@ async def download(client, message, dst: Path, on_progress=None) -> Path:
         # כשניסיון שלם לא הוסיף אפילו חלק אחד
         landed = -1
         for attempt in range(1, max(1, config.TG_FAST_ATTEMPTS) + 1):
+            _media_live.clear()
             try:
                 return await asyncio.wait_for(
                     _parallel_download(client, message, dst, size, workers,
@@ -81,6 +82,16 @@ async def download(client, message, dst: Path, on_progress=None) -> Path:
                             "הדיסק, ניסיון %d מתוך %d",
                             type(exc).__name__, exc, have, attempt,
                             config.TG_FAST_ATTEMPTS)
+                if have <= landed and _media_live:
+                    # [MEDIA_DC] כתובת הקבצים קיבלה חיבורים ולא מסרה חלקים.
+                    # הניסיון הבא בכתובת הרגילה, ולא ישר למסלול האיטי
+                    for dc_bad in _media_live:
+                        _media_bad[dc_bad] = (time.monotonic()
+                                              + config.TG_MEDIA_REST)
+                    log.warning("כתובת הקבצים לא מסרה חלקים — הניסיון הבא "
+                                "בכתובת הרגילה")
+                    _media_live.clear()
+                    continue
                 if have <= landed:
                     log.warning("הניסיון לא הוסיף שום חלק — עוברים למסלול הרגיל")
                     break
@@ -250,16 +261,68 @@ def _media_option(client, dc_id: int):
     """
     if not config.TG_MEDIA_DC:
         return None
-    options = getattr(type(client), "_config", None)
+    if time.monotonic() < _media_bad.get(dc_id, 0.0):
+        return None
+    # [MEDIA_DC] הרשימה של החשבון הזה, ולא זו שטלתון שומר על המחלקה:
+    # ‏_config של טלתון משותף לכל הלקוחות בתהליך, והרשימה שונה בין
+    # חשבונות — gotd מדד חשבון אחד עם כתובות קבצים ל-DC 1,2,4,5 ואחר
+    # רק ל-2,4
+    options = (getattr(client, "_zovex_config", None)
+               or getattr(type(client), "_config", None))
     for dc in getattr(options, "dc_options", None) or ():
         if (dc.id == dc_id and getattr(dc, "media_only", False)
                 and not getattr(dc, "cdn", False)
+                # מיועדת לחיבור מוסווה בלבד (obfuscated). טלתון מתחבר
+                # ב-TcpFull רגיל, ושם חיבור כזה פשוט לא עונה
+                and not getattr(dc, "tcpo_only", False)
+                and not getattr(dc, "secret", None)
                 and bool(getattr(dc, "ipv6", False)) == client._use_ipv6):
             return dc
     return None
 
 
-async def _open_senders(client, dc_id: int, count: int) -> list:
+# [MEDIA_DC] DC שכתובת הקבצים שלו נכשלה — עד מתי לא לנסות אותה שוב
+_media_bad: dict[int, float] = {}
+# DC שההורדה הנוכחית רצה בו דרך כתובת הקבצים
+_media_live: set[int] = set()
+
+
+def _media_extra() -> float:
+    """זמן נוסף לפתיחת החיבורים כשהם עוברים בכתובת הקבצים: קריאת
+    ההגדרות (עד 20 שניות), הבדיקה, ו-initConnection בכל חיבור"""
+    return 60.0 if config.TG_MEDIA_DC else 0.0
+
+
+async def _load_media_config(client) -> None:
+    """help.getConfig של החשבון הזה, פעם בשעה. כשל כאן אינו מפיל כלום"""
+    if not config.TG_MEDIA_DC:
+        return
+    at = getattr(client, "_zovex_config_at", 0.0)
+    if getattr(client, "_zovex_config", None) and time.monotonic() - at < 3600:
+        return
+    try:
+        client._zovex_config = await asyncio.wait_for(
+            client(functions.help.GetConfigRequest()), timeout=20)
+        client._zovex_config_at = time.monotonic()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("קריאת הגדרות ה-DC נכשלה: %s", exc)
+
+
+async def _init_sender(client, sender, query=None) -> None:
+    """[MEDIA_DC] הבקשה הראשונה של כל סשן: invokeWithLayer(initConnection).
+
+    כך עושים gotd והלקוחות הרשמיים בכל חיבור נתונים. החיבורים הנוספים
+    כאן לא שלחו אותה מעולם — הכתובת הרגילה סולחת על זה, אבל זה ההבדל
+    שנשאר מול המימוש שהגיע ל-40-52MiB/s בכתובות הקבצים, ובשרת שלנו הן
+    לא החזירו בייט אחד"""
+    init = copy.copy(client._init_request)
+    init.query = query or functions.help.GetConfigRequest()
+    await sender.send(functions.InvokeWithoutUpdatesRequest(
+        functions.InvokeWithLayerRequest(LAYER, init)))
+
+
+async def _open_senders(client, dc_id: int, count: int, *,
+                        media_ok: bool = False) -> list:
     """פותח count חיבורים נפרדים ל-DC של טלגרם.
 
     טלתון מחזיק חיבור אחד לכל DC — קובץ ב-DC הביתי עובר דרך
@@ -273,10 +336,16 @@ async def _open_senders(client, dc_id: int, count: int) -> list:
     ההרשאה ויוצר את המפתח שכל השאר חולקים.
     """
     dc = await client._get_dc(dc_id)
-    # נקרא רק אחרי _get_dc, שהוא זה שממלא את help.getConfig
-    media = _media_option(client, dc_id)
+    # נקרא רק אחרי _get_dc, שהוא זה שממלא את help.getConfig.
+    # כתובות הקבצים רק להורדה: ההעלאה בכתובת הרגילה כבר מהירה (gotd
+    # מדד 45MiB/s), ושם אין סיבה לשנות דבר שעובד
+    media = None
+    if media_ok:
+        await _load_media_config(client)
+        media = _media_option(client, dc_id)
     if media is not None:
-        log.info("כתובת קבצים נפרדת ל-DC %d: %s", dc_id, media.ip_address)
+        log.info("כתובת קבצים נפרדת ל-DC %d: %s:%s", dc_id,
+                 media.ip_address, media.port)
 
     home = client.session.dc_id == dc_id
     key = client.session.auth_key if home else None
@@ -293,7 +362,47 @@ async def _open_senders(client, dc_id: int, count: int) -> list:
             at.ip_address, at.port, at.id,
             loggers=client._log, proxy=client._proxy,
         ))
+        if where is not None and auth_key is not None:
+            # חיבור לכתובת הקבצים: מאתחלים את הסשן, ובתקרת זמן קצרה —
+            # מה שלא עונה כאן לא יענה גם על חלקי הקובץ
+            try:
+                try:
+                    await asyncio.wait_for(_init_sender(client, sender),
+                                           timeout=config.TG_MEDIA_INIT_TIMEOUT)
+                except FloodWaitError as flood:
+                    # gotd: טלגרם מחזיר לפעמים FLOOD_WAIT קצר כשנפתחים
+                    # הרבה חיבורים יחד. ממתינים ומנסים פעם אחת, במקום
+                    # לסמן את כתובת הקבצים כשבורה לשעה שלמה
+                    if flood.seconds > 5:
+                        raise
+                    await asyncio.sleep(flood.seconds + 0.5)
+                    await asyncio.wait_for(_init_sender(client, sender),
+                                           timeout=config.TG_MEDIA_INIT_TIMEOUT)
+            except BaseException:
+                try:
+                    await sender.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
         return sender
+
+    ready: list = []
+    if media is not None:
+        # [MEDIA_DC] ניסיון אחד על כתובת הקבצים לפני שבונים עליה את כל
+        # ההורדה. נכשל → חוזרים לכתובת הרגילה מיד, ולא אחרי ארבע דקות
+        probe_key = key
+        if probe_key is not None:
+            try:
+                probe = await one(probe_key, where=media)
+            except Exception as exc:  # noqa: BLE001
+                _media_bad[dc_id] = time.monotonic() + config.TG_MEDIA_REST
+                log.warning("כתובת הקבצים של DC %d לא ענתה (%s: %s) — "
+                            "ממשיכים בכתובת הרגילה", dc_id,
+                            type(exc).__name__, exc)
+                media = None
+            else:
+                # החיבור שנבדק הוא הראשון של ההורדה — לא סוגרים אותו
+                ready.append(probe)
 
     began = time.monotonic()
     senders = []
@@ -301,7 +410,8 @@ async def _open_senders(client, dc_id: int, count: int) -> list:
         # החיבור הראשון הוא זה שמייצא את ההרשאה, ולכן הוא נשאר על
         # הכתובת הכללית. כל השאר, שמבקשים רק חלקי קבצים, הולכים
         # לכתובת הקבצים כשיש כזו
-        first = await one(key, where=None if key is None else media)
+        first = (ready.pop() if ready
+                 else await one(key, where=None if key is None else media))
         senders.append(first)
         if key is None:
             # DC אחר מחייב ייצוא הרשאה — אבל רק פעם אחת. המפתח שנוצר
@@ -331,14 +441,28 @@ async def _open_senders(client, dc_id: int, count: int) -> list:
             # נפתחו בזה אחר זה, וב-0.9 כשנפתחו יחד. ההשערה שהצפה של
             # לחיצות יד גורמת לטלגרם להגביל, והפיזור לא הספיק
             for _ in range(count - 1):
-                senders.append(await one(key, where=media))
+                try:
+                    senders.append(await one(key, where=media))
+                except Exception as exc:  # noqa: BLE001
+                    if media is None:
+                        raise
+                    # [MEDIA_DC] כתובת הקבצים הפסיקה לענות באמצע הפתיחה:
+                    # השאר נפתחים בכתובת הרגילה, וההורדה לא נופלת
+                    _media_bad[dc_id] = time.monotonic() + config.TG_MEDIA_REST
+                    log.warning("חיבור לכתובת הקבצים נכשל (%s) — שאר "
+                                "החיבורים בכתובת הרגילה", exc)
+                    media = None
+                    senders.append(await one(key))
     except Exception:
         await _close_senders(senders)
         raise
 
-    log.info("נפתחו %d/%d חיבורים ל-DC %d תוך %.1f שניות%s",
+    if media is not None:
+        _media_live.add(dc_id)
+    log.info("נפתחו %d/%d חיבורים ל-DC %d תוך %.1f שניות%s%s",
              len(senders), count, dc_id, time.monotonic() - began,
-             "" if home else " (עם ייצוא הרשאה)")
+             "" if home else " (עם ייצוא הרשאה)",
+             " · כתובת קבצים" if media is not None else "")
     return senders
 
 
@@ -422,7 +546,8 @@ async def _parallel_download(client, message, dst: Path, size: int,
     lock = asyncio.Lock()
     handle = os.open(dst, os.O_WRONLY)
     senders = await asyncio.wait_for(
-        _open_senders(client, dc_id, workers), timeout=config.TG_CONNECT_TIMEOUT)
+        _open_senders(client, dc_id, workers, media_ok=True),
+        timeout=config.TG_CONNECT_TIMEOUT + _media_extra())
     # מספר החיבורים שקמו בפועל, לא זה שביקשנו. כשחלקם נכשלים
     # התקרה שמחושבת מהמספר המבוקש גדולה מדי, והמסך מציג מספר שאינו
     # נכון — ואז קצב נמוך נראה בלתי מוסבר
@@ -707,8 +832,8 @@ async def _parallel_download(client, message, dst: Path, size: int,
                     log.warning("פותחים %d חיבורים בלבד (מתוך %d) — "
                                 "סט שלם שמת חוזר ומת", fresh, workers)
                     healthy = await asyncio.wait_for(
-                        _open_senders(client, dc_id, fresh),
-                        timeout=config.TG_CONNECT_TIMEOUT)
+                        _open_senders(client, dc_id, fresh, media_ok=True),
+                        timeout=config.TG_CONNECT_TIMEOUT + _media_extra())
                     senders.extend(healthy)
                     # החיבורים קמו — השעון מתחיל מכאן, ולא מהבייט האחרון
                     # שירד לפני הנפילה

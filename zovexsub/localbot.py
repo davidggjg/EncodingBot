@@ -80,7 +80,7 @@ async def _pace(chat_id, quiet: bool) -> bool:
             raise FloodWait(f"הצ'אט חסום עוד {held:.0f} שניות", held)
         await asyncio.sleep(held)
     if quiet:
-        if time.monotonic() - _last_quiet.get(chat, 0.0) < config.BOT_CHAT_EDIT_GAP:
+        if time.monotonic() - _last_quiet.get(chat, float("-inf")) < config.BOT_CHAT_EDIT_GAP:
             return False
         _last_quiet[chat] = time.monotonic()
     lock = _locks.setdefault(chat, asyncio.Lock())
