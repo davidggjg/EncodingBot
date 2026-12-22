@@ -2348,8 +2348,11 @@ def _media_dc():
         _use_ipv6 = False
 
     client = Client()
-    # [MEDIA_DC] דולק כברירת מחדל, עם בדיקה מהירה ונפילה לכתובת הרגילה
-    assert config.TG_MEDIA_DC == 1
+    # [MEDIA_DC] דולק כברירת מחדל, עם בדיקה מהירה ונפילה לכתובת הרגילה.
+    # בודקים את ברירת המחדל בקוד ולא את הערך שרץ: בשרת אפשר לכבות
+    # (TG_MEDIA_DC=0 ב-.env), וזו לא תקלה שצריכה לעצור עדכון
+    assert 'TG_MEDIA_DC = _int("TG_MEDIA_DC", 1)' in Path(
+        config.__file__).read_text(encoding="utf-8")
     fastio._media_bad.clear()
 
     saved = config.TG_MEDIA_DC
