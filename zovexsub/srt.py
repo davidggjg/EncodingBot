@@ -1100,6 +1100,23 @@ _SDH_SOUND = re.compile(r"(?:\[[^\]]*\]|\([^)]*\))\s*:?")
 # הוא חלק מהמשפט ולא שם — נמדד בבדיקה, שם הוא נמחק בטעות
 _SDH_LABEL = re.compile(r"(^|(?<=-)\s*)[A-Z][A-Z .'\-]{1,24}:\s+")
 _NOTES_ONLY = re.compile(r"^[\s♪♫#\-–—.…]*$")
+# בכתוביות בערבית (גם של אמזון ונטפליקס) הסוגריים מסמנים **שם**:
+# "(أشرف)", "ابنة (طيفون)". מחיקתם כתיאור צליל העלימה מהתרגום 64 פעמים
+# את "אשרף" בפרק אחד, וכתוביות שכל כולן שם יצאו ריקות. סוגריים עם
+# אותיות ערביות נפתחים, והשם נשאר
+_ARABIC = re.compile(r"[\u0600-\u06ff\u0750-\u077f\ufb50-\ufdff\ufe70-\ufeff]")
+# סימני כיוון (RLE בראש כל שורה בערבית) — בלתי נראים, ולכן כתובית
+# שנשאר בה רק סימן כזה נראית ריקה אבל לא נמחקת, ומגיעה לתרגום כ"‫"
+_BIDI = dict.fromkeys(map(ord, "\u200e\u200f\u202a\u202b\u202c\u202d"
+                               "\u202e\u2066\u2067\u2068\u2069"), None)
+
+
+def _sound(match: re.Match) -> str:
+    text = match.group(0)
+    if text.startswith("(") and _ARABIC.search(text):
+        close = text.index(")")
+        return text[1:close] + text[close + 1:]
+    return " "
 
 
 def strip_sdh(cues: list["Cue"]) -> int:
@@ -1115,8 +1132,8 @@ def strip_sdh(cues: list["Cue"]) -> int:
     kept: list[Cue] = []
     for cue in cues:
         rows = []
-        for row in (cue.text or "").split("\n"):
-            row = _SDH_SOUND.sub(" ", row)
+        for row in (cue.text or "").translate(_BIDI).split("\n"):
+            row = _SDH_SOUND.sub(_sound, row)
             row = _SDH_LABEL.sub(r"\1", row)
             # מקף שנשאר בלי דובר אחריו ("-[grunts] -Hello")
             row = re.sub(r"-\s*(?=-)|-\s*$", " ", row)

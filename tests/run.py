@@ -5828,6 +5828,20 @@ def _sdh_is_stripped() -> None:
     assert [c.index for c in cues] == list(range(1, len(cues) + 1))
 
 
+@check("בערבית סוגריים הם שם — השם נשאר, וסימני כיוון לא נשארים לבד")
+def _arabic_names_kept() -> None:
+    def cue(text):
+        return srt.Cue(index=1, start=0.0, end=2.0, text=text)
+
+    cues = [cue("\u202b(طيفون)"), cue("\u202bابنة (طيفون)"),
+            cue("\u202bأالأب (يعقوب) متفرغ؟\n\u202bفي أمر مهم"),
+            cue("\u202b[موسيقى]"), cue("Hello (laughs) there")]
+    srt.strip_sdh(cues)
+    assert [c.text for c in cues] == [
+        "طيفون", "ابنة طيفون", "أالأب يعقوب متفرغ؟\nفي أمر مهم",
+        "Hello there"], [c.text for c in cues]
+
+
 @check("שני דוברים בכתובית אחת מקבלים שורה ומקף לכל אחד")
 def _dialogue_is_tidied() -> None:
     assert srt.tidy_dialogue("- היי. - הנה אהובה.") == "- היי.\n- הנה אהובה."
