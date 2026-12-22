@@ -1186,28 +1186,42 @@ def strip_sdh(cues: list["Cue"]) -> int:
 # קרדיט של מתרגם או מסנכרן שבא בתוך קובץ הכתוביות שהמשתמש הביא:
 # "تَرْجَمَة وتَعْدِيل مُحمَّد طَالِب" (באטמן, 2026) תורגם ל"תרגום ועריכה:
 # מוחמד טאלב" ונצרב על הסרט. הניקוד הערבי מוסר לפני ההתאמה — בלעדיו
-# המילה "ترجمة" לא מזוהה. נבדק רק בתחילת הקובץ ובסופו, שם הקרדיטים
-# נמצאים, כדי ששורת דיאלוג על "תרגום" באמצע הסרט לא תימחק
+# המילה "ترجمة" לא מזוהה. בקצוות הקובץ מספיקה מילת הקרדיט בראש השורה;
+# באמצע הסרט רק קרדיט מפורש — "ترجمة: ..." עם נקודתיים, או כינוי ברשת
+# ("tik tok: dexter90") — כדי ששורת דיאלוג על "תרגום" לא תימחק. באותו
+# קובץ הופיע קרדיט שני בדקה 36, בהפסקה שבין שתי סצנות
 _TASHKEEL = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
+_CREDIT_WORD = (r"(?:ترجمة|ترجمه|تعديل|تنسيق|مزامنة|ضبط\s+التوقيت|تدقيق|"
+                r"תרגום|תורגם|סנכרון|סונכרן|עריכה)")
 _CREDIT = re.compile(
-    r"^[\W_]*(?:ترجمة|ترجمه|تعديل|تنسيق|مزامنة|ضبط\s+التوقيت|تدقيق|"
-    r"translat\w*\s+by|subtitles?\s+(?:by|from)|sync\w*\s+(?:and|&|by)|"
-    r"corrected\s+by|ripped\s+by|תרגום|תורגם|סנכרון|סונכרן|הובא\s+על\s+ידי)",
+    r"^[\W_]*(?:" + _CREDIT_WORD + r"|translat\w*\s+by|subtitles?\s+(?:by|from)|"
+    r"sync\w*\s+(?:and|&|by)|corrected\s+by|ripped\s+by|הובא\s+על\s+ידי)",
     re.IGNORECASE)
-_AD = re.compile(r"https?://|www\.|t\.me/|\.(?:com|net|org|to|me|tv)\b",
-                 re.IGNORECASE)
+_CREDIT_STRICT = re.compile(
+    r"^[\W_]*(?:" + _CREDIT_WORD + r"(?:\s+(?:و|ו)\S+)?\s*:|"
+    r"translated\s+by|subtitles?\s+by|sync\w*\s+(?:and|&)\s+correct)",
+    re.IGNORECASE)
+_HANDLE = re.compile(
+    r"https?://|www\.|t\.me/|(?:tik\s?tok|instagram|insta|telegram|"
+    r"facebook|twitter|youtube|טיקטוק|אינסטגרם|טלגרם)\s*[:@]",
+    re.IGNORECASE)
+_AD = re.compile(r"\.(?:com|net|org|to|me|tv)\b", re.IGNORECASE)
 CREDIT_EDGE = 4
 
 
 def strip_credits(cues: list["Cue"]) -> int:
-    """מוחק קרדיטים של מתרגמים ופרסומות מקצות קובץ שהובא."""
+    """מוחק קרדיטים של מתרגמים ופרסומות מקובץ שהובא."""
     edge = set(range(min(CREDIT_EDGE, len(cues))))
     edge |= set(range(max(0, len(cues) - CREDIT_EDGE), len(cues)))
     doomed = set()
-    for position in edge:
-        text = _TASHKEEL.sub("", (cues[position].text or "").translate(_BIDI))
+    for position, cue in enumerate(cues):
+        text = _TASHKEEL.sub("", (cue.text or "").translate(_BIDI))
         flat = " ".join(text.split())
-        if len(flat) <= 90 and (_CREDIT.match(flat) or _AD.search(flat)):
+        if len(flat) > 90:
+            continue
+        if _CREDIT_STRICT.match(flat) or _HANDLE.search(flat):
+            doomed.add(position)
+        elif position in edge and (_CREDIT.match(flat) or _AD.search(flat)):
             doomed.add(position)
     if doomed:
         cues[:] = [cue for i, cue in enumerate(cues) if i not in doomed]

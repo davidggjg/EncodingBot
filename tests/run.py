@@ -5869,6 +5869,9 @@ def _glued_cues_and_credits() -> None:
     middle = [srt.Cue(i, i, i + 1, "ok") for i in range(10)]
     middle[5].text = "תרגום של המכתב הזה"
     assert srt.strip_credits(middle) == 0
+    # אבל קרדיט מפורש באמצע הסרט נמחק
+    middle[6].text = "\u202bترجمة: محمد طالب\u202c\n\u202btik tok: dexter90\u202c"
+    assert srt.strip_credits(middle) == 1 and len(middle) == 9
 
 
 @check("שני דוברים בכתובית אחת מקבלים שורה ומקף לכל אחד")
