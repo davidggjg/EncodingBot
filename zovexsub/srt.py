@@ -851,24 +851,50 @@ def normalize(source: "Path", target: "Path") -> "Path":
     return target
 
 
+_TIMING_LINE = re.compile(
+    r"^\s*\d{1,2}:\d{2}:\d{2}(?:[,.]\d{1,3})?\s*-->\s*"
+    r"\d{1,2}:\d{2}:\d{2}(?:[,.]\d{1,3})?")
+
+
 def parse(text: str) -> list[Cue]:
-    """קורא קובץ SRT בחזרה לרשימת כתוביות."""
+    """קורא קובץ SRT בחזרה לרשימת כתוביות.
+
+    עובר שורה-שורה, וכל שורת זמנים פותחת כתובית חדשה — גם כשאין לפניה
+    שורה ריקה. קובץ ערבי (באטמן, 2026) הגיע עם שורה שכל כולה סימן
+    כיוון במקום שורה ריקה: היא לא נראית ריקה, ולכן החלוקה לפי שורות
+    ריקות הדביקה 11 כתוביות לקודמות להן, והמספר וחותמת הזמן של הבאה
+    נכנסו לטקסט ותורגמו ("141 58973 00975"). מספר הכתובית — השורה
+    שלפני שורת הזמנים — אינו חלק מהטקסט
+    """
     cues: list[Cue] = []
-    for block in re.split(r"\n\s*\n", text.strip()):
-        lines = [line for line in block.splitlines() if line.strip()]
-        if len(lines) < 2:
-            continue
-        timing = next((line for line in lines if "-->" in line), "")
-        if not timing:
-            continue
-        try:
-            left, right = timing.split("-->")
-            start, end = _seconds(left), _seconds(right)
-        except (ValueError, IndexError):
-            continue
-        body = "\n".join(lines[lines.index(timing) + 1:]).strip()
-        if body:
-            cues.append(Cue(len(cues) + 1, start, end, body))
+    times: tuple[float, float] | None = None
+    body: list[str] = []
+
+    def flush() -> None:
+        if times is None:
+            return
+        rows = [row for row in body if row.translate(_BIDI).strip()]
+        joined = "\n".join(rows).strip()
+        if joined:
+            cues.append(Cue(len(cues) + 1, times[0], times[1], joined))
+
+    for line in text.replace("\r", "").split("\n"):
+        bare = line.translate(_BIDI).strip()
+        if _TIMING_LINE.match(bare):
+            while body and not body[-1].translate(_BIDI).strip():
+                body.pop()
+            if body and body[-1].translate(_BIDI).strip().isdigit():
+                body.pop()
+            flush()
+            body = []
+            try:
+                left, right = bare.split("-->")[:2]
+                times = (_seconds(left), _seconds(right.split()[0]))
+            except (ValueError, IndexError):
+                times = None
+        elif times is not None:
+            body.append(line)
+    flush()
     return cues
 
 
@@ -1155,6 +1181,57 @@ def strip_sdh(cues: list["Cue"]) -> int:
     for position, cue in enumerate(cues, start=1):
         cue.index = position
     return removed
+
+
+# קרדיט של מתרגם או מסנכרן שבא בתוך קובץ הכתוביות שהמשתמש הביא:
+# "تَرْجَمَة وتَعْدِيل مُحمَّد طَالِب" (באטמן, 2026) תורגם ל"תרגום ועריכה:
+# מוחמד טאלב" ונצרב על הסרט. הניקוד הערבי מוסר לפני ההתאמה — בלעדיו
+# המילה "ترجمة" לא מזוהה. נבדק רק בתחילת הקובץ ובסופו, שם הקרדיטים
+# נמצאים, כדי ששורת דיאלוג על "תרגום" באמצע הסרט לא תימחק
+_TASHKEEL = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
+_CREDIT = re.compile(
+    r"^[\W_]*(?:ترجمة|ترجمه|تعديل|تنسيق|مزامنة|ضبط\s+التوقيت|تدقيق|"
+    r"translat\w*\s+by|subtitles?\s+(?:by|from)|sync\w*\s+(?:and|&|by)|"
+    r"corrected\s+by|ripped\s+by|תרגום|תורגם|סנכרון|סונכרן|הובא\s+על\s+ידי)",
+    re.IGNORECASE)
+_AD = re.compile(r"https?://|www\.|t\.me/|\.(?:com|net|org|to|me|tv)\b",
+                 re.IGNORECASE)
+CREDIT_EDGE = 4
+
+
+def strip_credits(cues: list["Cue"]) -> int:
+    """מוחק קרדיטים של מתרגמים ופרסומות מקצות קובץ שהובא."""
+    edge = set(range(min(CREDIT_EDGE, len(cues))))
+    edge |= set(range(max(0, len(cues) - CREDIT_EDGE), len(cues)))
+    doomed = set()
+    for position in edge:
+        text = _TASHKEEL.sub("", (cues[position].text or "").translate(_BIDI))
+        flat = " ".join(text.split())
+        if len(flat) <= 90 and (_CREDIT.match(flat) or _AD.search(flat)):
+            doomed.add(position)
+    if doomed:
+        cues[:] = [cue for i, cue in enumerate(cues) if i not in doomed]
+        for position, cue in enumerate(cues, start=1):
+            cue.index = position
+    return len(doomed)
+
+
+def untangle(cues: list["Cue"]) -> int:
+    """מסדר לפי זמן וחותך חפיפות בין כתוביות סמוכות בקובץ שהובא.
+
+    באותו קובץ ערבי עשר כתוביות התחילו לפני שהקודמת נגמרה, ושתיהן
+    הוצגו יחד, זו מעל זו. נקודת ההתחלה של כל כתובית — הדבר המדויק
+    בקובץ — לא זזה; רק סוף הקודמת מתקצר עד תחילת הבאה
+    """
+    cues.sort(key=lambda cue: cue.start)
+    fixed = 0
+    for cue, nxt in zip(cues, cues[1:]):
+        if cue.end > nxt.start and nxt.start - cue.start >= 0.3:
+            cue.end = nxt.start
+            fixed += 1
+    for position, cue in enumerate(cues, start=1):
+        cue.index = position
+    return fixed
 
 
 _TURN = re.compile(r"\s+(?:/\s*|-\s*(?=\S))")

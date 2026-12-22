@@ -361,6 +361,12 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
             await on_progress(text)
 
     cues = srt.parse(srt.read_subtitle(srt_path))
+    credits = srt.strip_credits(cues)
+    if credits:
+        log.info("נמחקו %d כתוביות קרדיט/פרסומת מהקובץ שהובא", credits)
+    tangled = srt.untangle(cues)
+    if tangled:
+        log.info("נחתכו %d חפיפות בין כתוביות בקובץ שהובא", tangled)
     # שמות הדוברים שכתוביות SDH מציינות ("[mom] ...") — נשמרים לפני הניקוי,
     # שמוחק אותם: זה המידע הכי ישיר על מגדר הדובר
     from . import multisub

@@ -5845,6 +5845,32 @@ def _arabic_names_kept() -> None:
         "Hello there"], [c.text for c in cues]
 
 
+@check("כתובית בלי שורה ריקה לפניה לא נדבקת לקודמת, וקרדיט המתרגם נמחק")
+def _glued_cues_and_credits() -> None:
+    text = ("1\n00:00:11,930 --> 00:00:14,930\n"
+            "\u062a\u064e\u0631\u0652\u062c\u064e\u0645\u064e\u0629 "
+            "\u0645\u062d\u0645\u062f\n\n"
+            "2\n00:00:15,000 --> 00:00:17,000\n\u202bيا إلهي.\u202c\n\n"
+            "3\n00:09:58,013 --> 00:09:59,889\n\u202bعلينا أن\u202c\n\u202b\n"
+            "141\n00:09:58,973 --> 00:10:00,975\n\u202bلأن لدينا\u202c\n\n"
+            "4\n00:10:04,978 --> 00:10:06,980\nHow many?\n- 3\n\n"
+            "5\n00:10:07,000 --> 00:10:08,000\nSubtitles by someone\n")
+    cues = srt.parse(text)
+    assert len(cues) == 6, [c.text for c in cues]
+    assert "141" not in cues[2].text and "-->" not in cues[2].text
+    assert cues[4].text == "How many?\n- 3", cues[4].text
+    assert srt.strip_credits(cues) == 2, [c.text for c in cues]
+    assert [c.index for c in cues] == [1, 2, 3, 4]
+    assert "يا إلهي" in cues[0].text
+    # הכתובית השלישית מתחילה לפני שהשנייה נגמרה: הסוף מתקצר, ההתחלה לא
+    assert srt.untangle(cues) == 1
+    assert cues[1].end == cues[2].start and cues[1].start == 598.013
+    # שורת דיאלוג באמצע הסרט נשארת גם כשהיא מדברת על תרגום
+    middle = [srt.Cue(i, i, i + 1, "ok") for i in range(10)]
+    middle[5].text = "תרגום של המכתב הזה"
+    assert srt.strip_credits(middle) == 0
+
+
 @check("שני דוברים בכתובית אחת מקבלים שורה ומקף לכל אחד")
 def _dialogue_is_tidied() -> None:
     assert srt.tidy_dialogue("- היי. - הנה אהובה.") == "- היי.\n- הנה אהובה."
