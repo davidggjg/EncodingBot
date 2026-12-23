@@ -1251,11 +1251,14 @@ def _subtitle_size():
     # נובמבר 2026: המשתמש השווה מול ערוץ אחר — שם הכתובית מודגשת וגדולה
     # בכרבע (גובה אות 5.8% מגובה התמונה מול 4.7% אצלנו). בקשה מפורשת
     # שלו גוברת על המדידה הישנה של 22
+    # דצמבר 2026: מול מקודדים מקצועיים — גובה אות 37 מתוך 720, וזה 24
     small = media.SUB_SIZES["קטן"]
-    assert small["font"] == 26, f"קטן הוא {small['font']} ולא 26"
+    assert small["font"] == 24, f"קטן הוא {small['font']} ולא 24"
+    assert small["outline"] <= 1.5, "קו עבה הופך את השורה לגוש"
     assert "Bold=1" in media.sub_style("קטן", "", "קו")
     box = media.sub_style("גדול", "", "קופסה")
-    assert "BorderStyle=3" in box and "Outline=7.5" in box, box
+    assert "BorderStyle=3" in box and "Outline=6.8" in box, box
+    assert "ScaleX" not in box, "ScaleX ב-force_style נקרא כמכפיל"
     # הסולם עולה, וקו המתאר עולה איתו
     fonts = [media.SUB_SIZES[k]["font"] for k in ("קטן", "בינוני", "גדול")]
     assert fonts == sorted(fonts) and len(set(fonts)) == 3, fonts
@@ -1265,11 +1268,11 @@ def _subtitle_size():
     # MarginV אחיד: 28 הרחיק את הכתוביות לעשרה אחוזים מהתחתית
     # במקום 7.11 שנמדדו אצל המקצוענים
     margins = {media.SUB_SIZES[k]["margin"] for k in media.SUB_SIZES}
-    assert margins == {20}, margins
+    assert margins == {14}, margins
 
     # והערכים באמת מגיעים ל-force_style
     style = media.sub_style("קטן", "dejavu", "קו")
-    assert "FontSize=26" in style and "MarginV=20" in style, style
+    assert "FontSize=24" in style and "MarginV=14" in style, style
 
 
 
