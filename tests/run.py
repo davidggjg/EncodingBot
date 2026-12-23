@@ -1254,7 +1254,19 @@ def _subtitle_size():
     # דצמבר 2026: מול מקודדים מקצועיים — גובה אות 37 מתוך 720, וזה 24
     small = media.SUB_SIZES["קטן"]
     assert small["font"] == 24, f"קטן הוא {small['font']} ולא 24"
-    assert small["outline"] <= 1.5, "קו עבה הופך את השורה לגוש"
+    # הילה רכה: קו מטושטש, ותג הטשטוש רק בעותק הצריבה
+    import tempfile as _tf
+    from pathlib import Path as _P
+    d = _P(_tf.mkdtemp())
+    src = d / "a.srt"
+    src.write_text("1\n00:00:01,000 --> 00:00:02,000\nשלום\nעולם\n\n"
+                   "2\n00:00:03,000 --> 00:00:04,000\nביי\n", encoding="utf-8")
+    soft = media.soft_copy(src).read_text(encoding="utf-8")
+    assert soft.count("{\\blur") == 2 and "\nעולם\n" in soft, soft
+    assert "blur" not in src.read_text(encoding="utf-8")
+    flt = media._video_filters(src, None, media.Style(look="קו"))
+    assert "a.soft.srt" in flt, flt
+    assert "soft" not in media._video_filters(src, None, media.Style(look="קופסה"))
     # הגופן העבה כשהוא מותקן (Bold=0 — הוא כבר Black), אחרת Bold רגיל
     media._heavy_ok = True
     heavy = media.sub_style("קטן", "", "קו")

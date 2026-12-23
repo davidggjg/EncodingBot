@@ -692,9 +692,14 @@ SUB_SIZES = {
     # ו-MarginV 14 מוריד את השורה לגובה שלהם. הקו 1.2 (כ-3 פיקסלים
     # ב-720) — דק כמו אצלם, ועדיין קריא על רקע בהיר. ScaleX לא בשימוש:
     # ב-force_style הוא נקרא כמכפיל ולא כאחוז, ו-100 מתח שורה על כל המסך
-    "קטן": {"font": 24, "outline": 1.2, "margin": 14},
-    "בינוני": {"font": 27, "outline": 1.4, "margin": 14},
-    "גדול": {"font": 31, "outline": 1.6, "margin": 14},
+    #
+    # ועוד באותו יום, מול הסרטון שלהם בהגדלה: אין שם קו חד סביב האותיות
+    # אלא הילה שחורה רכה ומטושטשת, ומעט צל כלפי מטה — "משורטט, נוח לעין"
+    # בלשון המשתמש. קו של 2.2 עם טשטוש (SOFT_BLUR) נותן את אותה הילה;
+    # קו חד באותו עובי היה נראה כמו מדבקה
+    "קטן": {"font": 24, "outline": 2.2, "margin": 14},
+    "בינוני": {"font": 27, "outline": 2.5, "margin": 14},
+    "גדול": {"font": 31, "outline": 2.8, "margin": 14},
 }
 
 # גופנים שאפשר לבחור. הערך הריק פירושו "מה שמוגדר ב-SUB_FONT"
@@ -769,10 +774,10 @@ def sub_style(size: str = "", font: str = "", look: str = "") -> str:
         # הכתובית עלולה להיעלם, וזו בחירה של המשתמש
         shape = "OutlineColour=&H00000000,BorderStyle=1,Outline=0,Shadow=0"
     else:
-        # קו שחור דק וצל קל מתחתיו — קריא גם על שמיים לבנים, בלי
-        # להפוך את השורה לגוש שחור
-        shape = ("OutlineColour=&H00000000,BackColour=&H80000000,"
-                 f"BorderStyle=1,Outline={values['outline']},Shadow=0.5")
+        # הילה שחורה רכה (הקו מטושטש ב-soft_copy) וצל קל כלפי מטה —
+        # קריא גם על שמיים לבנים, בלי קו חד שהופך את השורה לגוש
+        shape = ("OutlineColour=&H00000000,BackColour=&H40000000,"
+                 f"BorderStyle=1,Outline={values['outline']},Shadow=1.2")
 
     return (f"FontName={name},FontSize={values['font']},Bold={bold},"
             f"PrimaryColour=&H00FFFFFF,{shape},"
@@ -906,6 +911,28 @@ def _escape(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
 
 
+# טשטוש הקו במראה "קו". ‏force_style אינו יודע לטשטש — זה תג של שורה —
+# ולכן הוא נכנס לעותק הצריבה בלבד, כמו העטיפה של rtl_copy. הקובץ שנשלח
+# למשתמש נשאר בלי שום תג
+SOFT_BLUR = 2.5
+
+
+def soft_copy(srt: Path) -> Path:
+    """עותק לצריבה שבו כל כתובית פותחת בתג טשטוש."""
+    lines = srt.read_text(encoding="utf-8").splitlines()
+    out, opening = [], False
+    for line in lines:
+        if opening and line.strip():
+            line = "{\\blur%s}" % SOFT_BLUR + line
+            opening = False
+        if "-->" in line:
+            opening = True
+        out.append(line)
+    dst = srt.with_name(srt.stem + ".soft.srt")
+    dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return dst
+
+
 def _video_filters(srt: Path, credit: Path | None,
                    style: Style | None = None) -> str:
     filters = []
@@ -914,6 +941,8 @@ def _video_filters(srt: Path, credit: Path | None,
         filters.append(f"scale=-2:'min({config.BURN_MAX_HEIGHT},ih)':flags=lanczos")
     style = style or Style()
     look = sub_style(style.size, style.font, style.look)
+    if (style.look or config.SUB_LOOK) == "קו":
+        srt = soft_copy(srt)
     filters.append(f"subtitles='{_escape(srt)}':force_style='{look}'")
     if credit:
         filters.append(f"subtitles='{_escape(credit)}'")
