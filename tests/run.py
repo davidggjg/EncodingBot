@@ -1254,30 +1254,22 @@ def _subtitle_size():
     # דצמבר 2026: מול מקודדים מקצועיים — גובה אות 37 מתוך 720, וזה 24
     small = media.SUB_SIZES["קטן"]
     assert small["font"] == 24, f"קטן הוא {small['font']} ולא 24"
-    # הילה רכה: קו מטושטש, ותג הטשטוש רק בעותק הצריבה
-    import tempfile as _tf
+    # הגופן מגיע עם הקוד ונטען דרך fontsdir
     from pathlib import Path as _P
-    d = _P(_tf.mkdtemp())
-    src = d / "a.srt"
-    src.write_text("1\n00:00:01,000 --> 00:00:02,000\nשלום\nעולם\n\n"
-                   "2\n00:00:03,000 --> 00:00:04,000\nביי\n", encoding="utf-8")
-    soft = media.soft_copy(src).read_text(encoding="utf-8")
-    assert soft.count("{\\blur") == 2 and "\nעולם\n" in soft, soft
-    assert "blur" not in src.read_text(encoding="utf-8")
-    flt = media._video_filters(src, None, media.Style(look="קו"))
-    assert "a.soft.srt" in flt, flt
-    # הגופן העבה מגיע עם הקוד ונטען דרך fontsdir
-    assert (media.FONTS_DIR / "NotoSansHebrew-SemiCondensedBlack.ttf").is_file()
+    assert media.PRO_FONT_FILE.is_file(), media.PRO_FONT_FILE
+    flt = media._video_filters(_P("a.srt"), None, media.Style(look="קו"))
     assert ":fontsdir='" in flt and "/fonts'" in flt, flt
-    assert "soft" not in media._video_filters(src, None, media.Style(look="קופסה"))
-    # הגופן העבה כשהוא מותקן (Bold=0 — הוא כבר Black), אחרת Bold רגיל
-    media._heavy_ok = True
-    heavy = media.sub_style("קטן", "", "קו")
-    assert f"FontName={media.HEAVY_FONT}," in heavy and "Bold=0" in heavy, heavy
-    media._heavy_ok = False
-    plain = media.sub_style("קטן", "", "קו")
-    assert "FontName=Noto Sans Hebrew," in plain and "Bold=1" in plain, plain
-    media._heavy_ok = None
+    pro = media.sub_style("קטן", "", "קו")
+    for part in ("FontName=Suez One,", "Bold=1", "Outline=0.8", "Shadow=1.0",
+                 "BackColour=&H00000000"):
+        assert part in pro, (part, pro)
+    # בלי הקובץ — Noto, ולא שם גופן שאינו קיים
+    kept = media.PRO_FONT_FILE
+    try:
+        media.PRO_FONT_FILE = _P("/nonexistent.ttf")
+        assert "FontName=Noto Sans Hebrew," in media.sub_style("קטן", "", "קו")
+    finally:
+        media.PRO_FONT_FILE = kept
     # גופן שהמשתמש בחר במפורש לא מוחלף
     assert "FontName=DejaVu Sans," in media.sub_style("קטן", "dejavu", "קו")
     box = media.sub_style("גדול", "", "קופסה")
@@ -1292,11 +1284,11 @@ def _subtitle_size():
     # MarginV אחיד: 28 הרחיק את הכתוביות לעשרה אחוזים מהתחתית
     # במקום 7.11 שנמדדו אצל המקצוענים
     margins = {media.SUB_SIZES[k]["margin"] for k in media.SUB_SIZES}
-    assert margins == {14}, margins
+    assert margins == {15}, margins
 
     # והערכים באמת מגיעים ל-force_style
     style = media.sub_style("קטן", "dejavu", "קו")
-    assert "FontSize=24" in style and "MarginV=14" in style, style
+    assert "FontSize=24" in style and "MarginV=15" in style, style
 
 
 

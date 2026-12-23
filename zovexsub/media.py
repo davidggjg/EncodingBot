@@ -8,7 +8,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -683,23 +682,14 @@ SUB_SIZES = {
     # עודכן אחרי השוואה של המשתמש מול ערוץ אחר (נובמבר 2026): אצלנו
     # האותיות היו דקות וקטנות. ‏22 → 26 בקטן, והקו התעבה ל-2.8.
     #
-    # דצמבר 2026: השוואה שנייה, מול מקודדים מקצועיים ("מין יום שכזה",
-    # 1720x720), בצילום וידאו של שני הנגנים. נמדד על אותו פריים ואותו
-    # משפט: אצל המקצוענים גובה האותיות 37 פיקסלים מתוך 720 (5.1%),
-    # אורך השורה 616, והתחתית 50 פיקסלים מעל קצה התמונה. אצלנו, ב"קטן",
-    # 40 / 752 / 64 — וקו שחור של 7 פיקסלים עם צל, שהפך כל שורה לגוש.
-    # המשתמש: "שלנו גדול מכוער, שלהם קטן יפה". ‏24 נותן בדיוק 37,
-    # ו-MarginV 14 מוריד את השורה לגובה שלהם. הקו 1.2 (כ-3 פיקסלים
-    # ב-720) — דק כמו אצלם, ועדיין קריא על רקע בהיר. ScaleX לא בשימוש:
-    # ב-force_style הוא נקרא כמכפיל ולא כאחוז, ו-100 מתח שורה על כל המסך
-    #
-    # ועוד באותו יום, מול הסרטון שלהם בהגדלה: אין שם קו חד סביב האותיות
-    # אלא הילה שחורה רכה ומטושטשת, ומעט צל כלפי מטה — "משורטט, נוח לעין"
-    # בלשון המשתמש. קו של 2.2 עם טשטוש (SOFT_BLUR) נותן את אותה הילה;
-    # קו חד באותו עובי היה נראה כמו מדבקה
-    "קטן": {"font": 24, "outline": 2.2, "margin": 14},
-    "בינוני": {"font": 27, "outline": 2.5, "margin": 14},
-    "גדול": {"font": 31, "outline": 2.8, "margin": 14},
+    # דצמבר 2026: מול מקודדים מקצועיים (1720x720). כל כתובית שלהם בודדה
+    # מהרקע לפי כל הפריימים שבהם היא מופיעה, ואז הותאמה דרך libass:
+    # גודל 24 בדיוק, קו 0.8 (2 פיקסלים ב-720), צל 1 (2.5 פיקסלים ימינה
+    # ולמטה), שחור אטום, בלי שום טשטוש. קו עבה יותר — 2.2 ו-2.8 שהיו
+    # כאן — ממלא את הרווחים בין האותיות והופך את השורה לגוש
+    "קטן": {"font": 24, "outline": 0.8, "shadow": 1.0, "margin": 15},
+    "בינוני": {"font": 27, "outline": 0.9, "shadow": 1.1, "margin": 15},
+    "גדול": {"font": 31, "outline": 1.0, "shadow": 1.3, "margin": 15},
 }
 
 # גופנים שאפשר לבחור. הערך הריק פירושו "מה שמוגדר ב-SUB_FONT"
@@ -726,46 +716,27 @@ class Style:
     look: str = ""
 
 
-# דצמבר 2026: אחרי שהגודל הושווה, המשתמש: "שלהם נראה כתב [עבה] הרבה
-# יותר". נמדד על אותו משפט: אצל המקצוענים 31% משטח השורה הוא דיו לבן,
-# ב-Noto Sans Hebrew Bold רק 26.5%, וגם השורה רחבה יותר. הגרסה Black
-# הצרה (SemiCondensed) נותנת 33% ושורה צרה ב-4% — הכי קרוב מבין
-# המשקלים שנבדקו. הקובץ עצמו (27KB, רישיון OFL) נמצא בתיקייה fonts
-# שבמאגר ונטען דרך fontsdir: התקנת fonts-noto-extra נכשלה בשרת, וגופן
-# שמגיע עם הקוד אינו תלוי באף חבילה
-HEAVY_FONT = "Noto Sans Hebrew SemCond Blk"
-_HEAVY_FILE = "NotoSansHebrew-SemiCondensedBlack"
+# הגופן של המקודדים המקצועיים, זוהה בחישוב: צורות האותיות שלהם הושוו
+# לכ-190 קובצי גופן עבריים חינמיים. Suez One קיבל חפיפה של 0.87, והבא
+# אחריו 0.58. רישיון OFL, והקובץ בתיקייה fonts שבמאגר ונטען דרך fontsdir,
+# כך שאין תלות בחבילה מותקנת. יש לו משקל אחד, ו-Bold=1 מעבה אותו מעט —
+# כך גם אצלם
+PRO_FONT = "Suez One"
 FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
-_heavy_ok: bool | None = None
-
-
-def _heavy_installed() -> bool:
-    """האם הגופן העבה זמין. בלעדיו libass היה מחליף לגופן אקראי."""
-    global _heavy_ok
-    if _heavy_ok is None:
-        _heavy_ok = (FONTS_DIR / f"{_HEAVY_FILE}.ttf").is_file()
-        if not _heavy_ok:
-            try:
-                out = subprocess.run(["fc-list"], capture_output=True,
-                                     text=True, timeout=20).stdout
-                _heavy_ok = _HEAVY_FILE in out
-            except Exception:  # noqa: BLE001
-                _heavy_ok = False
-        if not _heavy_ok:
-            log.warning("הגופן %s חסר — הכתוביות ייצרבו ב-Bold הרגיל",
-                        HEAVY_FONT)
-    return _heavy_ok
+PRO_FONT_FILE = FONTS_DIR / "SuezOne-Regular.ttf"
 
 
 def sub_style(size: str = "", font: str = "", look: str = "") -> str:
     values = SUB_SIZES.get(size or config.SUB_SIZE, SUB_SIZES["קטן"])
     name = SUB_FONTS.get(font, "") or config.SUB_FONT
     look = look or config.SUB_LOOK
-    # ברירת המחדל עוברת לגרסה העבה והצרה כשהיא מותקנת. הגופן הזה הוא
-    # כבר Black, ולכן Bold=0: עם Bold=1 יש נגנים שמעבים אותו פעם נוספת
-    bold = 1
-    if name == "Noto Sans Hebrew" and _heavy_installed():
-        name, bold = HEAVY_FONT, 0
+    # ברירת המחדל היא גופן המקצוענים. בלי הקובץ נשאר Noto, אחרת libass
+    # היה מחליף לגופן אקראי. גופן שנבחר במפורש אינו מוחלף
+    if name == "Noto Sans Hebrew":
+        if PRO_FONT_FILE.is_file():
+            name = PRO_FONT
+        else:
+            log.warning("הקובץ %s חסר — צורב ב-%s", PRO_FONT_FILE, name)
 
     if look == "קופסה":
         # רקע שחור אטום עם מרווח נדיב סביב המילים —
@@ -778,12 +749,12 @@ def sub_style(size: str = "", font: str = "", look: str = "") -> str:
         # הכתובית עלולה להיעלם, וזו בחירה של המשתמש
         shape = "OutlineColour=&H00000000,BorderStyle=1,Outline=0,Shadow=0"
     else:
-        # הילה שחורה רכה (הקו מטושטש ב-soft_copy) וצל קל כלפי מטה —
-        # קריא גם על שמיים לבנים, בלי קו חד שהופך את השורה לגוש
-        shape = ("OutlineColour=&H00000000,BackColour=&H40000000,"
-                 f"BorderStyle=1,Outline={values['outline']},Shadow=1.2")
+        # קו שחור דק וצל חד ואטום ימינה ולמטה — זה המראה "המשורטט"
+        shape = ("OutlineColour=&H00000000,BackColour=&H00000000,"
+                 f"BorderStyle=1,Outline={values['outline']},"
+                 f"Shadow={values['shadow']}")
 
-    return (f"FontName={name},FontSize={values['font']},Bold={bold},"
+    return (f"FontName={name},FontSize={values['font']},Bold=1,"
             f"PrimaryColour=&H00FFFFFF,{shape},"
             f"Alignment=2,MarginV={values['margin']}")
 
@@ -915,28 +886,6 @@ def _escape(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
 
 
-# טשטוש הקו במראה "קו". ‏force_style אינו יודע לטשטש — זה תג של שורה —
-# ולכן הוא נכנס לעותק הצריבה בלבד, כמו העטיפה של rtl_copy. הקובץ שנשלח
-# למשתמש נשאר בלי שום תג
-SOFT_BLUR = 2.5
-
-
-def soft_copy(srt: Path) -> Path:
-    """עותק לצריבה שבו כל כתובית פותחת בתג טשטוש."""
-    lines = srt.read_text(encoding="utf-8").splitlines()
-    out, opening = [], False
-    for line in lines:
-        if opening and line.strip():
-            line = "{\\blur%s}" % SOFT_BLUR + line
-            opening = False
-        if "-->" in line:
-            opening = True
-        out.append(line)
-    dst = srt.with_name(srt.stem + ".soft.srt")
-    dst.write_text("\n".join(out) + "\n", encoding="utf-8")
-    return dst
-
-
 def _video_filters(srt: Path, credit: Path | None,
                    style: Style | None = None) -> str:
     filters = []
@@ -945,8 +894,6 @@ def _video_filters(srt: Path, credit: Path | None,
         filters.append(f"scale=-2:'min({config.BURN_MAX_HEIGHT},ih)':flags=lanczos")
     style = style or Style()
     look = sub_style(style.size, style.font, style.look)
-    if (style.look or config.SUB_LOOK) == "קו":
-        srt = soft_copy(srt)
     # fontsdir מוסיף את הגופנים שבמאגר לאלה של המערכת, לא מחליף אותם
     fonts = (f":fontsdir='{_escape(FONTS_DIR)}'"
              if FONTS_DIR.is_dir() else "")
