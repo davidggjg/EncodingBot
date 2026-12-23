@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -720,10 +721,42 @@ class Style:
     look: str = ""
 
 
+# דצמבר 2026: אחרי שהגודל הושווה, המשתמש: "שלהם נראה כתב [עבה] הרבה
+# יותר". נמדד על אותו משפט: אצל המקצוענים 31% משטח השורה הוא דיו לבן,
+# ב-Noto Sans Hebrew Bold רק 26.5%, וגם השורה רחבה יותר. הגרסה Black
+# הצרה (SemiCondensed) נותנת 33% ושורה צרה ב-4% — הכי קרוב מבין
+# המשקלים שנבדקו. היא ב-fonts-noto-extra, ש-update.sh מתקין
+HEAVY_FONT = "Noto Sans Hebrew SemCond Blk"
+_HEAVY_FILE = "NotoSansHebrew-SemiCondensedBlack"
+_heavy_ok: bool | None = None
+
+
+def _heavy_installed() -> bool:
+    """האם הגופן העבה קיים. בלעדיו libass היה מחליף לגופן אקראי."""
+    global _heavy_ok
+    if _heavy_ok is None:
+        try:
+            out = subprocess.run(["fc-list"], capture_output=True, text=True,
+                                 timeout=20).stdout
+            _heavy_ok = _HEAVY_FILE in out
+        except Exception:  # noqa: BLE001
+            _heavy_ok = False
+        if not _heavy_ok:
+            log.warning("הגופן %s חסר — הכתוביות ייצרבו ב-Bold הרגיל. "
+                        "הרץ update.sh או apt-get install fonts-noto-extra",
+                        HEAVY_FONT)
+    return _heavy_ok
+
+
 def sub_style(size: str = "", font: str = "", look: str = "") -> str:
     values = SUB_SIZES.get(size or config.SUB_SIZE, SUB_SIZES["קטן"])
     name = SUB_FONTS.get(font, "") or config.SUB_FONT
     look = look or config.SUB_LOOK
+    # ברירת המחדל עוברת לגרסה העבה והצרה כשהיא מותקנת. הגופן הזה הוא
+    # כבר Black, ולכן Bold=0: עם Bold=1 יש נגנים שמעבים אותו פעם נוספת
+    bold = 1
+    if name == "Noto Sans Hebrew" and _heavy_installed():
+        name, bold = HEAVY_FONT, 0
 
     if look == "קופסה":
         # רקע שחור אטום עם מרווח נדיב סביב המילים —
@@ -741,7 +774,7 @@ def sub_style(size: str = "", font: str = "", look: str = "") -> str:
         shape = ("OutlineColour=&H00000000,BackColour=&H80000000,"
                  f"BorderStyle=1,Outline={values['outline']},Shadow=0.5")
 
-    return (f"FontName={name},FontSize={values['font']},Bold=1,"
+    return (f"FontName={name},FontSize={values['font']},Bold={bold},"
             f"PrimaryColour=&H00FFFFFF,{shape},"
             f"Alignment=2,MarginV={values['margin']}")
 

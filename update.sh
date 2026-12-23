@@ -193,6 +193,23 @@ else
   fi
 fi
 
+# ── 2a2. גופן כתוביות כבד ──────────────────────────────────────
+# כתוביות מקצועיות עבות וצרות. ‏Noto Sans Hebrew בגרסת Black צרה נמצא
+# ב-fonts-noto-extra; בלעדיו הבוט נשאר עם ה-Bold הרגיל
+head_ "גופן כתוביות"
+if fc-list 2>/dev/null | grep -q "NotoSansHebrew-SemiCondensedBlack"; then
+  ok "גופן כתוביות עבה מותקן"
+else
+  old "גופן כתוביות עבה חסר — הכתוביות ייצאו דקות יותר"
+  if [[ $MODE != check ]]; then
+    apt-get install -y fonts-noto-extra >/dev/null 2>&1 || \
+      { apt-get update >/dev/null 2>&1 && apt-get install -y fonts-noto-extra >/dev/null 2>&1; }
+    fc-cache -f >/dev/null 2>&1
+    fc-list 2>/dev/null | grep -q "NotoSansHebrew-SemiCondensedBlack" \
+      && ok "גופן כתוביות עבה הותקן" || bad "התקנת fonts-noto-extra נכשלה"
+  fi
+fi
+
 # ── 2b. מילון האיות ───────────────────────────────────────────
 head_ "מילון איות"
 SPELL_DIR="$BOT/spell"

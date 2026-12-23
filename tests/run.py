@@ -1255,7 +1255,16 @@ def _subtitle_size():
     small = media.SUB_SIZES["קטן"]
     assert small["font"] == 24, f"קטן הוא {small['font']} ולא 24"
     assert small["outline"] <= 1.5, "קו עבה הופך את השורה לגוש"
-    assert "Bold=1" in media.sub_style("קטן", "", "קו")
+    # הגופן העבה כשהוא מותקן (Bold=0 — הוא כבר Black), אחרת Bold רגיל
+    media._heavy_ok = True
+    heavy = media.sub_style("קטן", "", "קו")
+    assert f"FontName={media.HEAVY_FONT}," in heavy and "Bold=0" in heavy, heavy
+    media._heavy_ok = False
+    plain = media.sub_style("קטן", "", "קו")
+    assert "FontName=Noto Sans Hebrew," in plain and "Bold=1" in plain, plain
+    media._heavy_ok = None
+    # גופן שהמשתמש בחר במפורש לא מוחלף
+    assert "FontName=DejaVu Sans," in media.sub_style("קטן", "dejavu", "קו")
     box = media.sub_style("גדול", "", "קופסה")
     assert "BorderStyle=3" in box and "Outline=6.8" in box, box
     assert "ScaleX" not in box, "ScaleX ב-force_style נקרא כמכפיל"
