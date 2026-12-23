@@ -10,3 +10,7 @@ recordings.tmp
 live-covers/
 credits.json
 credits.tmp
+
+accounts.json
+accounts.tmp
+accounts.bad

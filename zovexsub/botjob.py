@@ -21,8 +21,8 @@ import weakref
 import zipfile
 from pathlib import Path
 
-from . import (allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
-               learn, localbot, media, memory, pipeline)
+from . import (accounts, allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
+               learn, localbot, media, memory, pipeline, swarm)
 from . import progress as prog
 from . import srt as srt_tools
 
@@ -345,6 +345,36 @@ def _note_premium_flood() -> None:
                 config.PREMIUM_FLOOD_REST / 60)
 
 
+async def _swarm(there: int, size: int, target: Path, screen: "Screen",
+                 began: float) -> bool:
+    """[ACCOUNTS] מוריד מכל החשבונות יחד. False = להמשיך במסלול הרגיל.
+
+    בכשל הקובץ ויומן החלקים נשארים על הדיסק, והמסלול של חשבון יחיד
+    ממשיך מהם במקום להתחיל מאפס
+    """
+    if size < config.TG_SWARM_FROM or not accounts.ready():
+        return False
+    try:
+        sources = await accounts.storage_views(there)
+        if len(sources) < 2:
+            log.info("רק %d חשבונות רואים את הקובץ — הורדה רגילה", len(sources))
+            return False
+
+        async def on_progress(done: int, total: int, note: str) -> None:
+            rate = done / max(0.1, time.monotonic() - began) / 1048576
+            await screen.show(
+                f"📥 מוריד · {done * 100 // max(1, total)}% · "
+                f"{done / 1048576:.0f}/{total / 1048576:.0f}MB · "
+                f"{rate:.1f}MB/s · {note}")
+
+        await swarm.download(sources, target, size, on_progress)
+        return True
+    except Exception as exc:  # noqa: BLE001 — המסלול הרגיל ממשיך מכאן
+        log.warning("ההורדה מכמה חשבונות נכשלה (%s: %s) — חשבון יחיד",
+                    type(exc).__name__, exc)
+        return False
+
+
 async def _via_storage(chat_id, source_message: int, size: int,
                        target: Path, screen: "Screen") -> bool:
     """מוריד בחשבון משתמש, דרך ערוץ האחסון. מחזיר False כדי ליפול הלאה.
@@ -366,7 +396,8 @@ async def _via_storage(chat_id, source_message: int, size: int,
     # אין ממילא מגבלת גודל כמו להעלאה — כל חשבון שרואה את ההודעה
     # יכול להוריד אותה
     rest = _account_rested()
-    if rest:
+    # התקרה היא של חשבון אחד. כשיש עוד חשבונות הם ממשיכים בלעדיו
+    if rest and not accounts.ready():
         log.info("מסלול החשבון בהמתנה עוד %.0f דקות (תקרת מהירות) — "
                  "ישר למסלול הבוט", rest / 60)
         return False
@@ -401,6 +432,9 @@ async def _via_storage(chat_id, source_message: int, size: int,
         log.warning("ההעברה לאחסון נכשלה (%s: %s) — מסלול הבוט",
                     type(exc).__name__, exc)
         return False
+
+    if await _swarm(there, size, target, screen, began):
+        return True
 
     workers = fastio._connections(size, max(1, config.TG_CONNECTIONS))
     me = await user.get_me()

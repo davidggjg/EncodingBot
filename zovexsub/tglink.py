@@ -21,7 +21,7 @@ from pathlib import Path
 
 from telethon.tl import types
 
-from . import botapi, config, fastio, localbot
+from . import accounts, botapi, config, fastio, localbot, swarm
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +94,32 @@ async def locate(ref, msg_id: int):
         log.info("קישור טלגרם: חשבון %s רואה את %s אבל אין הודעה %s",
                  which, ref, msg_id)
     return None
+
+
+async def _together(ref, msg_id: int, message, size: int, dst: Path,
+                    on_progress) -> bool:
+    """[ACCOUNTS] מוריד יחד עם החשבונות הנוספים שחברים באותה קבוצה.
+
+    הם רק מאיצים הודעה שאחד החשבונות הקבועים כבר מצא. הם לא מרחיבים את
+    מה שקישור יכול לפתוח: מורשים אחרים לא מקבלים גישה לקבוצות שלהם
+    """
+    if size < config.TG_SWARM_FROM or not accounts._live():
+        return False
+
+    async def fetch(client):
+        return await client.get_messages(await _entity(client, ref), ids=msg_id)
+    try:
+        sources = await accounts.views(fetch)
+        same = swarm._identity(message.media)
+        sources = [s for s in sources if swarm._identity(s.media) == same]
+        if len(sources) < 2:
+            return False
+        await swarm.download(sources, dst, size, on_progress)
+        return True
+    except Exception as exc:  # noqa: BLE001 — המסלול הרגיל ממשיך מכאן
+        log.warning("הורדה מכמה חשבונות נכשלה (%s: %s) — חשבון יחיד",
+                    type(exc).__name__, exc)
+        return False
 
 
 def protected(entity, message) -> bool:
@@ -172,7 +198,8 @@ async def handle(chat_id, text: str) -> None:
                               f"{done / 1048576:.0f}/{(total or size) / 1048576:.0f}MB · "
                               f"{pct}%" + (f" · {note}" if note else ""))
 
-        await fastio.download(client, message, dst, on_progress=on_progress)
+        if not await _together(ref, msg_id, message, size, dst, on_progress):
+            await fastio.download(client, message, dst, on_progress=on_progress)
         caption = (message.message or "").strip()[:1000]
 
         if _is_video(message):

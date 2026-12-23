@@ -641,6 +641,16 @@ TG_PIPELINE = _int("TG_PIPELINE", 1)
 # הורדה שהגיעה ל-69 אחוזים הסתיימה בשגיאה וכל הבייטים נזרקו
 TG_REVIVALS = _int("TG_REVIVALS", 4)
 
+# [ACCOUNTS] הורדה מכמה חשבונות יחד (swarm.py). סך החיבורים מתחלק בין
+# החשבונות ובין ההורדות שרצות; כל חשבון לעולם לא עובר את TG_CONNECTIONS
+TG_SWARM_TOTAL = _int("TG_SWARM_TOTAL", 64)
+# קובץ קטן יורד בחשבון אחד: פתיחת חיבורים בכמה חשבונות ארוכה ממנו
+TG_SWARM_FROM = _int("TG_SWARM_FROM", 32 * 1024 * 1024)
+# אחרי כמה שניות חלק שעוד בדרך מתבקש גם מחשבון אחר, כשהתור כבר ריק
+TG_SWARM_STEAL = float(os.getenv("TG_SWARM_STEAL") or 15)
+# כמה פעמים חשבון שנפל נפתח מחדש באותה הורדה
+TG_SWARM_LIVES = _int("TG_SWARM_LIVES", 3)
+
 TG_FLOOD_MAX = float(os.getenv("TG_FLOOD_MAX") or 120)
 # תקרה עליונה לבקשות באוויר, שווה למספר החיבורים
 TG_INFLIGHT_MAX = _int("TG_INFLIGHT_MAX", 16)

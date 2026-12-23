@@ -924,6 +924,10 @@ async def main() -> None:
     # הבוט והחשבון הרגיל עולים כאן. כשאחד מהם חסר או נכשל, הכל ממשיך
     # לעבוד בדיוק כמו קודם עם חשבון ה-Premium בלבד
     await botapi.start(client)
+    # [ACCOUNTS] החשבונות שנוספו מהבוט. ברקע: חשבון שלא עונה לא מעכב עלייה
+    from . import accounts
+    _accounts_task = asyncio.create_task(accounts.start())
+    _background.add(_accounts_task)
     # מסלול הבוט: כפתורים, וקריאת הסרטון מהדיסק בלי הורדה. הוא נפרד
     # לגמרי ממסלול חשבון המשתמש, שממשיך לעבוד כרגיל במקביל
     if localbot.available():

@@ -322,7 +322,7 @@ async def _init_sender(client, sender, query=None) -> None:
 
 
 async def _open_senders(client, dc_id: int, count: int, *,
-                        media_ok: bool = False) -> list:
+                        media_ok: bool = False, on_open=None) -> list:
     """פותח count חיבורים נפרדים ל-DC של טלגרם.
 
     טלתון מחזיק חיבור אחד לכל DC — קובץ ב-DC הביתי עובר דרך
@@ -334,6 +334,9 @@ async def _open_senders(client, dc_id: int, count: int, *,
     משלו, ועשרים מהם לקחו מעל שבעים שניות — יותר מהתקרה שמפילה את
     המסלול כולו לגיבוי. הראשון עדיין נפתח לבדו, כי הוא זה שמייצא את
     ההרשאה ויוצר את המפתח שכל השאר חולקים.
+
+    on_open(sender) נקרא על כל חיבור ברגע שהוא מוכן, כדי שיתחיל לעבוד בלי
+    לחכות לאחרים. אז גם כשל באמצע הפתיחה אינו סוגר את אלה שכבר עובדים.
     """
     dc = await client._get_dc(dc_id)
     # נקרא רק אחרי _get_dc, שהוא זה שממלא את help.getConfig.
@@ -422,6 +425,8 @@ async def _open_senders(client, dc_id: int, count: int, *,
                 id=auth.id, bytes=auth.bytes)
             await first.send(functions.InvokeWithLayerRequest(LAYER, init))
             key = first.auth_key
+        if on_open:
+            on_open(first)
 
         if count > 1 and config.TG_OPEN_PARALLEL:
             rest = await asyncio.gather(
@@ -435,6 +440,8 @@ async def _open_senders(client, dc_id: int, count: int, *,
                     log.warning("חיבור נוסף נכשל: %s", item)
                 else:
                     senders.append(item)
+                    if on_open:
+                        on_open(item)
         else:
             # סדרתי, וזו ברירת המחדל. הפתיחה המקבילית נראתה נכונה
             # אבל נמדדה גרועה: אותו קובץ ירד ב-7.5MB/s כשהחיבורים
@@ -453,7 +460,13 @@ async def _open_senders(client, dc_id: int, count: int, *,
                                 "החיבורים בכתובת הרגילה", exc)
                     media = None
                     senders.append(await one(key))
-    except Exception:
+                if on_open:
+                    on_open(senders[-1])
+    except Exception as exc:  # noqa: BLE001
+        if on_open and len(senders) > 1:
+            log.warning("נפתחו רק %d מתוך %d חיבורים (%s)", len(senders),
+                        count, exc)
+            return senders
         await _close_senders(senders)
         raise
 

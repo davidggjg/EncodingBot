@@ -7863,6 +7863,337 @@ def _():
         hebrew.build_hebrew)
 
 
+def _swarm_world(size: int, plans: dict):
+    """חשבונות מדומים. plans: שם ← פונקציה(מספר בקשה) שמחזירה בייטים,
+    זורקת, או ממתינה לפני התשובה."""
+    import os as _os
+    from types import SimpleNamespace
+    from telethon.tl import types
+    from zovexsub import swarm
+    truth = _os.urandom(size)
+    served = {name: 0 for name in plans}
+
+    class Sender:
+        def __init__(self, name):
+            self.name = name
+
+        async def _answer(self, req):
+            await plans[self.name](served[self.name])
+            served[self.name] += 1
+            return SimpleNamespace(bytes=truth[req.offset:req.offset + req.limit])
+
+        def send(self, req):
+            return asyncio.ensure_future(self._answer(req))
+
+        async def disconnect(self):
+            pass
+
+    async def opener(client, dc, count, *, media_ok=False, on_open=None):
+        out = [Sender(client.name) for _ in range(count)]
+        for sender in out:
+            on_open(sender)
+        return out
+
+    def source(name, doc_id=7, note=None):
+        doc = types.Document(id=doc_id, access_hash=hash(name) % 1000,
+                             file_reference=name.encode(), date=None,
+                             mime_type="video/mp4", size=size, dc_id=2,
+                             attributes=[])
+        client = SimpleNamespace(name=name, session=SimpleNamespace(dc_id=2))
+        return swarm.Source(client, types.MessageMediaDocument(document=doc),
+                            name, note)
+    return truth, served, opener, source
+
+
+@check("הורדה מכמה חשבונות: מוגבל, מת ותקוע לא מעכבים את השאר, והקובץ זהה בית לבית")
+def _():
+    # [ACCOUNTS]
+    from zovexsub import fastio, swarm
+
+    class Rested:
+        rests, moves = [], []
+
+        def resting(self, seconds, premium):
+            self.rests.append((seconds, premium))
+
+        def moved(self, got, spent):
+            self.moves.append(got)
+
+    async def good(n):
+        await asyncio.sleep(0.01)
+
+    async def limited(n):
+        await asyncio.sleep(0.01)
+        if n >= 2:
+            raise RuntimeError("RPCError 420: FLOOD_PREMIUM_WAIT_50 (caused by GetFile)")
+
+    async def dead(n):
+        raise ConnectionError("נפל")
+
+    async def stuck(n):
+        await asyncio.sleep(600)
+
+    size = 40 * 1024 * 1024 + 12345
+    truth, served, opener, source = _swarm_world(size, {
+        "a": good, "b": good, "slow": limited, "dead": dead, "stuck": stuck})
+    was = (fastio._open_senders, config.TG_SWARM_STEAL)
+    fastio._open_senders, config.TG_SWARM_STEAL = opener, 0.3
+    dst = Path(tempfile.mkdtemp()) / "x.mp4"
+    note = Rested()
+    try:
+        began = time.monotonic()
+        shares = asyncio.run(swarm.download(
+            [source("a"), source("b"), source("slow", note=note),
+             source("dead"), source("stuck")], dst, size))
+        assert dst.read_bytes() == truth, "הקובץ אינו זהה למקור"
+        assert time.monotonic() - began < 15, "חשבון תקוע עיכב את ההורדה"
+        assert shares["a"] and shares["b"] and not shares["dead"]
+        assert not shares["stuck"] and sum(shares.values()) == size, shares
+        assert note.rests == [(51.0, True)], note.rests
+        assert not fastio._ledger_path(dst).exists()
+    finally:
+        fastio._open_senders, config.TG_SWARM_STEAL = was
+
+
+@check("הורדה מכמה חשבונות שנכשלה משאירה את החלקים, והבאה ממשיכה מהם")
+def _():
+    # [ACCOUNTS]
+    from zovexsub import fastio, swarm
+    size = 40 * 1024 * 1024
+    phase = {"broken": True}
+
+    async def flaky(n):
+        await asyncio.sleep(0.001)
+        if phase["broken"] and n >= 10:
+            raise RuntimeError("FLOOD_WAIT_9999")
+    truth, served, opener, source = _swarm_world(size, {"a": flaky, "b": flaky})
+    was = fastio._open_senders
+    fastio._open_senders = opener
+    dst = Path(tempfile.mkdtemp()) / "x.mp4"
+    try:
+        try:
+            asyncio.run(swarm.download([source("a"), source("b")], dst, size))
+            assert False, "הסתיים בלי שגיאה"
+        except RuntimeError as exc:
+            assert "האטה את כל החשבונות" in str(exc), exc
+        first = sum(served.values())
+        assert first and fastio._ledger_path(dst).exists()
+        phase["broken"] = False
+        asyncio.run(swarm.download([source("a"), source("b")], dst, size))
+        assert dst.read_bytes() == truth
+        assert sum(served.values()) == -(-size // fastio._parts(size)), served
+        # קובץ אחר לעולם לא מתערבב
+        mixed = [source("a"), source("b", doc_id=8)]
+        assert [s.name for s in swarm.matching(mixed)] == ["a"]
+    finally:
+        fastio._open_senders = was
+
+
+@check("חיבור חשבון מהבוט: מנהל בלבד, קוד בכפתורים, סיסמה נמחקת, והסשן לא נחשף")
+def _():
+    # [ACCOUNTS]
+    from types import SimpleNamespace
+    from telethon import errors
+    from zovexsub import accounts, allowlist, botapi, botmenu, localbot
+    secret, boss, log_ = "SESSION-SECRET", 500, []
+    shown: list[str] = []
+    calls: list[tuple] = []
+
+    class Session:
+        def save(self):
+            return secret
+
+    class Client:
+        live = 0
+
+        def __init__(self):
+            self.session, self.signed = Session(), False
+            self.up = False
+
+        async def connect(self):
+            self.up = True
+
+        async def disconnect(self):
+            self.up = False
+
+        def is_connected(self):
+            return self.up
+
+        async def get_me(self):
+            return SimpleNamespace(id=900, first_name="<דני>", username=None,
+                                   premium=False)
+
+        async def send_code_request(self, phone):
+            log_.append(("phone", phone))
+            return SimpleNamespace(phone_code_hash="h", type=type(
+                "SentCodeTypeApp", (), {"length": 5})())
+
+        async def sign_in(self, phone=None, code=None, *, password=None,
+                          phone_code_hash=None):
+            if password is None:
+                log_.append(("code", code))
+                if code != "80351":
+                    raise errors.PhoneCodeInvalidError(None)
+                raise errors.SessionPasswordNeededError(None)
+            log_.append(("password", password))
+
+        async def log_out(self):
+            log_.append(("logout",))
+            return True
+
+    async def fake_edit(chat, mid, text, *, buttons="", quiet=False):
+        shown.append(text + buttons)
+        return {}
+
+    async def fake_say(chat, text, *, buttons="", reply_to=0):
+        shown.append(text + buttons)
+        return {"message_id": 50}
+
+    async def fake_call(method, read=0, **fields):
+        calls.append((method, fields))
+        return {}
+
+    async def fake_storage(client):
+        return "peer" if client is not None else None
+
+    async def settle():
+        for _ in range(200):
+            await asyncio.sleep(0)
+            if len(accounts._tasks) <= (1 if accounts._login else 0):
+                return
+
+    def msg(text, mid, who=boss):
+        return {"text": text, "message_id": mid, "from": {"id": who},
+                "chat": {"id": who}}
+
+    was = (accounts.PATH, accounts._client, localbot.edit, localbot.say,
+           localbot.call, botapi.storage, config.BOT_OWNER, config.STORAGE_CHAT)
+    accounts.PATH = Path(tempfile.mkdtemp()) / "accounts.json"
+    accounts._client = lambda session="", updates=False: Client()
+    localbot.edit, localbot.say, localbot.call = fake_edit, fake_say, fake_call
+    botapi.storage = fake_storage
+    config.BOT_OWNER, config.STORAGE_CHAT = boss, "-100123"
+    accounts._extra.clear()
+
+    async def scene():
+        # זר: לא תפריט, לא לחיצה, לא הודעה
+        assert not await botmenu._owner_command(msg("/accounts", 1, who=7))
+        await accounts.press(7, 7, 50, "acc:add")
+        await accounts.press(boss, -100, 50, "acc:add")      # בקבוצה — לא
+        await settle()
+        assert accounts._login is None and not shown
+        assert not await accounts.take_text(msg("+972529876543", 2))
+
+        assert await botmenu._owner_command(msg("/accounts", 3))
+        await accounts.press(boss, boss, 50, "acc:add")
+        await settle()
+        assert accounts._login is not None
+        # קישור באמצע אינו נבלע, ומישהו אחר אינו נקלט
+        assert not await accounts.take_text(msg("https://x.com/a", 4))
+        assert not await accounts.take_text(msg("+972529876543", 5, who=7))
+        assert await accounts.take_text(msg("052-987 6543", 6))
+        await settle()
+        assert ("phone", "+972529876543") in log_
+        for digit in "99999":
+            await accounts.press(boss, boss, 50, f"acc:d:{digit}")
+        await settle()
+        assert "הקוד לא נכון" in shown[-1]
+        for digit in "809x351":
+            await accounts.press(boss, boss, 50, f"acc:d:{digit}")
+        await settle()
+        assert ("code", "80351") in log_, log_
+        assert accounts._login.stage == "password"
+        assert await accounts.take_text(msg("hunter2", 8))
+        await settle()
+        assert ("password", "hunter2") in log_
+        assert accounts._login is None and accounts.ready()
+        gone = [f["message_id"] for m, f in calls if m == "deleteMessage"]
+        assert gone == [6, 8], gone                  # הטלפון והסיסמה נמחקו
+        assert accounts.PATH.stat().st_mode & 0o777 == 0o600
+        everything = "".join(shown)
+        for hidden in (secret, "hunter2", "+972529876543", "80351"):
+            assert hidden not in everything, "סוד הוצג בצ'אט"
+        assert secret not in repr(accounts._extra[900])
+        assert "&lt;דני&gt;" in shown[-1]
+        # שורד הפעלה מחדש
+        accounts._extra.clear()
+        await accounts.start()
+        assert accounts._extra[900].session == secret and accounts.ready()
+        await accounts.press(boss, boss, 50, "acc:flip:900")
+        await settle()
+        assert not accounts.ready()
+        await accounts.press(boss, boss, 50, "acc:drop:900")
+        await settle()
+        assert not accounts._extra and ("logout",) in log_
+        assert secret not in accounts.PATH.read_text()
+        # ביטול באמצע סוגר, וקובץ פגום אינו נדרס
+        await accounts.press(boss, boss, 50, "acc:add")
+        await settle()
+        await accounts.press(boss, boss, 50, "acc:cancel")
+        await settle()
+        assert accounts._login is None
+        accounts.PATH.write_text("{broken")
+        accounts.load()
+        assert accounts.PATH.with_suffix(".bad").read_text() == "{broken"
+        for task in list(accounts._tasks):
+            task.cancel()
+    try:
+        asyncio.run(scene())
+        assert "accounts" in dict(botmenu.OWNER_COMMANDS)
+        assert "/accounts" in botmenu.ADMIN_MENU
+        ignored = (Path(__file__).resolve().parents[1] / ".gitignore").read_text()
+        assert "accounts.json" in ignored, "הסשנים עלולים להיכנס לגיט"
+    finally:
+        (accounts.PATH, accounts._client, localbot.edit, localbot.say,
+         localbot.call, botapi.storage, config.BOT_OWNER,
+         config.STORAGE_CHAT) = was
+        accounts._extra.clear()
+        accounts._login = None
+
+
+@check("פתיחת חיבורים הדרגתית: כל חיבור עובד מיד, וכשל באמצע לא סוגר את הקודמים")
+def _():
+    # [ACCOUNTS]
+    from types import SimpleNamespace
+    from zovexsub import fastio
+    made, closed, seen = [], [], []
+
+    class FakeSender:
+        def __init__(self, key, loggers=None):
+            self.auth_key = key
+
+        async def connect(self, conn):
+            if len(made) == 3:
+                raise ConnectionError("נדחה")
+            made.append(self)
+
+        async def disconnect(self):
+            closed.append(self)
+
+    class Client:
+        _log = _proxy = None
+        session = SimpleNamespace(dc_id=2, auth_key=b"k")
+
+        async def _get_dc(self, dc):
+            return SimpleNamespace(id=2, ip_address="x", port=443)
+
+        def _connection(self, *a, **k):
+            return None
+    was = fastio.MTProtoSender
+    fastio.MTProtoSender = FakeSender
+    try:
+        got = asyncio.run(fastio._open_senders(Client(), 2, 6, on_open=seen.append))
+        assert got == seen == made and len(got) == 3 and not closed
+        made.clear()
+        try:                       # בלי on_open ההתנהגות הקודמת נשמרת
+            asyncio.run(fastio._open_senders(Client(), 2, 6))
+            assert False
+        except ConnectionError:
+            assert len(closed) == 3
+    finally:
+        fastio.MTProtoSender = was
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

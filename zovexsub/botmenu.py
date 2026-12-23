@@ -525,6 +525,11 @@ async def _press(query: dict) -> None:
                                 "✍️ <b>עם קרדיט</b> — מוסיף לפתיחה…" if yes
                                 else "⬇️ <b>בלי קרדיט</b> — עולה כמו שהוא")
         return
+    # [ACCOUNTS] חשבונות ההורדה. ‏press בודק בעצמו שזה המנהל
+    if data.startswith("acc:"):
+        from . import accounts
+        await accounts.press(_who(query)[0], chat_here, message_id, data)
+        return
     # [CREDITS] בחירת קרדיט מ-/credit
     if data.startswith("crd:"):
         await _credit_press(query, data, chat_here, message_id)
@@ -827,6 +832,8 @@ async def _permitted(payload: dict, kind: str) -> bool:
 
 ADMIN_MENU = (
     "<b>🛠️ תפריט מנהל</b>\n\n"
+    "<b>👤 חשבונות הורדה</b>\n"
+    "/accounts — חשבונות מחוברים, הוספה והסרה\n\n"
     "<b>🔑 מפתחות</b>\n"
     "/keys — רשימה ושימוש · /testkeys — בדיקה אמיתית של כולם\n"
     "<code>/addkey מפתח</code> — הוספה, בלי הפעלה מחדש\n"
@@ -853,6 +860,7 @@ ADMIN_MENU = (
 # הפקודות שמופיעות בתפריט "/" של טלגרם — רק בצ'אט של המנהל
 OWNER_COMMANDS = [
     ("admin", "תפריט מנהל"),
+    ("accounts", "חשבונות הורדה"),
     ("keys", "מפתחות ושימוש"),
     ("testkeys", "בדיקת כל המפתחות"),
     ("addkey", "הוספת מפתח"),
@@ -906,6 +914,13 @@ async def _owner_command(message: dict) -> bool:
 
         await keyadmin.handle(name, text, chat, message.get("message_id") or 0,
                               localbot.say, delete)
+        return True
+    if name in ("/accounts", "/account"):
+        from . import accounts
+        if chat != who:
+            await localbot.say(chat, "את החשבונות מנהלים רק בצ'אט הפרטי עם הבוט.")
+            return True
+        await accounts.open_menu(chat)
         return True
     if name in ("/admin", "/menu"):
         await localbot.say(chat, ADMIN_MENU)
@@ -1284,6 +1299,10 @@ async def _incoming(message: dict) -> None:
     """
     chat = (message.get("chat") or {}).get("id")
     if not chat:
+        return
+    # לפני הכול: מספר טלפון או סיסמה של חשבון שהמנהל מחבר עכשיו
+    from . import accounts
+    if await accounts.take_text(message):
         return
     if await _owner_command(message):
         return
