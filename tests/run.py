@@ -1266,6 +1266,9 @@ def _subtitle_size():
     assert "blur" not in src.read_text(encoding="utf-8")
     flt = media._video_filters(src, None, media.Style(look="קו"))
     assert "a.soft.srt" in flt, flt
+    # הגופן העבה מגיע עם הקוד ונטען דרך fontsdir
+    assert (media.FONTS_DIR / "NotoSansHebrew-SemiCondensedBlack.ttf").is_file()
+    assert ":fontsdir='" in flt and "/fonts'" in flt, flt
     assert "soft" not in media._video_filters(src, None, media.Style(look="קופסה"))
     # הגופן העבה כשהוא מותקן (Bold=0 — הוא כבר Black), אחרת Bold רגיל
     media._heavy_ok = True

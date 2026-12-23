@@ -730,25 +730,29 @@ class Style:
 # יותר". נמדד על אותו משפט: אצל המקצוענים 31% משטח השורה הוא דיו לבן,
 # ב-Noto Sans Hebrew Bold רק 26.5%, וגם השורה רחבה יותר. הגרסה Black
 # הצרה (SemiCondensed) נותנת 33% ושורה צרה ב-4% — הכי קרוב מבין
-# המשקלים שנבדקו. היא ב-fonts-noto-extra, ש-update.sh מתקין
+# המשקלים שנבדקו. הקובץ עצמו (27KB, רישיון OFL) נמצא בתיקייה fonts
+# שבמאגר ונטען דרך fontsdir: התקנת fonts-noto-extra נכשלה בשרת, וגופן
+# שמגיע עם הקוד אינו תלוי באף חבילה
 HEAVY_FONT = "Noto Sans Hebrew SemCond Blk"
 _HEAVY_FILE = "NotoSansHebrew-SemiCondensedBlack"
+FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
 _heavy_ok: bool | None = None
 
 
 def _heavy_installed() -> bool:
-    """האם הגופן העבה קיים. בלעדיו libass היה מחליף לגופן אקראי."""
+    """האם הגופן העבה זמין. בלעדיו libass היה מחליף לגופן אקראי."""
     global _heavy_ok
     if _heavy_ok is None:
-        try:
-            out = subprocess.run(["fc-list"], capture_output=True, text=True,
-                                 timeout=20).stdout
-            _heavy_ok = _HEAVY_FILE in out
-        except Exception:  # noqa: BLE001
-            _heavy_ok = False
+        _heavy_ok = (FONTS_DIR / f"{_HEAVY_FILE}.ttf").is_file()
         if not _heavy_ok:
-            log.warning("הגופן %s חסר — הכתוביות ייצרבו ב-Bold הרגיל. "
-                        "הרץ update.sh או apt-get install fonts-noto-extra",
+            try:
+                out = subprocess.run(["fc-list"], capture_output=True,
+                                     text=True, timeout=20).stdout
+                _heavy_ok = _HEAVY_FILE in out
+            except Exception:  # noqa: BLE001
+                _heavy_ok = False
+        if not _heavy_ok:
+            log.warning("הגופן %s חסר — הכתוביות ייצרבו ב-Bold הרגיל",
                         HEAVY_FONT)
     return _heavy_ok
 
@@ -943,7 +947,10 @@ def _video_filters(srt: Path, credit: Path | None,
     look = sub_style(style.size, style.font, style.look)
     if (style.look or config.SUB_LOOK) == "קו":
         srt = soft_copy(srt)
-    filters.append(f"subtitles='{_escape(srt)}':force_style='{look}'")
+    # fontsdir מוסיף את הגופנים שבמאגר לאלה של המערכת, לא מחליף אותם
+    fonts = (f":fontsdir='{_escape(FONTS_DIR)}'"
+             if FONTS_DIR.is_dir() else "")
+    filters.append(f"subtitles='{_escape(srt)}'{fonts}:force_style='{look}'")
     if credit:
         filters.append(f"subtitles='{_escape(credit)}'")
     return ",".join(filters)
