@@ -936,6 +936,9 @@ async def main() -> None:
         # ה-Bot API היה חי והעדכונים הצטברו אצלו בלי שאיש קורא אותם
         botjob.install()
         botmenu.start()
+        from . import unsent
+        _unsent_task = asyncio.create_task(unsent.announce())
+        _background.add(_unsent_task)
         # למידה בזמן מת: רצה ברקע, רק כשאף עבודה אינה פעילה
         from . import idle
         _idle_task = asyncio.create_task(idle.run_forever(

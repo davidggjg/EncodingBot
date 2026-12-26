@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 
 from . import (accounts, allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
-               learn, localbot, media, memory, pipeline, swarm)
+               learn, localbot, media, memory, pipeline, swarm, unsent)
 from . import progress as prog
 from . import srt as srt_tools
 
@@ -127,6 +127,10 @@ _task_job: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _input_owner: dict[int, str] = {}
 
 
+# משימות שהמשתמש עצר בעצמו. ביטול אחר (הבוט יורד) לא מוחק סרט מוכן
+_user_stopped: weakref.WeakSet = weakref.WeakSet()
+
+
 def _job_id(work) -> str:
     return Path(work).name if work else ""
 
@@ -170,6 +174,7 @@ async def stop(chat_id, job: str = "") -> None:
         return
     log.warning("המשתמש עצר %d עבודות בצ'אט %s", len(tasks), chat_id)
     for task in tasks:
+        _user_stopped.add(task)
         task.cancel()
     await localbot.say(chat_id, "🛑 העבודה נעצרה." if len(tasks) == 1
                        else f"🛑 נעצרו {len(tasks)} עבודות.")
@@ -195,6 +200,7 @@ async def _stop_one(chat: int, job: str) -> None:
                           force=True)
     for task in tasks:
         _jobs.get(chat, set()).discard(task)
+        _user_stopped.add(task)
         task.cancel()
     _publish()
     if owned:
@@ -1661,6 +1667,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
     # מכל. הן רצות מנותקות מהתפריט, ולכן יש להן משימה משלהן לבטל
     claim(chat_id, work)
     dst = work / f"{source.stem}.he.mp4"
+    held = ""
     try:
         said_fallback = False
         # אותו מנוע התקדמות של שאר הצינור, ולא טקסט שנבנה כאן ביד.
@@ -1706,6 +1713,9 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         await media.burn(source, srt_path, dst, on_progress=on_burn,
                          style=style, profile=profile,
                          track=getattr(choice, "track", 0) or 0)
+        # [UNSENT] הצריבה הצליחה. מכאן הקובץ נמחק רק אחרי שנמסר
+        burned_caption = _with_name("🔥 וידאו עם כתוביות צרובות", work)
+        held, dst = await unsent.hold(chat_id, dst, burned_caption)
         info = await media.probe(dst)
         stream = next((s for s in info.get("streams", [])
                        if s.get("codec_type") == "video"), {})
@@ -1745,7 +1755,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
                 log.info("תצוגה מקדימה: תמונה שנשלחה תוך כדי הצריבה")
             # תמונה שהמשתמש שלח גוברת על פריים מהסרטון
             poster, full_cover = chosen_poster, chosen_full
-            burned_caption = _with_name("🔥 וידאו עם כתוביות צרובות", work)
+            unsent.add_cover(held, full_cover)
             if poster is not None and poster.exists():
                 log.info("תצוגה מקדימה: תמונה שהמשתמש שלח")
             else:
@@ -1779,6 +1789,8 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
                     width=int(stream.get("width", 0) or 0),
                     height=int(stream.get("height", 0) or 0),
                     thumb=poster, cover=full_cover)
+            unsent.drop(held)
+            held = ""
         finally:
             if pulse is not None:
                 pulse.cancel()
@@ -1787,12 +1799,16 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         screen.buttons = ""
         await screen.show("✅ הסתיים — הסרטון נשלח למטה", force=True)
     except asyncio.CancelledError:
-        log.warning("הצריבה בוטלה על ידי המשתמש")
+        log.warning("הצריבה בוטלה")
+        if asyncio.current_task() in _user_stopped:
+            unsent.drop(held)
         raise
     except Exception as exc:  # noqa: BLE001
         log.exception("הצריבה בבוט נכשלה")
         screen.buttons = ""
         await screen.show(f"❌ {exc}", force=True)
+        if held:
+            await unsent.failed(chat_id, held)
     finally:
         release(chat_id)
         # רק התמונה של העבודה הזאת. התמונה של הסרט הבא בתור, אם כבר
@@ -1929,17 +1945,17 @@ def default_caption(path: Path) -> str:
     return "🎬"
 
 
-async def send_file(chat_id, raw_path: str) -> None:
+async def send_file(chat_id, raw_path: str) -> bool:
     """/sendfile נתיב [| כיתוב] — מעלה קובץ מוכן מהשרת, למנהל בלבד.
 
     בודק שהאורך תקין ומתקן בלי קידוד אם לא, ומעלה עם פוסטר: תמונה בשם
-    cover/poster/full באותה תיקייה, אחרת פריים מהסרטון
+    cover/poster/full באותה תיקייה, אחרת פריים מהסרטון. מחזיר אם הועלה
     """
     raw_path, _, wanted = raw_path.partition("|")
     path = Path(raw_path.strip().strip("'\"")).expanduser()
     if not path.is_file():
         await localbot.say(chat_id, "❌ לא נמצא קובץ:\n" + localbot.code(str(path)))
-        return
+        return False
     note = await localbot.say(chat_id, f"📦 בודק את {localbot.code(path.name)}…")
     screen = Screen(chat_id, note.get("message_id", 0))
     claim(chat_id)
@@ -1983,11 +1999,13 @@ async def send_file(chat_id, raw_path: str) -> None:
                 height=int(stream.get("height", 0) or 0), thumb=poster,
                 cover=full_cover)
         await screen.show("✅ הועלה", force=True)
+        return True
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
         log.exception("שליחת קובץ מהשרת נכשלה")
         await screen.show(f"❌ {localbot.escape(str(exc))}", force=True)
+        return False
     finally:
         release(chat_id)
         # רק תיקיית העבודה הזמנית. הקובץ עצמו והתיקון נשארים בשרת

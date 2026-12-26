@@ -530,6 +530,12 @@ async def _press(query: dict) -> None:
         from . import accounts
         await accounts.press(_who(query)[0], chat_here, message_id, data)
         return
+    # [UNSENT] סרט צרוב ששמור כי ההעלאה נכשלה
+    if data.startswith("uns:"):
+        from . import unsent
+        _detach(unsent.press(_who(query)[0], chat_here, message_id, data,
+                             on_sendfile), "סרט שמור")
+        return
     # [CREDITS] בחירת קרדיט מ-/credit
     if data.startswith("crd:"):
         await _credit_press(query, data, chat_here, message_id)
@@ -854,13 +860,15 @@ ADMIN_MENU = (
     "<code>/unrecord מזהה</code>\n\n"
     "<b>🎬 קבצים</b>\n"
     "<code>/cut נתיב טווחים</code> — חיתוך פרסומות · "
-    "<code>/sendfile נתיב | כיתוב</code> — שליחת קובץ מהשרת"
+    "<code>/sendfile נתיב | כיתוב</code> — שליחת קובץ מהשרת\n"
+    "/unsent — סרטים צרובים שההעלאה שלהם נכשלה"
 )
 
 # הפקודות שמופיעות בתפריט "/" של טלגרם — רק בצ'אט של המנהל
 OWNER_COMMANDS = [
     ("admin", "תפריט מנהל"),
     ("accounts", "חשבונות הורדה"),
+    ("unsent", "סרטים שלא נשלחו"),
     ("keys", "מפתחות ושימוש"),
     ("testkeys", "בדיקת כל המפתחות"),
     ("addkey", "הוספת מפתח"),
@@ -930,6 +938,10 @@ async def _owner_command(message: dict) -> bool:
         rest = text.split(None, 1)[1] if len(parts) > 1 else ""
         if on_cut is not None:
             asyncio.create_task(on_cut(chat, rest))
+        return True
+    if name == "/unsent":
+        from . import unsent
+        await unsent.listing(chat)
         return True
     if name == "/sendfile":
         where = text.split(None, 1)[1] if len(parts) > 1 else ""

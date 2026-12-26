@@ -420,6 +420,8 @@ SHRINK_PRESET = os.getenv("SHRINK_PRESET") or "fast"
 TG_HARD_LIMIT_MB = _int("TG_HARD_LIMIT_MB", 4000)
 # קבצי שידור חי נשמרים כאן ואינם נמחקים אוטומטית
 RECORD_KEEP_DIR = os.getenv("RECORD_KEEP_DIR") or "/opt/zovexsub/live-saved"
+# סרט צרוב מחכה כאן עד שנמסר (unsent.py). מחוץ ל-WORK_DIR, שמתנקה בעלייה
+UNSENT_DIR = os.getenv("UNSENT_DIR") or "/opt/zovexsub/unsent"
 # הורדה שלא גדלה כל כך הרבה שניות נחשבת תקועה ומופעלת מחדש
 RECORD_STALL_SECONDS = _int("RECORD_STALL_SECONDS", 75)
 # כמה אחורה מותר למשוך חתיכות כשהבוט התחיל באיחור. בשרתי כאן נמדד

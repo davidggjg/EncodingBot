@@ -38,6 +38,7 @@ except ModuleNotFoundError as missing:                                 # noqa: E
 # ואז בדיקת סבבי ההצלה הפעילה את השירות ותרגמה בו באמת
 config.LOCAL_LLM_URL = ""
 config.LOCAL_LLM_SERVICE = ""
+config.UNSENT_DIR = tempfile.mkdtemp(prefix="zovex-unsent-")
 config.OPENROUTER_API_KEYS = []
 config.GROQ_TRANSLATE_MODEL = ""
 
@@ -8192,6 +8193,142 @@ def _():
             assert len(closed) == 3
     finally:
         fastio.MTProtoSender = was
+
+
+@check("סרט צרוב נמחק רק אחרי שנמסר: כשל, הפעלה מחדש, שליחה חוזרת ועצירה")
+def _():
+    # [UNSENT]
+    from types import SimpleNamespace
+    from zovexsub import allowlist, botjob, localbot, unsent
+    root = Path(tempfile.mkdtemp())
+    said, relays, state = [], [], {"mode": "fail"}
+
+    async def say(chat, text, *, buttons="", reply_to=0):
+        said.append((chat, text, buttons))
+        return {"message_id": 1}
+
+    async def edit(chat, mid, text, *, buttons="", quiet=False):
+        said.append((chat, text, buttons))
+        return {}
+
+    async def burn(source, srt_, dst, **k):
+        dst.write_bytes(b"film" * 1000)
+
+    async def probe(path):
+        return {"format": {"duration": "10"}, "streams": []}
+
+    async def poster(path, work):
+        return None
+
+    async def length(path):
+        return 10.0
+
+    async def relay(chat, dst, *a, caption="", full_cover=None, **k):
+        relays.append((dst.read_bytes()[:4], caption, full_cover))
+        if state["mode"] == "hang":
+            await asyncio.sleep(60)
+        return state["mode"] == "ok"
+
+    async def video(*a, **k):
+        raise RuntimeError("גם הבוט לא זמין")
+
+    async def screen_(chat, work, text, buttons=""):
+        return SimpleNamespace(buttons="", show=lambda *a, **k: asyncio.sleep(0))
+
+    async def sharpen(*a):
+        pass
+
+    def left():
+        return [p for p in Path(config.UNSENT_DIR).glob("*/*.mp4")]
+
+    choice = SimpleNamespace(size="קטן", font="", look="", speed="", limit="")
+    was = (config.UNSENT_DIR, config.WORK_DIR, config.BOT_OWNER, localbot.say,
+           localbot.edit, localbot.send_video, media.burn, media.probe,
+           media.poster, media.real_length, media.thumb_from_image,
+           botjob._relay_video, botjob._job_screen, botjob._sharpen_cover)
+    config.UNSENT_DIR, config.WORK_DIR = str(root / "unsent"), root / "work"
+    config.BOT_OWNER = 500
+    localbot.say, localbot.edit, localbot.send_video = say, edit, video
+    media.burn, media.probe, media.poster = burn, probe, poster
+    media.real_length = length
+
+    async def thumb(path, work):
+        return path
+    media.thumb_from_image = thumb
+    (botjob._relay_video, botjob._job_screen, botjob._sharpen_cover) = (
+        relay, screen_, sharpen)
+
+    def work(name):
+        folder = config.WORK_DIR / name
+        folder.mkdir(parents=True)
+        (folder / "source.mkv").write_bytes(b"x")
+        return folder
+
+    async def scene():
+        # ההעלאה נכשלה: תיקיית העבודה נמחקת, הסרט והפוסטר נשארים
+        one = work("a" * 10)
+        pic = one / "pic" / "full.jpg"
+        pic.parent.mkdir()
+        pic.write_bytes(b"jpg")
+        botjob._names[str(one)] = "סרט | בדיקה"
+        await botjob._burn_now(77, one / "source.mkv", one / "s.srt", one,
+                               choice, pic, pic)
+        assert not one.exists() and len(left()) == 1
+        key = left()[0].parent.name
+        assert (left()[0].parent / "cover.jpg").is_file()
+        assert "לא נמחק" in said[-1][1] and f"uns:send:{key}" in said[-1][2]
+        # זר לא שולח ולא מוחק; בעל הסרט כן. כשל חוזר משאיר אותו
+        await unsent.press(9, 9, 1, f"uns:drop:{key}", botjob.send_file)
+        assert len(left()) == 1
+        await unsent.press(77, 77, 1, f"uns:send:{key}", botjob.send_file)
+        assert len(left()) == 1 and "עדיין שמור" in said[-1][1]
+        state["mode"] = "ok"
+        await unsent.press(77, 77, 1, f"uns:send:{key}", botjob.send_file)
+        assert not left() and "נשלח" in said[-1][1]
+        assert relays[-1][0] == b"film" and "סרט | בדיקה" in relays[-1][1]
+        assert relays[-1][2] and relays[-1][2].name == "cover.jpg"
+        # הצלחה רגילה לא משאירה כלום
+        two = work("b" * 10)
+        await botjob._burn_now(77, two / "source.mkv", two / "s.srt", two, choice)
+        assert not left() and not two.exists()
+        # הבוט ירד באמצע ההעלאה: הסרט נשאר, ובעלייה נשלחת הודעה אחת
+        state["mode"] = "hang"
+        three = work("c" * 10)
+        task = asyncio.create_task(botjob._burn_now(
+            77, three / "source.mkv", three / "s.srt", three, choice))
+        while len(relays) < 5:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert len(left()) == 1
+        unsent._busy.clear()                      # תהליך חדש
+        said.clear()
+        await unsent.announce()
+        await unsent.announce()
+        assert len(said) == 1 and said[0][0] == 77, said
+        key = left()[0].parent.name
+        await unsent.press(500, 500, 1, f"uns:ask:{key}", botjob.send_file)
+        assert len(left()) == 1
+        await unsent.press(500, 500, 1, f"uns:drop:{key}", botjob.send_file)
+        assert not left()
+        # אבל "עצור" של המשתמש כן מוחק
+        four = work("d" * 10)
+        task = asyncio.create_task(botjob._burn_now(
+            77, four / "source.mkv", four / "s.srt", four, choice))
+        while len(relays) < 6:
+            await asyncio.sleep(0.01)
+        await botjob.stop(77)
+        await asyncio.gather(task, return_exceptions=True)
+        assert not left()
+        for bad in ("../work", "", "zz"):
+            assert unsent._folder(bad) is None
+    try:
+        asyncio.run(asyncio.wait_for(scene(), 30))
+    finally:
+        (config.UNSENT_DIR, config.WORK_DIR, config.BOT_OWNER, localbot.say,
+         localbot.edit, localbot.send_video, media.burn, media.probe,
+         media.poster, media.real_length, media.thumb_from_image,
+         botjob._relay_video, botjob._job_screen, botjob._sharpen_cover) = was
 
 
 def main() -> int:
