@@ -2238,15 +2238,11 @@ async def _relay_video(chat_id, dst: Path, info: dict, stream: dict,
     except Exception:  # noqa: BLE001
         who = "?"
     log.info("העלאה: %.2fGB ← חשבון %s (id=%s)", size / 1024 ** 3, which, who)
-    first = await _relay_with(user, which, chat_id, dst, info, stream,
-                              thumb, screen, full_cover, caption)
-    if first:
-        return True
-    for spare in accounts.spares(user):
-        log.warning("ההעלאה מחשבון %s נכשלה — מנסה מ-%s", which, spare.id)
-        if await _relay_with(spare.client, spare.name, chat_id, dst, info,
-                             stream, thumb, screen, full_cover, caption):
+    for client, name in await accounts.upload_order(user, which, size):
+        if await _relay_with(client, name, chat_id, dst, info, stream,
+                             thumb, screen, full_cover, caption):
             return True
+        log.warning("ההעלאה מחשבון %s לא הצליחה — עוברים לבא בתור", name)
     if which != "רגיל" or botapi.premium() is None:
         return False
     # החשבון הרגיל נכשל — לרוב כי אינו חבר בערוץ האחסון. קודם זה נפל

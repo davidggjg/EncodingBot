@@ -239,7 +239,28 @@ def spares(client=None) -> list[Account]:
             if a.premium and a.joined and a.client is not client]
 
 
+async def upload_order(user, which: str, size: int) -> list[tuple]:
+    """[(חשבון, שם)] לפי הסדר שבו מנסים להעלות.
+
+    [REAL_PREMIUM] "הראשי" הוא תפקיד, לא מנוי. נמדד אצל המשתמש: הסשן הראשי
+    הוחלף בחשבון בלי Premium, והבוט המשיך להעלות דרכו כאילו יש לו. מי שיש
+    לו מנוי בפועל קודם; בלי מנוי מנסים רק קובץ שטלגרם בכלל תקבל ממנו
+    """
+    extra = [(a.client, a.name) for a in spares(user)]
+    try:
+        mine = next((a for a in await _fixed_accounts() if a.client is user), None)
+    except Exception as exc:  # noqa: BLE001
+        log.info("המנוי של החשבון הראשי לא נבדק: %s", exc)
+        mine = None
+    if mine is None or mine.premium:
+        return [(user, which), *extra]
+    if extra and size > config.LITE_UPLOAD_MAX:
+        return extra
+    return [*extra, (user, which)]
+
+
 _warned_at = float("-inf")
+_uploads = ""                       # שם החשבון שיעלה, לתצוגה
 
 
 async def check_delivery(force: bool = False) -> str:
@@ -247,7 +268,7 @@ async def check_delivery(force: bool = False) -> str:
 
     נקרא בעלייה ולפני כל צריבה. מחזיר את הבעיה, או ריק כשהכול תקין
     """
-    global _warned_at
+    global _warned_at, _uploads
     main = botapi.premium()
     if main is None or not config.STORAGE_CHAT:
         return ""
@@ -256,18 +277,25 @@ async def check_delivery(force: bool = False) -> str:
     posts = inside and await can_post(main)
     if known is not None:
         known.joined, known.posts = inside, posts
-    if posts:
+    paid = known is None or known.premium
+    if posts and paid:
+        _uploads = known.name if known else ""
         return ""
     for acc in spares(main):
-        if await can_post(acc.client):
+        acc.posts = await can_post(acc.client)
+        if acc.posts:
+            _uploads = acc.name
             return ""
+    _uploads = ""
     name = localbot.escape(known.name if known else "הראשי")
     text = (f"⚠️ <b>סרט מעל 2GB לא יישלח כרגע</b>\n\nהחשבון <b>{name}</b> "
             f"(מזהה <code>{known.id if known else '?'}</code>) "
-            + ("נמצא בערוץ האחסון, אבל בלי הרשאה לפרסם בו."
+            + ("הוא בלי Premium, וטלגרם מגבילה אותו ל־2GB." if not paid else
+               "נמצא בערוץ האחסון, אבל בלי הרשאה לפרסם בו."
                if inside else "לא נמצא בערוץ האחסון.")
-            + "\n\nבערוץ האחסון: מנהלים ← הוספת מנהל ← החשבון הזה, עם "
-              "הרשאת <b>פרסום הודעות</b>. אין צורך להפעיל את הבוט מחדש.\n\n"
+            + "\n\nבערוץ האחסון: מנהלים ← הוספת מנהל ← "
+            + ("החשבון הזה" if paid else "חשבון Premium שמחובר ב־/accounts")
+            + ", עם הרשאת <b>פרסום הודעות</b>. אין צורך להפעיל את הבוט מחדש.\n\n"
               "סרטים שייצרבו בינתיים יישמרו, ואפשר לשלוח אותם אחר כך "
               "מ־/unsent")
     log.error("אין חשבון שיכול להעלות לערוץ האחסון (בערוץ: %s, מפרסם: %s)",
@@ -376,7 +404,7 @@ def _line(acc: Account) -> str:
         state = "⚠️ לא בערוץ האחסון"
     elif wait > 0:
         state = f"⏳ טלגרם האטה, עוד {wait:.0f} שנ'"
-    elif not acc.posts:
+    elif not acc.posts and acc.premium:
         state = "⚠️ מוריד, אבל בלי הרשאת פרסום בערוץ — לא מעלה"
     else:
         state = "✅ מוכן"
@@ -779,7 +807,8 @@ async def _check(chat, message_id: int) -> None:
         problem = await check_delivery()
     except Exception as exc:  # noqa: BLE001
         problem = f"⚠️ בדיקת ערוץ האחסון נכשלה: {type(exc).__name__}"
-    text, buttons = await screen(problem or "🔄 נבדק עכשיו")
+    text, buttons = await screen(problem or "🔄 נבדק עכשיו" + (
+        f"\n📤 מעלה סרטים: <b>{localbot.escape(_uploads)}</b>" if _uploads else ""))
     await localbot.edit(chat, message_id, text, buttons=buttons)
 
 

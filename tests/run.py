@@ -8420,6 +8420,21 @@ def _():
         sent.clear()
         relay()
         assert sent == ["main", "spare"]
+        # [REAL_PREMIUM] הראשי בלי מנוי: Premium האמיתי קודם, וקובץ
+        # שטלגרם תדחה ממנו לא נשלח דרכו בכלל
+        fixed = accounts._fixed[id(main)]
+        fixed.premium = False
+        order = lambda size: [n for _, n in asyncio.run(
+            accounts.upload_order(main, "Premium", size))]
+        assert order(10) == ["spare", "Premium"]
+        assert order(config.LITE_UPLOAD_MAX + 1) == ["spare"]
+        assert asyncio.run(accounts.check_delivery()) == ""
+        assert accounts._uploads == "spare"
+        posts.discard("main")
+        asyncio.run(accounts.check_delivery())
+        assert "✅" in accounts._line(fixed)      # מוריד בלבד — זו לא תקלה
+        posts.clear()
+        assert "בלי Premium" in asyncio.run(accounts.check_delivery())
     finally:
         (botapi.storage, botapi._premium, botapi._lite, localbot.call,
          localbot.say, config.STORAGE_CHAT, config.BOT_OWNER,
