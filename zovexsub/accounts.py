@@ -49,6 +49,7 @@ class Account:
     client: object = field(default=None, repr=False)
     status: str = "עוד לא התחבר"
     joined: bool = False
+    checked: bool = True            # False = עוד לא שאלנו אם הוא בערוץ
     posts: bool = True              # רשאי להעלות לערוץ האחסון
     rest_until: float = 0.0
     last_mb: float = 0.0
@@ -259,6 +260,20 @@ async def upload_order(user, which: str, size: int) -> list[tuple]:
     return [*extra, (user, which)]
 
 
+async def check_fixed() -> None:
+    """בודק באמת אם החשבונות הקבועים בערוץ האחסון.
+
+    נמדד אצל המשתמש: החשבון הנוסף הוצג "לא בערוץ האחסון" כשהוא מנהל שם,
+    פשוט כי איש לא שאל. רק הראשי נבדק
+    """
+    async def one(acc: Account) -> None:
+        acc.joined = await admit(acc.client)
+        acc.posts = acc.joined and await can_post(acc.client)
+        acc.checked = True
+    await asyncio.gather(*(one(a) for a in await _fixed_accounts()),
+                         return_exceptions=True)
+
+
 _warned_at = float("-inf")
 _uploads = ""                       # שם החשבון שיעלה, לתצוגה
 
@@ -276,7 +291,7 @@ async def check_delivery(force: bool = False) -> str:
     inside = await admit(main)
     posts = inside and await can_post(main)
     if known is not None:
-        known.joined, known.posts = inside, posts
+        known.joined, known.posts, known.checked = inside, posts, True
     paid = known is None or known.premium
     if posts and paid:
         _uploads = known.name if known else ""
@@ -313,6 +328,7 @@ async def start() -> None:
     await asyncio.gather(*(_connect(a) for a in _extra.values() if a.enabled),
                          return_exceptions=True)
     try:
+        await check_fixed()
         await check_delivery()
     except Exception as exc:  # noqa: BLE001 — בדיקה, לא תנאי לעלייה
         log.warning("בדיקת ערוץ האחסון נכשלה: %s", exc)
@@ -329,7 +345,8 @@ async def _fixed_accounts() -> list[Account]:
             me = await client.get_me()
             known = Account(id=me.id, name=f"{_name_of(me)} ({which})",
                             premium=bool(getattr(me, "premium", False)),
-                            client=client, status="מחובר")
+                            phone=mask(f"+{getattr(me, 'phone', '') or ''}"),
+                            client=client, status="מחובר", checked=False)
             _fixed[id(client)] = known
         known.joined = known.joined or id(client) in botapi._storage
         if known.id not in {a.id for a in out}:
@@ -400,6 +417,8 @@ def _line(acc: Account) -> str:
         state = "⏸️ מושבת"
     elif acc.client is None:
         state = acc.status
+    elif not acc.joined and not acc.checked:
+        state = "❔ עוד לא נבדק — לחץ 🔄 בדיקה"
     elif not acc.joined:
         state = "⚠️ לא בערוץ האחסון"
     elif wait > 0:
@@ -804,6 +823,7 @@ async def _check(chat, message_id: int) -> None:
     await asyncio.gather(*(one(a) for a in _extra.values() if a.enabled),
                          return_exceptions=True)
     try:
+        await check_fixed()
         problem = await check_delivery()
     except Exception as exc:  # noqa: BLE001
         problem = f"⚠️ בדיקת ערוץ האחסון נכשלה: {type(exc).__name__}"

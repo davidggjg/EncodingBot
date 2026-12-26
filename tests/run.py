@@ -8433,6 +8433,16 @@ def _():
         posts.discard("main")
         asyncio.run(accounts.check_delivery())
         assert "✅" in accounts._line(fixed)      # מוריד בלבד — זו לא תקלה
+        # החשבון הנוסף נבדק בעצמו, ולא מוצג כמי שמחוץ לערוץ בלי ששאלנו
+        second = Client("second", 3)
+        botapi._lite = second
+        inside.add("second")
+        asyncio.run(accounts._fixed_accounts())
+        extra = accounts._fixed[id(second)]
+        assert "עוד לא נבדק" in accounts._line(extra)
+        asyncio.run(accounts.check_fixed())
+        assert "✅" in accounts._line(extra) or "מוריד" in accounts._line(extra)
+        assert "לא בערוץ" not in accounts._line(extra) and extra.joined
         posts.clear()
         assert "בלי Premium" in asyncio.run(accounts.check_delivery())
     finally:
