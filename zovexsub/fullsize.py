@@ -64,17 +64,26 @@ def _screen(code: str, ask: Ask) -> tuple[str, str]:
                   f"k4:{SMALL}:{code}")]])
 
 
-async def offer(chat_id, work: Path, source: Path) -> None:
-    """שואל רק את המנהל, ורק על סרט שבאמת היה מוקטן."""
-    if not _is_boss(chat_id) or not config.BURN_MAX_HEIGHT:
-        return
+async def offer(chat_id, work: Path, source: Path) -> str:
+    """שואל רק את המנהל, ורק על סרט שבאמת היה מוקטן.
+
+    כשאין שאלה מחזיר למנהל שורה שמסבירה למה: סרט "4K" שירד ב-1080p נראה
+    אחרת כמו שאלה שנשכחה.
+    """
+    if not _is_boss(chat_id):
+        return ""
     try:
         info = await media.probe(source)
         stream = next((s for s in info.get("streams", [])
                        if s.get("codec_type") == "video"), {})
         width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
+        if not width or not height:
+            raise ValueError("אין מידות וידאו בקובץ")
+        if not config.BURN_MAX_HEIGHT:
+            return f"📐 הסרט ב־{width}×{height}, וייצרב בלי הקטנה."
         if height <= config.BURN_MAX_HEIGHT:
-            return
+            return (f"📐 הקובץ שהגיע הוא {width}×{height}, ולא 4K. "
+                    "הוא ייצרב באותה רזולוציה.")
         ask = Ask(int(chat_id), width, height, source.stat().st_size / 1024 ** 3)
         text, keys = _screen(work.name, ask)
         _open[str(work)] = ask
@@ -83,6 +92,9 @@ async def offer(chat_id, work: Path, source: Path) -> None:
     except Exception as exc:  # noqa: BLE001 — בלי שאלה: מוקטן כרגיל
         log.warning("שאלת הרזולוציה לא נשלחה: %s", exc)
         _open.pop(str(work), None)
+        return ("⚠️ לא הצלחתי לשאול על הרזולוציה. סרט גבוה מ־"
+                f"{config.BURN_MAX_HEIGHT}p יוקטן.")
+    return ""
 
 
 async def press(who: int, chat, message_id: int, data: str) -> None:

@@ -8615,7 +8615,7 @@ def _():
 def _():
     # [KEEP_4K]
     from types import SimpleNamespace
-    from zovexsub import botjob, botmenu, fullsize, localbot
+    from zovexsub import botjob, botmenu, fullsize, localbot, naming
     root = Path(tempfile.mkdtemp())
     said, burns = [], []
     boss, size = 500, {"w": 3840, "h": 1600}
@@ -8685,9 +8685,17 @@ def _():
         botjob._gate = None
         # אחר לא נשאל ומוקטן כרגיל; גם המנהל לא נשאל על 1080p
         one = work("a")
-        await fullsize.offer(77, one, one / "source.mkv")
+        assert await fullsize.offer(77, one, one / "source.mkv") == ""
         size.update(w=1920, h=1080)
-        await fullsize.offer(boss, one, one / "source.mkv")
+        note = await fullsize.offer(boss, one, one / "source.mkv")
+        assert not said and not fullsize._open
+        # המנהל רואה בשאלת השם למה לא נשאל על 4K
+        assert "1920×1080" in note and "ולא 4K" in note
+        await naming.offer(boss, one, "Film.mkv", "source.he.mp4", note)
+        assert note in said.pop()[1]
+        naming._open.clear()
+        size.update(w=0, h=0)
+        assert "לא הצלחתי" in await fullsize.offer(boss, one, one / "source.mkv")
         assert not said and not fullsize._open
         assert await go(one, 77) == (config.BURN_MAX_HEIGHT, "", 0)
         size.update(w=3840, h=1600)

@@ -36,6 +36,7 @@ class Ask:
     chat: int
     original: str
     default: str
+    note: str = ""                       # שורת הרזולוציה, מ-fullsize
     message: int = 0
     pick: str = ""                       # original / default / custom
     custom: str = ""
@@ -87,7 +88,8 @@ def _question(ask: Ask) -> tuple[str, str]:
     rows = [[("📁 השם המקורי", f"nam:original:{code}")]] if ask.original else []
     rows += [[(f"🔁 השם הקבוע ({ask.default})", f"nam:default:{code}")],
              [("✏️ שם לבחירתי", f"nam:custom:{code}")]]
-    return ("✅ <b>ההורדה הסתיימה.</b> איזה שם לתת לקובץ?\n\n" + shown
+    return ("✅ <b>ההורדה הסתיימה.</b> איזה שם לתת לקובץ?\n\n"
+            + (ask.note + "\n\n" if ask.note else "") + shown
             + "\n\nהסיומת לא משתנה. בשם לבחירתך <b>אי אפשר רווחים</b>.",
             localbot.keyboard(rows))
 
@@ -100,11 +102,12 @@ def _find(code: str) -> Ask | None:
     return next((a for k, a in _open.items() if Path(k).name == code), None)
 
 
-async def offer(chat_id, work: Path, given: str, default: str) -> None:
+async def offer(chat_id, work: Path, given: str, default: str,
+                note: str = "") -> None:
     """שואל את המנהל על השם. אצל כל אחד אחר לא קורה כלום."""
     if not allowlist.owner() or int(chat_id) != allowlist.owner():
         return
-    ask = Ask(int(chat_id), original_of(work, given), default)
+    ask = Ask(int(chat_id), original_of(work, given), default, note)
     _open[str(work)] = ask
     text, keys = _question(ask)
     try:

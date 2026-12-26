@@ -123,7 +123,7 @@ cd /opt/zovexsub/repo/bot && /opt/zovexsub/venv/bin/python -c \
 ## 4K בלי הקטנה [KEEP_4K]
 
 מקור גבוה מ-`BURN_MAX_HEIGHT` מוקטן בצריבה. אצל `BOT_OWNER` בלבד נשאלת שאלה
-לכל סרט כזה (`fullsize.py`), ובלי תשובה תוך `KEEP_ASK_WAIT` הוא מוקטן כרגיל.
+לכל סרט כזה (`fullsize.py`), וכשאין שאלה שאלת השם אומרת מה הרזולוציה שהגיעה. בלי תשובה תוך `KEEP_ASK_WAIT` הוא מוקטן כרגיל.
 מקור מעל `UPLOAD_CEILING_MB` מוצע רק עם תקרת 4GB. כל עוד רצה צריבת 4K הבריכה
 מחושבת לפי `BURN_SEGMENT_MEMORY_4K` (נמדד 2639MB לקטע ב-10 ביט).
 

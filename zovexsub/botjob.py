@@ -794,14 +794,15 @@ async def run(choice) -> None:
             return
 
         _remember_name(work, choice.name, source.name)
+        # [KEEP_4K] לפני שאלת השם, שמציגה גם למה אין מה לשאול
+        size_note = ("" if choice.source in ("raw", "dub")
+                     else await fullsize.offer(chat_id, work, source))
         # [NAMING] רק אצל המנהל, והעבודה ממשיכה בלי לחכות לתשובה
         await naming.offer(
             chat_id, work, choice.name,
             source.name if choice.source == "raw" else
             f"{source.stem}.dub.mp4" if choice.source == "dub" else
-            f"{source.stem}.he.mp4")
-        if choice.source not in ("raw", "dub"):
-            await fullsize.offer(chat_id, work, source)
+            f"{source.stem}.he.mp4", size_note)
         if choice.source == "raw":
             ready = await _maybe_credit(chat_id, source, work, screen)
             await _deliver_raw(chat_id, ready, work, screen,
