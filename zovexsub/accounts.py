@@ -49,6 +49,7 @@ class Account:
     client: object = field(default=None, repr=False)
     status: str = "עוד לא התחבר"
     joined: bool = False
+    posts: bool = True              # רשאי להעלות לערוץ האחסון
     rest_until: float = 0.0
     last_mb: float = 0.0
     last_rate: float = 0.0
@@ -199,11 +200,94 @@ async def _join(acc: Account) -> None:
         log.warning("ערוץ האחסון לא נפתר לחשבון %s: %s", acc.id, exc)
 
 
+async def admit(client) -> bool:
+    """[ADMIT] מוודא שחשבון קבוע (מה-.env) בערוץ האחסון, ומצרף אותו אם לא.
+
+    נמדד אצל המשתמש: החשבון שמעלה הוחלף, החדש לא היה בערוץ, וכל סרט מעל
+    2GB נכשל בסוף הצריבה בלי שאף אחד ידע מראש
+    """
+    if client is None:
+        return False
+    probe = Account(id=0, name="ראשי", client=client)
+    await _join(probe)
+    return probe.joined
+
+
+async def can_post(client) -> bool:
+    """האם החשבון רשאי לפרסם בערוץ האחסון. נבדק לפני שמעלים ג'יגות לשווא."""
+    try:
+        where = await botapi.storage(client)
+        if where is None:
+            return False
+        chat = await client.get_entity(where)
+        if not getattr(chat, "broadcast", False):
+            return True                          # בקבוצה כל חבר כותב
+        mine = await client.get_permissions(where, "me")
+        return bool(mine.is_creator or mine.post_messages)
+    except (errors.UserNotParticipantError, errors.ChannelPrivateError,
+            errors.ChatAdminRequiredError):
+        return False
+    except Exception as exc:  # noqa: BLE001 — ספק: שההעלאה עצמה תכריע
+        log.info("הרשאת הפרסום לא נבדקה (%s)", type(exc).__name__)
+        return True
+
+
+def spares(client=None) -> list[Account]:
+    """חשבונות Premium נוספים שיכולים להעלות כשהראשי לא יכול. חשבון רגיל
+    אינו עוזר: התקרה שלו זהה לזו של הבוט, והבוט מהיר ממנו"""
+    return [a for a in _live()
+            if a.premium and a.joined and a.client is not client]
+
+
+_warned_at = float("-inf")
+
+
+async def check_delivery(force: bool = False) -> str:
+    """בודק שיש חשבון שיכול להעלות סרט גדול, ומזהיר את המנהל אם אין.
+
+    נקרא בעלייה ולפני כל צריבה. מחזיר את הבעיה, או ריק כשהכול תקין
+    """
+    global _warned_at
+    main = botapi.premium()
+    if main is None or not config.STORAGE_CHAT:
+        return ""
+    known = next(iter(await _fixed_accounts()), None)
+    inside = await admit(main)
+    posts = inside and await can_post(main)
+    if known is not None:
+        known.joined, known.posts = inside, posts
+    if posts:
+        return ""
+    for acc in spares(main):
+        if await can_post(acc.client):
+            return ""
+    name = localbot.escape(known.name if known else "הראשי")
+    text = (f"⚠️ <b>סרט מעל 2GB לא יישלח כרגע</b>\n\nהחשבון <b>{name}</b> "
+            f"(מזהה <code>{known.id if known else '?'}</code>) "
+            + ("נמצא בערוץ האחסון, אבל בלי הרשאה לפרסם בו."
+               if inside else "לא נמצא בערוץ האחסון.")
+            + "\n\nבערוץ האחסון: מנהלים ← הוספת מנהל ← החשבון הזה, עם "
+              "הרשאת <b>פרסום הודעות</b>. אין צורך להפעיל את הבוט מחדש.\n\n"
+              "סרטים שייצרבו בינתיים יישמרו, ואפשר לשלוח אותם אחר כך "
+              "מ־/unsent")
+    log.error("אין חשבון שיכול להעלות לערוץ האחסון (בערוץ: %s, מפרסם: %s)",
+              inside, posts)
+    owner = allowlist.owner()
+    if owner and (force or time.monotonic() - _warned_at > 3600):
+        _warned_at = time.monotonic()
+        await localbot.say(owner, text)
+    return text
+
+
 async def start() -> None:
     """מחבר את כל החשבונות השמורים. רץ ברקע, הבוט לא מחכה לו."""
     load()
     await asyncio.gather(*(_connect(a) for a in _extra.values() if a.enabled),
                          return_exceptions=True)
+    try:
+        await check_delivery()
+    except Exception as exc:  # noqa: BLE001 — בדיקה, לא תנאי לעלייה
+        log.warning("בדיקת ערוץ האחסון נכשלה: %s", exc)
 
 
 # ---------------------------------------------------------------- הורדה
@@ -217,8 +301,9 @@ async def _fixed_accounts() -> list[Account]:
             me = await client.get_me()
             known = Account(id=me.id, name=f"{_name_of(me)} ({which})",
                             premium=bool(getattr(me, "premium", False)),
-                            client=client, status="מחובר", joined=True)
+                            client=client, status="מחובר")
             _fixed[id(client)] = known
+        known.joined = known.joined or id(client) in botapi._storage
         if known.id not in {a.id for a in out}:
             out.append(known)
     return out
@@ -291,6 +376,8 @@ def _line(acc: Account) -> str:
         state = "⚠️ לא בערוץ האחסון"
     elif wait > 0:
         state = f"⏳ טלגרם האטה, עוד {wait:.0f} שנ'"
+    elif not acc.posts:
+        state = "⚠️ מוריד, אבל בלי הרשאת פרסום בערוץ — לא מעלה"
     else:
         state = "✅ מוכן"
     text = (f"{'⭐ ' if acc.premium else ''}<b>{localbot.escape(acc.name)}</b>"
@@ -307,7 +394,7 @@ async def screen(note: str = "") -> tuple[str, str]:
     except Exception:  # noqa: BLE001
         fixed = []
     everyone = fixed + list(_extra.values())
-    usable = len(fixed) + sum(1 for a in _live() if a.joined)
+    usable = sum(1 for a in fixed + _live() if a.joined)
     text = ((note + "\n\n" if note else "")
             + f"<b>👤 חשבונות מחוברים</b> — {usable} מתוך {len(everyone)} "
               "מוכנים להורדה\n\n"
@@ -688,7 +775,11 @@ async def _check(chat, message_id: int) -> None:
         await _connect(acc)
     await asyncio.gather(*(one(a) for a in _extra.values() if a.enabled),
                          return_exceptions=True)
-    text, buttons = await screen("🔄 נבדק עכשיו")
+    try:
+        problem = await check_delivery()
+    except Exception as exc:  # noqa: BLE001
+        problem = f"⚠️ בדיקת ערוץ האחסון נכשלה: {type(exc).__name__}"
+    text, buttons = await screen(problem or "🔄 נבדק עכשיו")
     await localbot.edit(chat, message_id, text, buttons=buttons)
 
 

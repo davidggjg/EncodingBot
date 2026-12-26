@@ -8331,6 +8331,103 @@ def _():
          botjob._relay_video, botjob._job_screen, botjob._sharpen_cover) = was
 
 
+@check("חשבון שמעלה ואינו בערוץ האחסון: מצורף לבד, בלי הרשאה לא מעלה לשווא, והמנהל מוזהר מראש")
+def _():
+    # [ADMIT]
+    from types import SimpleNamespace
+    from telethon import errors
+    from zovexsub import accounts, botapi, botjob, localbot
+    inside, posts, said, sent = set(), set(), [], []
+
+    class Client:
+        def __init__(self, name, uid):
+            self.name, self.uid = name, uid
+
+        async def get_me(self):
+            return SimpleNamespace(id=self.uid, first_name=self.name,
+                                   username=None, premium=True)
+
+        async def get_entity(self, where):
+            return SimpleNamespace(broadcast=True)
+
+        async def get_permissions(self, where, who):
+            return SimpleNamespace(is_creator=False,
+                                   post_messages=self.name in posts)
+
+        async def __call__(self, request):
+            assert request.hash == "AbC-1"
+            inside.add(self.name)
+
+        def is_connected(self):
+            return True
+
+    async def storage(client):
+        return "peer" if client.name in inside else None
+
+    async def call(method, read=0, **fields):
+        assert method == "createChatInviteLink" and fields["member_limit"] == 1
+        if state["bot"]:
+            return {"invite_link": "https://t.me/+AbC-1"}
+        raise RuntimeError("not enough rights")
+
+    async def say(chat, text, **k):
+        said.append((chat, text))
+        return {}
+
+    async def upload(user, dst, on_progress=None):
+        sent.append(user.name)
+        raise RuntimeError("די")
+    state = {"bot": False}
+    main, spare = Client("main", 1), Client("spare", 2)
+    film = Path(tempfile.mkdtemp()) / "x.mp4"
+    film.write_bytes(b"x")
+    was = (botapi.storage, botapi._premium, botapi._lite, localbot.call,
+           localbot.say, config.STORAGE_CHAT, config.BOT_OWNER,
+           botjob.fastio.upload, accounts._warned_at)
+    botapi.storage, botapi._premium, botapi._lite = storage, main, None
+    localbot.call, localbot.say = call, say
+    config.STORAGE_CHAT, config.BOT_OWNER = "-100123", 500
+    botjob.fastio.upload = upload
+    accounts._warned_at = float("-inf")
+    accounts._fixed.clear()
+    accounts._extra.clear()
+    screen = SimpleNamespace(show=lambda *a, **k: asyncio.sleep(0))
+
+    def relay():
+        return asyncio.run(botjob._relay_video(1, film, {}, {}, None, screen))
+    try:
+        # הבוט לא יכול להזמין: אזהרה אחת למנהל, עם שם ומזהה
+        asyncio.run(accounts.check_delivery())
+        asyncio.run(accounts.check_delivery())
+        assert len(said) == 1 and said[0][0] == 500, said
+        assert "main" in said[0][1] and "לא נמצא בערוץ" in said[0][1]
+        assert not relay() and not sent
+        # יכול להזמין: נכנס לבד, אבל חבר רגיל אינו מפרסם ולכן לא מעלים
+        state["bot"] = True
+        assert "בלי הרשאה" in asyncio.run(accounts.check_delivery())
+        assert "main" in inside and not relay() and not sent
+        assert "לא מעלה" in accounts._line(accounts._fixed[id(main)])
+        # חשבון Premium נוסף שכן יכול — מעלה במקומו
+        accounts._extra[2] = accounts.Account(
+            id=2, name="spare", premium=True, client=spare, joined=True)
+        inside.add("spare")
+        posts.add("spare")
+        assert asyncio.run(accounts.check_delivery()) == ""
+        relay()
+        assert sent == ["spare"], sent
+        posts.add("main")
+        assert asyncio.run(accounts.check_delivery()) == ""
+        sent.clear()
+        relay()
+        assert sent == ["main", "spare"]
+    finally:
+        (botapi.storage, botapi._premium, botapi._lite, localbot.call,
+         localbot.say, config.STORAGE_CHAT, config.BOT_OWNER,
+         botjob.fastio.upload, accounts._warned_at) = was
+        accounts._fixed.clear()
+        accounts._extra.clear()
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

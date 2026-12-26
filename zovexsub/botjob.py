@@ -352,7 +352,7 @@ def _note_premium_flood() -> None:
 
 
 async def _swarm(there: int, size: int, target: Path, screen: "Screen",
-                 began: float) -> bool:
+                 began: float, least: int = 2) -> bool:
     """[ACCOUNTS] מוריד מכל החשבונות יחד. False = להמשיך במסלול הרגיל.
 
     בכשל הקובץ ויומן החלקים נשארים על הדיסק, והמסלול של חשבון יחיד
@@ -362,7 +362,7 @@ async def _swarm(there: int, size: int, target: Path, screen: "Screen",
         return False
     try:
         sources = await accounts.storage_views(there)
-        if len(sources) < 2:
+        if len(sources) < least:
             log.info("רק %d חשבונות רואים את הקובץ — הורדה רגילה", len(sources))
             return False
 
@@ -417,10 +417,13 @@ async def _via_storage(chat_id, source_message: int, size: int,
         return False
     try:
         where = await botapi.storage(user)
+        if where is None and await accounts.admit(user):
+            where = await botapi.storage(user)
     except Exception as exc:  # noqa: BLE001 — ערוץ לא נפתר, נופלים הלאה
         log.info("ערוץ האחסון לא נפתר (%s) — מסלול הבוט", exc)
-        return False
-    if where is None:
+        where = None
+    # הראשי מחוץ לערוץ אינו עוצר את החשבונות הנוספים שכן נמצאים בו
+    if where is None and not accounts.ready():
         return False
 
     began = time.monotonic()
@@ -431,16 +434,21 @@ async def _via_storage(chat_id, source_message: int, size: int,
         there = int(moved_msg.get("message_id") or 0)
         if not there:
             raise RuntimeError("ההעברה לא החזירה מזהה הודעה")
-        message = await user.get_messages(where, ids=there)
-        if message is None or message.media is None:
+        message = (await user.get_messages(where, ids=there)
+                   if where is not None else None)
+        if where is not None and (message is None or message.media is None):
             raise RuntimeError("ההודעה המועברת לא נמצאה בערוץ")
     except Exception as exc:  # noqa: BLE001 — כל כשל כאן הוא נפילה הלאה
         log.warning("ההעברה לאחסון נכשלה (%s: %s) — מסלול הבוט",
                     type(exc).__name__, exc)
         return False
 
-    if await _swarm(there, size, target, screen, began):
+    if await _swarm(there, size, target, screen, began,
+                    2 if where is not None else 1):
         return True
+    if where is None:
+        target.unlink(missing_ok=True)
+        return False
 
     workers = fastio._connections(size, max(1, config.TG_CONNECTIONS))
     me = await user.get_me()
@@ -1668,6 +1676,8 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
     claim(chat_id, work)
     dst = work / f"{source.stem}.he.mp4"
     held = ""
+    # [ADMIT] לגלות עכשיו שאין מי שיעלה, ולא אחרי שעה של צריבה. ברקע
+    botmenu._detach(accounts.check_delivery(), "בדיקת ערוץ האחסון")
     try:
         said_fallback = False
         # אותו מנוע התקדמות של שאר הצינור, ולא טקסט שנבנה כאן ביד.
@@ -2230,8 +2240,15 @@ async def _relay_video(chat_id, dst: Path, info: dict, stream: dict,
     log.info("העלאה: %.2fGB ← חשבון %s (id=%s)", size / 1024 ** 3, which, who)
     first = await _relay_with(user, which, chat_id, dst, info, stream,
                               thumb, screen, full_cover, caption)
-    if first or which != "רגיל" or botapi.premium() is None:
-        return first
+    if first:
+        return True
+    for spare in accounts.spares(user):
+        log.warning("ההעלאה מחשבון %s נכשלה — מנסה מ-%s", which, spare.id)
+        if await _relay_with(spare.client, spare.name, chat_id, dst, info,
+                             stream, thumb, screen, full_cover, caption):
+            return True
+    if which != "רגיל" or botapi.premium() is None:
+        return False
     # החשבון הרגיל נכשל — לרוב כי אינו חבר בערוץ האחסון. קודם זה נפל
     # ישר לבוט, בלי שום סימן, ונראה כאילו הרגיל פשוט לא מעלה כלום
     log.warning("ההעלאה מהחשבון הרגיל נכשלה — מנסה מחשבון Premium")
@@ -2251,10 +2268,15 @@ async def _relay_with(user, which: str, chat_id, dst: Path, info: dict,
         return False
     try:
         where = await botapi.storage(user)
+        if where is None and await accounts.admit(user):
+            where = await botapi.storage(user)
     except Exception as exc:  # noqa: BLE001
         log.warning("ערוץ האחסון לא נפתר (%s) — אין מסירה גדולה", exc)
         return False
     if where is None:
+        return False
+    if not await accounts.can_post(user):
+        log.warning("חשבון %s בערוץ האחסון בלי הרשאת פרסום — לא מעלה", which)
         return False
 
     began = time.monotonic()
