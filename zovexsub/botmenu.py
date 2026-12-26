@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import (allowlist, config, credits, fetch, localbot, memory, prefs, quickcover, tglink,
+from . import (allowlist, config, credits, fetch, localbot, memory, naming, prefs, quickcover, tglink,
                torrent)
 
 log = logging.getLogger(__name__)
@@ -524,6 +524,10 @@ async def _press(query: dict) -> None:
             await localbot.edit(chat_here, message_id,
                                 "✍️ <b>עם קרדיט</b> — מוסיף לפתיחה…" if yes
                                 else "⬇️ <b>בלי קרדיט</b> — עולה כמו שהוא")
+        return
+    # [NAMING] שם הקובץ שיימסר
+    if data.startswith("nam:"):
+        await naming.press(_who(query)[0], chat_here, message_id, data)
         return
     # [ACCOUNTS] חשבונות ההורדה. ‏press בודק בעצמו שזה המנהל
     if data.startswith("acc:"):
@@ -1315,6 +1319,9 @@ async def _incoming(message: dict) -> None:
     # לפני הכול: מספר טלפון או סיסמה של חשבון שהמנהל מחבר עכשיו
     from . import accounts
     if await accounts.take_text(message):
+        return
+    # [NAMING] השם שהמנהל כותב לקובץ
+    if await naming.take_text(message):
         return
     if await _owner_command(message):
         return

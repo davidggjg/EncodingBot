@@ -398,6 +398,8 @@ def _user_credits() -> dict[int, str]:
 USER_CREDITS = _user_credits()
 # כמה זמן לחכות לתשובה על שאלת הקרדיט. בלי תשובה — עולה בלי קרדיט
 CREDIT_ASK_WAIT = float(os.getenv("CREDIT_ASK_WAIT") or 1800)
+# [NAMING] כמה זמן אחרי ההורדה מחכים לבחירת שם לפני שמעלים בשם המקורי
+NAME_ASK_WAIT = float(os.getenv("NAME_ASK_WAIT") or 900)
 
 
 def credit_for(chat_id) -> str:

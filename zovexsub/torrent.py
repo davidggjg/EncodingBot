@@ -16,7 +16,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import config
+from . import config, naming
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +144,7 @@ async def download(url: str, work: Path, on_progress=None) -> Path:
         if (keep / name).exists():
             name = f"{item.parent.name}-{name}"
         shutil.move(str(item), keep / name)
+    naming.note_origin(work, video.name)
     final = work / f"source{video.suffix.lower()}"
     shutil.move(str(video), final)
     shutil.rmtree(folder, ignore_errors=True)

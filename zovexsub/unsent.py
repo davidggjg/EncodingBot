@@ -78,6 +78,21 @@ async def hold(chat_id, film: Path, caption: str) -> tuple[str, Path]:
     return key, folder / film.name
 
 
+def rename(key: str, film: Path, name: str, caption: str) -> Path:
+    """[NAMING] השם שהמנהל בחר. הרישום קודם לקובץ מתעדכן יחד איתו."""
+    from . import naming
+    folder = _folder(key)
+    fresh = naming.rename(film, name)
+    if folder is not None:
+        try:
+            _write(folder, file=fresh.name, caption=caption)
+        except OSError as exc:
+            log.warning("השם החדש לא נרשם (%s)", exc)
+            if fresh != film:
+                fresh = fresh.rename(film)
+    return fresh
+
+
 def add_cover(key: str, cover: Path | None) -> None:
     """הפוסטר נשמר ליד הסרט, ו-send_file מוצא אותו לפי השם."""
     folder = _folder(key)

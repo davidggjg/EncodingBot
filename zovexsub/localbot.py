@@ -21,6 +21,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
@@ -388,7 +389,8 @@ def _to_container(path: Path) -> str:
         shutil.copy2(path, staged)
     _staged.setdefault(str(path), []).append(staged)
     inside = config.BOT_API_INSIDE.rstrip("/")
-    return f"file://{inside}/outbox/{box}/{staged.name}"
+    # השרת מפענח %XX בנתיב, ולכן שם עם % או רווח חייב קידוד
+    return f"file://{quote(inside)}/outbox/{box}/{quote(staged.name)}"
 
 
 _staged: dict[str, list[Path]] = {}

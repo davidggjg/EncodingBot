@@ -22,7 +22,8 @@ import zipfile
 from pathlib import Path
 
 from . import (accounts, allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
-               learn, localbot, media, memory, pipeline, swarm, unsent)
+               learn, localbot, media, memory, naming, pipeline, swarm,
+               unsent)
 from . import progress as prog
 from . import srt as srt_tools
 
@@ -289,6 +290,7 @@ async def _job_screen(chat_id, work: Path, text: str, *,
 
 
 def _forget_job(work: Path) -> None:
+    naming.forget(work)
     for table in (_names, _credit_at, _screens):
         table.pop(str(work), None)
 
@@ -791,6 +793,12 @@ async def run(choice) -> None:
             return
 
         _remember_name(work, choice.name, source.name)
+        # [NAMING] רק אצל המנהל, והעבודה ממשיכה בלי לחכות לתשובה
+        await naming.offer(
+            chat_id, work, choice.name,
+            source.name if choice.source == "raw" else
+            f"{source.stem}.dub.mp4" if choice.source == "dub" else
+            f"{source.stem}.he.mp4")
         if choice.source == "raw":
             ready = await _maybe_credit(chat_id, source, work, screen)
             await _deliver_raw(chat_id, ready, work, screen,
@@ -1726,6 +1734,14 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         # [UNSENT] הצריבה הצליחה. מכאן הקובץ נמחק רק אחרי שנמסר
         burned_caption = _with_name("🔥 וידאו עם כתוביות צרובות", work)
         held, dst = await unsent.hold(chat_id, dst, burned_caption)
+        # [NAMING] אחרי שהסרט שמור, כדי שההמתנה לשם לא תסכן אותו
+        named = await naming.settle(
+            work, lambda text: screen.show(text, force=True))
+        if named:
+            _names[str(work)] = named
+            burned_caption = _with_name("🔥 וידאו עם כתוביות צרובות", work)
+            dst = (unsent.rename(held, dst, named, burned_caption) if held
+                   else naming.rename(dst, named))
         info = await media.probe(dst)
         stream = next((s for s in info.get("streams", [])
                        if s.get("codec_type") == "video"), {})
@@ -1916,6 +1932,10 @@ async def _deliver_raw(chat_id, source: Path, work: Path, screen,
                    if s.get("codec_type") == "video"), {})
     # תמונה שהמשתמש שלח תוך כדי ההורדה גוברת על פריים מהסרטון, ונשלחת
     # גם כעטיפה במלוא הרזולוציה — כמו בסרטון צרוב
+    named = await naming.settle(work, lambda text: screen.show(text, force=True))
+    if named:
+        _names[str(work)] = named
+        source = naming.rename(source, named)
     caption = _with_name(caption, work)
     _forget_job(work)
     _cover_wait.discard(int(chat_id))

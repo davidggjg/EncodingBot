@@ -8453,6 +8453,164 @@ def _():
         accounts._extra.clear()
 
 
+@check("שם הקובץ: רק המנהל נשאל, מקורי/קבוע/אישי בלי רווחים, והסיומת לא משתנה")
+def _():
+    # [NAMING]
+    from types import SimpleNamespace
+    from zovexsub import botjob, botmenu, fetch, localbot, naming
+    root = Path(tempfile.mkdtemp())
+    said, sent = [], []
+    boss = 500
+
+    async def say(chat, text, *, buttons="", reply_to=0):
+        said.append((chat, text, buttons))
+        return {"message_id": len(said)}
+
+    async def edit(chat, mid, text, *, buttons="", quiet=False):
+        said.append((chat, text, buttons))
+        return {}
+
+    async def tap(*a, **k):
+        pass
+
+    async def burn(source, srt_, dst, **k):
+        dst.write_bytes(b"film" * 1000)
+
+    async def probe(path):
+        return {"format": {"duration": "10"}, "streams": []}
+
+    async def poster(path, work):
+        return None
+
+    async def relay(chat, dst, *a, caption="", full_cover=None, **k):
+        assert dst.is_file()
+        sent.append((dst.name, caption))
+        return True
+
+    async def screen_(chat, work, text, buttons=""):
+        return show
+    show = SimpleNamespace(buttons="", show=lambda *a, **k: asyncio.sleep(0))
+    choice = SimpleNamespace(size="קטן", font="", look="", speed="", limit="")
+    was = (config.UNSENT_DIR, config.WORK_DIR, config.BOT_OWNER,
+           config.NAME_ASK_WAIT, localbot.say, localbot.edit, localbot.tap,
+           media.burn, media.probe, media.poster, botjob._relay_video,
+           botjob._job_screen, naming._open)
+    config.UNSENT_DIR, config.WORK_DIR = str(root / "unsent"), root / "work"
+    config.BOT_OWNER = boss
+    localbot.say, localbot.edit, localbot.tap = say, edit, tap
+    media.burn, media.probe, media.poster = burn, probe, poster
+    botjob._relay_video, botjob._job_screen = relay, screen_
+    naming._open = {}
+
+    def work(name):
+        folder = config.WORK_DIR / (name * 10)
+        folder.mkdir(parents=True)
+        (folder / "source.mkv").write_bytes(b"x")
+        return folder
+
+    async def press(action, folder, who=boss):
+        await botmenu._press({"id": "1", "data": f"nam:{action}:{folder.name}",
+                              "from": {"id": who},
+                              "message": {"message_id": 1, "chat": {"id": who}}})
+
+    async def write(text, who=boss):
+        return await naming.take_text(
+            {"text": text, "from": {"id": who}, "chat": {"id": who}})
+
+    async def finish(folder, chat=boss):
+        await botjob._burn_now(chat, folder / "source.mkv", folder / "s.srt",
+                               folder, choice)
+        assert not list(Path(config.UNSENT_DIR).glob("*")), "נשאר סרט"
+        return sent[-1]
+
+    async def scene():
+        # משתמש אחר לא נשאל, והקובץ שלו כמו תמיד
+        one = work("a")
+        await naming.offer(77, one, "Film.mkv", "source.he.mp4")
+        assert not said and not naming._open
+        assert (await finish(one, 77))[0] == "source.he.mp4"
+        # שם מקורי, עם רווחים ונקודות, בסיומת של הקובץ שנמסר
+        two = work("b")
+        await naming.offer(boss, two, "My.Film S01E02.mkv", "source.he.mp4")
+        assert "My.Film S01E02" in said[-1][1] and "אי אפשר רווחים" in said[-1][1]
+        assert "source.he.mp4" in said[-1][2] and "nam:custom:" in said[-1][2]
+        await press("original", two)
+        name, caption = await finish(two)
+        assert name == "My.Film S01E02.mp4" and "My.Film S01E02" in caption
+        # השם הקבוע
+        three = work("c")
+        await naming.offer(boss, three, "Film.mkv", "source.he.mp4")
+        await press("default", three)
+        assert (await finish(three))[0] == "source.he.mp4"
+        # שם אישי: רווח נדחה עם הסבר, פקודה וקישור אינם שם, ואפשר לשנות
+        four, other = work("d"), work("e")
+        await naming.offer(boss, four, "video.mp4", "source.he.mp4")
+        assert "nam:original" not in said[-1][2], "הוצע שם מומצא"
+        await naming.offer(boss, other, "Other.mkv", "source.he.mp4")
+        assert not await write("סתם")
+        await press("custom", other)
+        await press("custom", four)
+        assert "אי אפשר רווחים" in said[-1][1]
+        assert not await write("/status") and not await write("https://a.b/c")
+        assert not await write("שם", who=9)
+        assert await write("הסרט שלי") and "הסרט_שלי" in said[-1][1]
+        assert not naming._open[str(four)].done.is_set()
+        assert await write("../הסרט_שלי|2.mp4")
+        await press("back", four)
+        assert not naming._open[str(four)].done.is_set()
+        await press("custom", four)
+        assert await write("הסרט_שלי.mkv")
+        assert (await finish(four))[0] == "הסרט_שלי.mp4"
+        assert not naming._open[str(other)].done.is_set(), "השם הגיע לסרט הלא נכון"
+        # הורדה בלי צריבה מחכה לתשובה, והסיומת נשארת mkv
+        naming.note_origin(other, "From Link.mkv")
+        await naming.offer(boss, other, "link.mp4", "source.mkv")
+        job = asyncio.create_task(botjob._deliver_raw(
+            boss, other / "source.mkv", other, show))
+        await asyncio.sleep(0.05)
+        before = len(sent)
+        assert not job.done()
+        await press("original", other)
+        await job
+        assert len(sent) == before + 1 and sent[-1][0] == "From Link.mkv"
+        # בלי תשובה עולים בשם המקורי, ולחיצה מאוחרת לא עושה כלום
+        config.NAME_ASK_WAIT = 0
+        six = work("f")
+        await naming.offer(boss, six, "Late.mkv", "source.he.mp4")
+        assert (await finish(six))[0] == "Late.mp4"
+        await press("default", six)
+        assert "כבר נשלח" in said[-1][1]
+        # עצירה סוגרת את השאלה
+        seven = work("g")
+        await naming.offer(boss, seven, "X.mkv", "source.he.mp4")
+        botjob._forget_job(seven)
+        assert not naming._open
+    try:
+        asyncio.run(asyncio.wait_for(scene(), 30))
+        assert naming.clean("a/../b.mp4") == "a .. b"
+        assert naming.clean("..") == "" and naming.clean("א" * 300) == "א" * 90
+        assert "naming.offer" in inspect.getsource(botjob.run)
+        assert "--print-to-file" in inspect.getsource(fetch._ytdlp_once)
+        # הבוט מוסר נתיב מקודד, כי השרת מפענח אותו
+        saved = (config.BOT_API_DATA, config.BOT_API_INSIDE)
+        config.BOT_API_DATA, config.BOT_API_INSIDE = str(root / "api"), "/var/x"
+        try:
+            odd = root / "א 50%.mp4"
+            odd.write_bytes(b"x")
+            from urllib.parse import unquote
+            uri = localbot._to_container(odd)
+            assert " " not in uri and unquote(uri).endswith("/א 50%.mp4"), uri
+            localbot.clear_outbox(odd)
+        finally:
+            config.BOT_API_DATA, config.BOT_API_INSIDE = saved
+    finally:
+        (config.UNSENT_DIR, config.WORK_DIR, config.BOT_OWNER,
+         config.NAME_ASK_WAIT, localbot.say, localbot.edit, localbot.tap,
+         media.burn, media.probe, media.poster, botjob._relay_video,
+         botjob._job_screen, naming._open) = was
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:

@@ -14,7 +14,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import config, media
+from . import config, media, naming
 
 log = logging.getLogger(__name__)
 
@@ -667,6 +667,7 @@ async def _cobalt(url: str, work: Path, on_progress=None) -> Path:
         suffix = Path(name).suffix or ".mp4"
         target = work / f"source{suffix}"
         done = 0
+        naming.note_origin(work, name)
         log.info("מוריד דרך cobalt: %s", name)
         try:
             async with http.stream("GET", link) as stream:
@@ -863,6 +864,9 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
          if config.FETCH_POT_URL else []
          ) + _aria2_args(url, proxy) + [
         "-o", str(target),
+        # [NAMING] הקובץ תמיד נקרא source, ולכן השם האמיתי נרשם בצד
+        "--print-to-file", "before_dl:%(title)s",
+        str(work / naming.ORIGIN_FILE).replace("%", "%%"),
     ] + (["--cookies", str(cookies)] if cookies else []) + [url]
     log.info("מוריד מקישור: %s", url)
     # איזה מוריד באמת פועל קובע אם ההתקדמות מדווחת מהמוריד או מהדיסק,
