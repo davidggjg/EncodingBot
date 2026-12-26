@@ -448,6 +448,8 @@ MATCH_SOURCE = os.getenv("MATCH_SOURCE", "1") != "0"
 # תקרת רזולוציה. המקור אף פעם לא מוגדל — רק 4K וגבוה מזה יורד ל-1080p,
 # כדי שהצריבה לא תימשך נצח. 0 מבטל כל שינוי רזולוציה.
 BURN_MAX_HEIGHT = _int("BURN_MAX_HEIGHT", 1080)
+# [KEEP_4K] כמה זמן מחכים לבחירת רזולוציה לפני שמקטינים כרגיל
+KEEP_ASK_WAIT = float(os.getenv("KEEP_ASK_WAIT") or 900)
 FFMPEG_THREADS = _int("FFMPEG_THREADS", 1)
 # לצריבה כדאי יותר מ-thread אחד: הצוואר הוא פענוח המקור, ושתי ליבות
 # מכפילות את המהירות פי 2.4 בלי לשנות את גודל הפלט.
@@ -531,6 +533,10 @@ BURN_OVERSUBSCRIBE = _int("BURN_OVERSUBSCRIBE", 2)
 # 420 הוא המרב שנמדד בתוספת שוליים. הערך הקודם, 640, היה כפול
 # מהמציאות וחתך את מספר הקטעים המקבילים לשניים
 BURN_SEGMENT_MEMORY = _int("BURN_SEGMENT_MEMORY", 420 * 1024 * 1024)
+# [KEEP_4K] אותו קטע בלי הקטנה. נמדד על 3840x2160, שני חוטים: x265 medium
+# ב-10 ביט 2639MB, ‏x264 veryfast ‏1008MB. בלי זה הבריכה הייתה פותחת קטעים
+# לפי 420MB, והשרת היה נופל מחוסר זיכרון
+BURN_SEGMENT_MEMORY_4K = _int("BURN_SEGMENT_MEMORY_4K", 2800 * 1024 * 1024)
 
 
 

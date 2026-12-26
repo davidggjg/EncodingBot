@@ -160,7 +160,6 @@ burning = 0          # כמה צריבות רצות ברגע זה
 offers: dict[int, Offer] = {}      # לפי מזהה הודעת ההצעה
 waiting: dict[int, Pending] = {}   # בקשות שממתינות לקובץ כתוביות
 running: dict[int, asyncio.Task] = {}   # עבודות שרצות ברגע זה, לביטול
-me_id: int = 0
 
 
 async def _run_job(handler, job: "Job", work: Path) -> None:
@@ -287,9 +286,16 @@ async def on_message(event: events.NewMessage.Event) -> None:
         log.exception("שגיאה בטיפול בהודעה")
 
 
+def _is_boss(sender: int) -> bool:
+    """המנהל הראשי הוא BOT_OWNER בלבד. קודם זה היה "החשבון שמחובר לבוט",
+    וכשהסשן הוחלף לחשבון אחר — גם הניהול במסלול הזה עבר אליו"""
+    boss = allowlist.owner()
+    return sender == boss if boss else False
+
+
 async def on_command(event: events.NewMessage.Event, body: str) -> None:
     sender = _who(event.message)
-    is_owner = sender == me_id
+    is_owner = _is_boss(sender)
     replied = await event.get_reply_message()
 
     # ---- פקודות ניהול ----
@@ -427,7 +433,7 @@ async def on_subtitle_file(event: events.NewMessage.Event) -> None:
     if pending is None:
         return
     sender = _who(event.message)
-    if sender != pending.user_id and sender != me_id:
+    if sender != pending.user_id and not _is_boss(sender):
         return
     if not _is_subtitle(event.message):
         await event.reply("זה לא נראה כמו קובץ כתוביות. שלח קובץ `.srt`.")
@@ -444,7 +450,7 @@ async def on_yes(event: events.NewMessage.Event, text: str) -> None:
     if offer is None:
         return
     sender = _who(event.message)
-    if sender != offer.user_id and sender != me_id:
+    if sender != offer.user_id and not _is_boss(sender):
         return
 
     answer = text.strip(".!").strip()
@@ -894,9 +900,7 @@ async def main() -> None:
         raise SystemExit(1)
     await client.start()
 
-    global me_id
     me = await client.get_me()
-    me_id = me.id
     if not fastio.crypto_ready():
         log.warning("cryptg לא מותקן — ההורדה וההעלאה יהיו איטיות פי עשרות! "
                     "התקנה: pip install cryptg")

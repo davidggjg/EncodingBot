@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
@@ -886,12 +887,41 @@ def _escape(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
 
 
+# [KEEP_4K] הצריבה הזאת בלי הקטנה. ההקשר עובר לכל הקטעים שלה, ולא לצריבות
+# אחרות שרצות לידה
+KEEP_SIZE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "burn_keep_size", default=False)
+_full_size_burns = 0
+
+
+@contextlib.contextmanager
+def full_size(on: bool = True):
+    """צריבות שמתחילות בתוך ההקשר הזה אינן מוקטנות."""
+    global _full_size_burns
+    if not on:
+        yield
+        return
+    mark = KEEP_SIZE.set(True)
+    _full_size_burns += 1
+    log.info("צריבה ברזולוציה המקורית, בלי הקטנה")
+    try:
+        yield
+    finally:
+        _full_size_burns -= 1
+        KEEP_SIZE.reset(mark)
+
+
+def max_height() -> int:
+    """תקרת הגובה של הצריבה הנוכחית. 0 = בלי הקטנה."""
+    return 0 if KEEP_SIZE.get() else config.BURN_MAX_HEIGHT
+
+
 def _video_filters(srt: Path, credit: Path | None,
                    style: Style | None = None) -> str:
     filters = []
-    if config.BURN_MAX_HEIGHT:
+    if max_height():
         # min() מבטיח שמקור נמוך מהתקרה נשאר כמו שהוא ולא מוגדל
-        filters.append(f"scale=-2:'min({config.BURN_MAX_HEIGHT},ih)':flags=lanczos")
+        filters.append(f"scale=-2:'min({max_height()},ih)':flags=lanczos")
     style = style or Style()
     look = sub_style(style.size, style.font, style.look)
     # fontsdir מוסיף את הגופנים שבמאגר לאלה של המערכת, לא מחליף אותם
@@ -1158,7 +1188,11 @@ def _memory_cap(slots: int) -> int:
     except (OSError, KeyError, ValueError):
         return slots
 
-    room = int(available * 0.75) // config.BURN_SEGMENT_MEMORY
+    # כל עוד רצה צריבת 4K הבריכה כולה נמדדת לפיה: המקומות משותפים, ואין
+    # לדעת מי יתפוס את הבא
+    each = (max(config.BURN_SEGMENT_MEMORY, config.BURN_SEGMENT_MEMORY_4K)
+            if _full_size_burns else config.BURN_SEGMENT_MEMORY)
+    room = int(available * 0.75) // each
     if room >= slots:
         return slots
     capped = max(1, room)
@@ -1265,9 +1299,9 @@ async def _settings_for(video: Path, duration: float, height: int,
         settings = dict(config.PROFILES[profile])
     else:
         settings = dict(config.profile_for(video.stat().st_size, duration, height))
-    if config.BURN_MAX_HEIGHT and height > config.BURN_MAX_HEIGHT:
+    if max_height() and height > max_height():
         # המקור מוקטן בצריבה — פחות פיקסלים, פחות ביטים נדרשים
-        source *= (config.BURN_MAX_HEIGHT / height) ** 2
+        source *= (max_height() / height) ** 2
     kbps = int(source)
     if config.UPLOAD_LIMIT_MB:
         ceiling = target_cap(duration, config.UPLOAD_CEILING_MB)
@@ -1366,8 +1400,8 @@ async def _probe_size(video: Path, settings: dict, duration: float) -> float:
     """כמה MB ייצא הפלט, לפי קידוד דגימות קצרות מפוזרות לאורך הסרט."""
     count = max(1, config.BURN_PROBE_SAMPLES)
     length = config.BURN_PROBE_SECONDS
-    scale = (f"scale=-2:'min({config.BURN_MAX_HEIGHT},ih)':flags=lanczos"
-             if config.BURN_MAX_HEIGHT else "null")
+    scale = (f"scale=-2:'min({max_height()},ih)':flags=lanczos"
+             if max_height() else "null")
     folder = Path(tempfile.mkdtemp(prefix="probe-"))
     try:
         async def one(index: int) -> int:

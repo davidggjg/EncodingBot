@@ -525,6 +525,11 @@ async def _press(query: dict) -> None:
                                 "✍️ <b>עם קרדיט</b> — מוסיף לפתיחה…" if yes
                                 else "⬇️ <b>בלי קרדיט</b> — עולה כמו שהוא")
         return
+    # [KEEP_4K] רזולוציית הצריבה. ‏press בודק בעצמו שזה המנהל
+    if data.startswith("k4:"):
+        from . import fullsize
+        await fullsize.press(_who(query)[0], chat_here, message_id, data)
+        return
     # [NAMING] שם הקובץ שיימסר
     if data.startswith("nam:"):
         await naming.press(_who(query)[0], chat_here, message_id, data)

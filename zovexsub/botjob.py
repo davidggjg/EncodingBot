@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 
 from . import (accounts, allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
-               learn, localbot, media, memory, naming, pipeline, swarm,
+               fullsize, learn, localbot, media, memory, naming, pipeline, swarm,
                unsent)
 from . import progress as prog
 from . import srt as srt_tools
@@ -291,6 +291,7 @@ async def _job_screen(chat_id, work: Path, text: str, *,
 
 def _forget_job(work: Path) -> None:
     naming.forget(work)
+    fullsize.forget(work)
     for table in (_names, _credit_at, _screens):
         table.pop(str(work), None)
 
@@ -799,6 +800,8 @@ async def run(choice) -> None:
             source.name if choice.source == "raw" else
             f"{source.stem}.dub.mp4" if choice.source == "dub" else
             f"{source.stem}.he.mp4")
+        if choice.source not in ("raw", "dub"):
+            await fullsize.offer(chat_id, work, source)
         if choice.source == "raw":
             ready = await _maybe_credit(chat_id, source, work, screen)
             await _deliver_raw(chat_id, ready, work, screen,
@@ -1633,6 +1636,21 @@ async def _burn(chat_id, source: Path, srt_path: Path, work: Path,
     poster = _cover.pop(chat, None)
     full_cover = _cover_full.pop(chat, None)
     _unlock(chat, id(choice))
+    # [KEEP_4K] ההמתנה לבחירה לפני התור, ולא על חשבון הצריבות של האחרים
+    if fullsize.pending(work):
+        screen = _screens.get(str(work))
+        claim(chat_id, work)
+        try:
+            await fullsize.wait(work, (lambda text: screen.show(text, force=True))
+                                if screen else None)
+        except asyncio.CancelledError:
+            if poster is not None:
+                shutil.rmtree(poster.parent, ignore_errors=True)
+            _forget_job(work)
+            pipeline.cleanup(work)
+            raise
+        finally:
+            release(chat_id)
     gate = _lane_gate(choice)
     fast = _fast_lane(choice)
     if fast and _burn_gate().locked() and not gate.locked():
@@ -1726,11 +1744,16 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         # תקרת גודל שהמנהל בחר: "cap:<MB>:<פרופיל בסיס>". האיכות נשארת
         # של הפרופיל, ורק קצב הסיביות נחסם כך שהקובץ לא יעבור את התקרה
         limit = str(getattr(choice, "limit", "") or "")
+        size_pick = await fullsize.take(work)
+        # תקרה קטנה יותר שכבר נבחרה בהגדרות נשארת
+        if size_pick == fullsize.CAPPED and not (limit.isdigit() and int(limit) > 0):
+            limit = str(fullsize.CAP_GB)
         if limit.isdigit() and int(limit) > 0:
             profile = f"cap:{int(limit) * 1000}:{profile or 'quality'}"
-        await media.burn(source, srt_path, dst, on_progress=on_burn,
-                         style=style, profile=profile,
-                         track=getattr(choice, "track", 0) or 0)
+        with media.full_size(size_pick != fullsize.SMALL):
+            await media.burn(source, srt_path, dst, on_progress=on_burn,
+                             style=style, profile=profile,
+                             track=getattr(choice, "track", 0) or 0)
         # [UNSENT] הצריבה הצליחה. מכאן הקובץ נמחק רק אחרי שנמסר
         burned_caption = _with_name("🔥 וידאו עם כתוביות צרובות", work)
         held, dst = await unsent.hold(chat_id, dst, burned_caption)

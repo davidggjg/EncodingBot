@@ -8611,6 +8611,187 @@ def _():
         shutil.rmtree(root, ignore_errors=True)
 
 
+@check("השאר 4K: רק המנהל נשאל ורק על סרט גדול, הבחירה לסרט אחד, והזיכרון מוגן")
+def _():
+    # [KEEP_4K]
+    from types import SimpleNamespace
+    from zovexsub import botjob, botmenu, fullsize, localbot
+    root = Path(tempfile.mkdtemp())
+    said, burns = [], []
+    boss, size = 500, {"w": 3840, "h": 1600}
+
+    async def say(chat, text, *, buttons="", reply_to=0):
+        said.append((chat, text, buttons))
+        return {"message_id": len(said)}
+
+    async def edit(chat, mid, text, *, buttons="", quiet=False):
+        said.append((chat, text, buttons))
+        return {}
+
+    async def tap(*a, **k):
+        pass
+
+    async def burn(source, srt_, dst, *, profile="", **k):
+        burns.append((media.max_height(), profile, media._full_size_burns))
+        dst.write_bytes(b"film")
+
+    async def probe(path):
+        return {"format": {"duration": "10"}, "streams": [
+            {"codec_type": "video", "width": size["w"], "height": size["h"]}]}
+
+    async def poster(path, work):
+        return None
+
+    async def relay(*a, **k):
+        return True
+
+    async def screen_(chat, work, text, buttons=""):
+        return SimpleNamespace(buttons="", show=lambda *a, **k: asyncio.sleep(0))
+    choice = SimpleNamespace(size="קטן", font="", look="", speed="", limit="",
+                             chat_id=boss)
+    was = (config.UNSENT_DIR, config.WORK_DIR, config.BOT_OWNER,
+           config.KEEP_ASK_WAIT, config.UPLOAD_CEILING_MB, localbot.say,
+           localbot.edit, localbot.tap, media.burn, media.probe, media.poster,
+           botjob._relay_video, botjob._job_screen, fullsize._open,
+           botmenu._permitted)
+    config.UNSENT_DIR, config.WORK_DIR = str(root / "unsent"), root / "work"
+    config.BOT_OWNER, config.KEEP_ASK_WAIT = boss, 900
+    localbot.say, localbot.edit, localbot.tap = say, edit, tap
+    media.burn, media.probe, media.poster = burn, probe, poster
+    botjob._relay_video, botjob._job_screen = relay, screen_
+    fullsize._open = {}
+
+    async def allowed(*a):
+        return True
+    botmenu._permitted = allowed
+
+    def work(name):
+        folder = config.WORK_DIR / (name * 10)
+        folder.mkdir(parents=True)
+        (folder / "source.mkv").write_bytes(b"x" * 100)
+        return folder
+
+    async def press(pick, folder, who=boss):
+        await botmenu._press({"id": "1", "data": f"k4:{pick}:{folder.name}",
+                              "from": {"id": who},
+                              "message": {"message_id": 1, "chat": {"id": who}}})
+
+    async def go(folder, chat=boss):
+        await botjob._burn(chat, folder / "source.mkv", folder / "s.srt",
+                           folder, choice)
+        return burns[-1]
+
+    async def scene():
+        botjob._gate = None
+        # אחר לא נשאל ומוקטן כרגיל; גם המנהל לא נשאל על 1080p
+        one = work("a")
+        await fullsize.offer(77, one, one / "source.mkv")
+        size.update(w=1920, h=1080)
+        await fullsize.offer(boss, one, one / "source.mkv")
+        assert not said and not fullsize._open
+        assert await go(one, 77) == (config.BURN_MAX_HEIGHT, "", 0)
+        size.update(w=3840, h=1600)
+        # הצריבה מחכה לבחירה; לחיצה של אחר, גם של מנהל משתמשים, לא נחשבת
+        two = work("b")
+        await fullsize.offer(boss, two, two / "source.mkv")
+        assert "4K (3840×1600)" in said[-1][1] and "k4:keep:" in said[-1][2]
+        job = asyncio.create_task(go(two))
+        await asyncio.sleep(0.05)
+        await press("keep", two, who=77)
+        await asyncio.sleep(0.05)
+        assert not job.done() and not fullsize._open[str(two)].pick
+        assert not botjob._burn_gate().locked(), "ההמתנה תופסת את התור"
+        await press("keep", two)
+        assert await job == (0, "", 1)
+        assert media.max_height() == config.BURN_MAX_HEIGHT
+        assert media._full_size_burns == 0
+        # הבחירה לא עוברת לסרט הבא
+        three = work("c")
+        await fullsize.offer(boss, three, three / "source.mkv")
+        await press("keep", three)
+        await press("back", three)
+        await press("small", three)
+        assert (await go(three))[0] == config.BURN_MAX_HEIGHT
+        # מקור מעל תקרת טלגרם: מוצע רק עם הגבלת גודל
+        config.UPLOAD_CEILING_MB = 0
+        four = work("d")
+        await fullsize.offer(boss, four, four / "source.mkv")
+        assert "k4:capped:" in said[-1][2] and "k4:keep:" not in said[-1][2]
+        await press("capped", four)
+        assert (await go(four))[:2] == (0, "cap:4000:quality")
+        # בלי תשובה מקטינים, ולחיצה מאוחרת לא עושה כלום
+        config.KEEP_ASK_WAIT = 0
+        five = work("e")
+        await fullsize.offer(boss, five, five / "source.mkv")
+        assert (await go(five))[0] == config.BURN_MAX_HEIGHT
+        await press("keep", five)
+        assert "אי אפשר לשנות" in said[-1][1] and not fullsize._open
+    try:
+        asyncio.run(asyncio.wait_for(scene(), 30))
+        style = media.Style()
+        assert "scale=" in media._video_filters(Path("a.srt"), None, style)
+        with media.full_size():
+            assert "scale=" not in media._video_filters(Path("a.srt"), None, style)
+            heavy = media._memory_cap(10 ** 6)
+        assert heavy <= media._memory_cap(10 ** 6) // 5, "אין הגנת זיכרון ל-4K"
+    finally:
+        (config.UNSENT_DIR, config.WORK_DIR, config.BOT_OWNER,
+         config.KEEP_ASK_WAIT, config.UPLOAD_CEILING_MB, localbot.say,
+         localbot.edit, localbot.tap, media.burn, media.probe, media.poster,
+         botjob._relay_video, botjob._job_screen, fullsize._open,
+         botmenu._permitted) = was
+        botjob._gate = None
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@check("מנהל ראשי אחד: שום תפקיד, מינוי או חשבון מחובר לא הופך אחר למנהל")
+def _():
+    from zovexsub import allowlist, bot, botmenu, localbot
+    said = []
+
+    async def say(chat, text, **k):
+        said.append((chat, text))
+        return {"message_id": 1}
+
+    async def call(*a, **k):
+        return {}
+    was = (config.BOT_OWNER, allowlist.PATH, localbot.say, localbot.call)
+    config.BOT_OWNER = 500
+    allowlist.PATH = Path(tempfile.mkdtemp()) / "allow.json"
+    localbot.say, localbot.call = say, call
+
+    def msg(who, text):
+        return {"from": {"id": who}, "chat": {"id": who}, "text": text}
+
+    async def scene():
+        for command in ("/manager 77", "/approve 88", "/role 99 מלא"):
+            assert await botmenu._people_command(msg(500, command))
+        assert allowlist.owner() == 500 and allowlist.managers() == {77}
+        for who in (77, 88, 99, 1179463907):
+            assert not botmenu._is_owner(msg(who, "x")) and not bot._is_boss(who)
+            for command in ("/admin", "/accounts", "/keys", "/sendfile /x",
+                            "/unsent"):
+                assert not await botmenu._owner_command(msg(who, command))
+            # גם מנהל משתמשים לא ממנה מנהלים, ולא את עצמו
+            assert not await botmenu._people_command(msg(who, f"/manager {who}"))
+            assert not await botmenu._people_command(msg(who, "/manager 5"))
+        assert allowlist.managers() == {77} and allowlist.owner() == 500
+        # ומנהל משתמשים לא יכול להסיר או להגביל את המנהל הראשי
+        await botmenu._people_command(msg(77, "/remove 500"))
+        await botmenu._people_command(msg(77, "/role 500 הורדה"))
+        assert "רק המנהל הראשי" in said[-1][1]
+        assert allowlist.permitted(500) and not allowlist.download_only(500)
+        assert bot._is_boss(500)
+        # בלי BOT_OWNER אין מנהל בכלל, ולא "כולם מנהלים"
+        config.BOT_OWNER = 0
+        assert not bot._is_boss(0) and not bot._is_boss(77)
+        assert not botmenu._is_owner(msg(0, "x"))
+    try:
+        asyncio.run(scene())
+    finally:
+        config.BOT_OWNER, allowlist.PATH, localbot.say, localbot.call = was
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:
