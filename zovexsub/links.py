@@ -38,8 +38,6 @@ PROBE_WAIT = 12.0
 GRACE = 0.8
 KEEP = 6 * 3600.0
 PAGE_KEEP = 600.0
-PREFER_KEEP = 1800.0
-RACE_SECONDS = 6.0
 MAX_TEXT = 6 * 1024 * 1024
 
 
@@ -55,7 +53,6 @@ class PageError(RuntimeError):
 _known: dict[str, tuple[Route, float]] = {}
 _pages: dict[str, tuple[str, str, float]] = {}     # דף → (וידאו, שם, מתי)
 _ids: dict[str, str] = {}                          # דף NOW → מספר הסרטון
-_prefer: dict[str, tuple[str, float]] = {}         # שרת → (יציאה מהירה, מתי)
 _origin: dict[str, str] = {}                       # רשימת HLS → הדף שמסר אותה
 
 
@@ -265,17 +262,6 @@ def _exits(url: str, opened: str = "") -> list[str]:
         if x))
 
 
-async def renew(page: str) -> str:
-    """כתובת חדשה לאותו דף: הישנה נחתמה ל-IP שכבר התחלף, או פגה."""
-    old = _pages.pop(page, None)
-    if old:
-        forget(old[0])
-    video = await resolve(page)
-    if is_playlist(video) and known(video) is None:
-        await open_playlist(video)
-    return video
-
-
 async def _now_video(url: str, page: str, opened: str = "") -> str:
     """כתובת הווידאו של NOW, אחרי שנפתחה באמת מאותה יציאה שביקשה אותה."""
     # בדפי רשימה ("/bolumler") הנגן מחזיק סרטון אחר לגמרי, בלי שום רמז
@@ -287,7 +273,7 @@ async def _now_video(url: str, page: str, opened: str = "") -> str:
         _ids.pop(next(iter(_ids)))
     _ids[url] = found.group(1)
     why = "אין חיבור לשרת"
-    for way in _exits(url, _preferred(url) or opened):
+    for way in _exits(url, opened):
         video, route, _, reason = await _now_ask(url, way)
         if video:
             if route is not None:
@@ -323,95 +309,41 @@ async def _now_ask(url: str, way: str
         return "", None, "", ""
 
 
-# --- [RACE] איזו יציאה מהירה יותר -----------------------------------------
-
-def _preferred(url: str) -> str:
-    way, at = _prefer.get(_host(url), ("", 0.0))
-    return way if way and time.monotonic() - at < PREFER_KEEP else ""
-
-
-def drop_preferred(url: str) -> None:
-    _prefer.pop(_host(url), None)
-
-
-async def _pull(url: str, way: str, seconds: float) -> int:
-    """כמה בייטים ירדו מהקישור בזמן הזה. התוכן עצמו נזרק."""
-    cmd = ["curl", "-sL", "--max-time", f"{seconds:.1f}", "-o", "/dev/null",
-           "-A", config.FETCH_UA or "Mozilla/5.0",
-           "-w", "%{http_code} %{size_download}"]
-    if way != DIRECT:
-        cmd += ["--proxy", way]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, "--", url, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), seconds + 3)
-    except BaseException:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-        raise
-    code, _, size = out.decode().partition(" ")
-    return int(float(size or 0)) if code == "200" else 0
-
-
-async def _speed(page: str, way: str, lanes: int) -> float:
-    """בייטים לשנייה דרך יציאה אחת, על מקטעים אמיתיים של הסרטון."""
-    def lines(text: str) -> list[str]:
-        return [x.strip() for x in text.splitlines()
-                if x.strip() and not x.startswith("#")]
-    try:
-        video, route, body, _ = await _now_ask(page, way)
-        if route is None or not lines(body):
-            return 0.0
-        if "#EXT-X-STREAM-INF" in body:
-            video = urllib.parse.urljoin(video, lines(body)[-1])
-            code, body = await _get(video, route)
-            if code != 200:
-                return 0.0
-        parts = [urllib.parse.urljoin(video, x) for x in lines(body)]
-        # מהאמצע: הפתיחה משותפת לכולם ועשויה לשבת קרוב יותר
-        queue = iter(parts[len(parts) // 3:])
-        until = time.monotonic() + RACE_SECONDS
-
-        async def lane() -> int:
-            got = 0
-            while (left := until - time.monotonic()) > 0.5:
-                part = next(queue, None)
-                if part is None:
-                    break
-                got += await _pull(part, way, left)
-            return got
-        got = await asyncio.gather(*(lane() for _ in range(lanes)))
-        return sum(got) / RACE_SECONDS
-    except (asyncio.TimeoutError, OSError, ValueError) as exc:
-        log.debug("מדידת %s נכשלה: %s", _named(way), exc)
-        return 0.0
-
-
-async def race(page: str, video: str, lanes: int) -> bool:
-    """מודד את היציאות של NOW יחד ובוחר את המהירה. True = צריך כתובת חדשה.
-
-    נמדד אצל המשתמש: כ-3MB/s דרך הפרוקסי ו-0.8–1.2MB/s ישירות, והבוט לקח
-    את מי שענה ראשון. הפרוקסי של חו"ל אינו משתתף, הוא מיועד לחסימות."""
-    ways = [w for w in _exits(page) if w in (DIRECT, config.FETCH_PROXY)]
-    if not _is_now(page) or page not in _ids or len(ways) < 2:
-        return False
-    if not _preferred(page):
-        found = await asyncio.gather(*(_speed(page, w, lanes) for w in ways))
-        log.info("[RACE] מהירות מ-NOW: %s", " · ".join(
-            f"{_named(w)} {s / 1048576:.1f}MB/s" for w, s in zip(ways, found)))
-        if not max(found):
-            return False
-        _prefer[_host(page)] = (ways[found.index(max(found))],
-                                time.monotonic())
-    route = known(video)
-    return route is None or route.proxy != _preferred(page)
-
-
 def page_of(video: str) -> str:
     """הדף שממנו הגיעה הרשימה, כדי לבקש ממנו כתובת חדשה. ריק = אין."""
     return _origin.get(video, "")
+
+
+async def sources(page: str) -> list[str]:
+    """היציאות שדרכן אפשר להוריד מהדף במקביל. ב-NOW לכל אחת כתובת משלה."""
+    if not _is_now(page):
+        return [""]
+    # הפרוקסי של חו"ל מיועד לחסימות, ונכנס רק כשהוא היחיד שפתח את הדף
+    ways = [w for w in _exits(page) if w in (DIRECT, config.FETCH_PROXY)]
+    route = known(_pages.get(page, ("", "", 0.0))[0])
+    if route is not None and route.proxy and route.proxy not in ways:
+        ways.append(route.proxy)
+    return ways
+
+
+async def open_page(page: str, way: str) -> tuple[str, Route, str]:
+    """(כתובת הרשימה, הדרך, תוכן הרשימה), תמיד טרי. PageError כשלא נפתח."""
+    if _is_now(page):
+        if page not in _ids:
+            _pages.pop(page, None)
+            await resolve(page)
+        video, route, body, why = await _now_ask(page, way)
+        if route is None or not body:
+            raise PageError(why or "הרשימה לא נפתחה")
+        return video, route, body
+    _pages.pop(page, None)
+    video = await resolve(page)
+    if not is_playlist(video):
+        raise PageError("הנגן כבר אינו מוסר רשימה")
+    route, body, why = await open_playlist(video)
+    if route is None:
+        raise PageError(why)
+    return video, route, body
 
 
 def _keep(page: str, video: str, title: str) -> str:

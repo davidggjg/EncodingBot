@@ -606,10 +606,9 @@ FETCH_FORMAT = os.getenv(
 # מקודדת לנגן שלה. ראה _format_for ב-fetch.py
 FETCH_FORMAT_DRIVE = os.getenv("FETCH_FORMAT_DRIVE", "source/best")
 FETCH_CONNECTIONS = _int("FETCH_CONNECTIONS", 8)
-# מקטעים במקביל ברשימה שהגיעה מדף (NOW, TvDiziler). נמדד אצל המשתמש:
-# 8 חיבורים ל-NOW נתנו 1.2MB/s בקו של 47MB/s — כל חיבור מוגבל בנפרד.
-# יורד לחצי בכל פעם שההורדה נקטעת, למקרה שהאתר מתנגד לכמות
-FETCH_PAGE_CONNECTIONS = _int("FETCH_PAGE_CONNECTIONS", 24)
+# מקטעים במקביל ברשימה שהגיעה מדף (NOW, TvDiziler), לכל יציאה בנפרד.
+# נמדד אצל המשתמש: 8 חיבורים ל-NOW נתנו 1.2MB/s בקו של 47MB/s
+FETCH_PAGE_CONNECTIONS = _int("FETCH_PAGE_CONNECTIONS", 16)
 # יוטיוב חוסם הורדות משרתים ודורש התחברות. קובץ עוגיות בפורמט Netscape
 # מחשבון מחובר פותר את זה. ריק = בלי עוגיות
 # רכיבים מרוחקים של yt-dlp לפתרון אתגר ה-JavaScript של יוטיוב.

@@ -9627,139 +9627,6 @@ def _():
          config.FETCH_PROXY_GEO) = was[3:]
 
 
-@check("[RENEW] קישור שמת או נתקע באמצע מתחדש, והסרט יוצא שלם ובלי להתחיל מאפס")
-def _():
-    import collections
-    import http.server
-    import os
-    import subprocess
-    import threading
-    from zovexsub import links
-    box = Path(tempfile.mkdtemp())
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    "testsrc2=s=160x90:r=25:d=40", "-f", "lavfi", "-i",
-                    "sine=d=40", "-c:v", "libx264", "-preset", "ultrafast",
-                    "-g", "25", "-c:a", "aac", "-f", "hls", "-hls_time", "1",
-                    "-hls_list_size", "0", str(box / "a.m3u8")], check=True)
-    parts = len(list(box.glob("*.ts")))
-    once = fetch._ytdlp_once
-    served = collections.Counter()      # מקטע ← כמה פעמים נשלח
-    used = collections.Counter()        # כתובת ← כמה מקטעים כבר מסרה
-    given, notes, free = [0], [], threading.Event()
-    # כתובת 1 מסורבת אחרי 12 מקטעים, 2 משתתקת אחרי 12, והבאות תקינות
-    dead = {"always": False}
-
-    class Site(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            _, token, name = self.path.split("/")
-            if name.endswith(".ts"):
-                used[token] += 1
-                worn = used[token] > 12
-                if dead["always"] or (token == "1" and worn):
-                    self.send_response(403)
-                    self.end_headers()
-                    return
-                if token == "2" and worn:
-                    free.wait(30)
-                    return
-                served[name] += 1
-            data = (box / name).read_bytes()
-            try:
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except OSError:
-                pass                    # המוריד נעצר באמצע, כמתוכנן
-
-        def log_message(self, *a):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    root = f"http://127.0.0.1:{server.server_port}"
-    names = ("FETCH_PROXY", "FETCH_PROXY_GEO", "FETCH_COOKIES", "COBALT_URL",
-             "FETCH_STALL", "FETCH_WATCH_EVERY", "FETCH_ARIA2",
-             "FETCH_PAGE_CONNECTIONS")
-    was = {n: getattr(config, n) for n in names}
-    keep = (links.resolve, links._known.copy(), links._pages.copy(),
-            fetch.RENEW_PAUSE, fetch.RENEW_TRIES,
-            {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")})
-    page = "https://www.nowtv.com.tr/X/bolum/1"
-
-    async def resolve(url):
-        if url not in links._pages:
-            given[0] += 1
-            links._keep(url, f"{root}/{given[0]}/a.m3u8", "X 1. Bölüm")
-        return links._pages[url][0]
-
-    async def note(done, total, eta, text=""):
-        notes.append(text)
-
-    def frames(path):
-        out = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v", "-f",
-             "framemd5", "-"], capture_output=True, text=True, check=True).stdout
-        return [x.split(",")[-1].strip() for x in out.splitlines()
-                if x[:1] != "#"]
-    try:
-        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
-        for n in names[:4]:
-            setattr(config, n, "")
-        config.FETCH_STALL, config.FETCH_WATCH_EVERY = 3.0, 0.5
-        fetch.RENEW_PAUSE = 0.05
-        config.FETCH_PAGE_CONNECTIONS = 8
-        lanes = []
-
-        async def counted(*a, **k):
-            lanes.append(k["steady"])
-            return await once(*a, **k)
-        fetch._ytdlp_once = counted
-        links.resolve = resolve
-        links._known.clear()
-        links._pages.clear()
-        work = box / "w"
-        work.mkdir()
-        got = asyncio.run(fetch.download(page, work, note, "best"))
-        assert given[0] == 3, given                  # שני חידושים, לא יותר
-        lost = {f.name for f in box.glob("*.ts")} - set(served)
-        assert not lost, (lost, parts, sorted(served.values()))
-        # המשיך ולא התחיל מאפס: רק מקטעים שהיו באוויר ירדו שוב
-        assert sum(served.values()) <= parts + 16, served
-        # כל קטיעה מורידה את מספר החיבורים, ולא מתחת לארבעה
-        assert lanes == [8, 4, 4], lanes
-        # כל תמונה, פעם אחת ובסדר הנכון
-        assert frames(got) == frames(box / "a.m3u8"), len(frames(got))
-        length = asyncio.run(media.duration_seconds(got))
-        assert abs(length - 40) < 0.3, length
-        assert any("ממשיך" in n for n in notes), notes
-        # אתר שמסרב תמיד: נגמר בשגיאה, לא בלולאה ולא בקובץ חלקי
-        dead["always"], fetch.RENEW_TRIES = True, 2
-        links._pages.clear()
-        again = box / "w2"
-        again.mkdir()
-        try:
-            asyncio.run(fetch.download(page, again, None, "best"))
-            raise AssertionError("הורדה חסרה עברה")
-        except fetch.FetchError:
-            pass
-        assert given[0] == 5, given
-    finally:
-        free.set()
-        fetch._ytdlp_once = once
-        for n, v in was.items():
-            setattr(config, n, v)
-        links.resolve, fetch.RENEW_PAUSE, fetch.RENEW_TRIES = (
-            keep[0], keep[3], keep[4])
-        for store, old in ((links._known, keep[1]), (links._pages, keep[2])):
-            store.clear()
-            store.update(old)
-        for k, v in keep[5].items():
-            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
-        server.shutdown()
-        shutil.rmtree(box, ignore_errors=True)
-
-
 @check("[PACE] הקצב והזמן שנותר בהורדה מסכימים, ותקיעה נראית מיד")
 def _():
     from zovexsub import botjob
@@ -9787,81 +9654,207 @@ def _():
         botjob.time.monotonic = real
 
 
-@check("[RACE] NOW יורד מהיציאה המהירה, ולא מהראשונה שענתה")
+@check("[SEGMENTS] שתי יציאות יחד, כתובת שמתה או נתקעה באמצע, והסרט זהה למקור")
 def _():
-    import json
-    from zovexsub import links
-    warp, abroad = "socks5://127.0.0.1:1", "http://127.0.0.1:2"
+    import collections
+    import http.server
+    import os
+    import subprocess
+    import threading
+    from zovexsub import links, segments
+    box = Path(tempfile.mkdtemp())
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x90:r=25:d=60", "-f", "lavfi", "-i",
+                    "sine=d=60", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-g", "25", "-c:a", "aac", "-f", "hls", "-hls_time", "1",
+                    "-hls_list_size", "0", str(box / "a.m3u8")], check=True)
+    used, turns = collections.Counter(), collections.Counter()
+    free, dead, notes = threading.Event(), {"always": False}, []
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            _, token, name = self.path.split("/")
+            data = (box / name).read_bytes()
+            if name.endswith(".ts"):
+                used[token] += 1
+                time.sleep(0.05)
+                # a1 מסורבת אחרי 10 מקטעים, b1 משתתקת באמצע מקטע אחרי 5
+                if dead["always"] or (token == "a1" and used[token] > 10):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if token == "b1" and used[token] > 5:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(data[:500])
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    free.wait(20)
+                    return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{server.server_port}"
+    names = ("FETCH_PROXY", "FETCH_PROXY_GEO", "FETCH_COOKIES", "COBALT_URL",
+             "FETCH_PAGE_CONNECTIONS")
+    was = {n: getattr(config, n) for n in names}
+    knobs = ("RENEW_PAUSE", "RENEW_TRIES", "CRAWL_SECONDS", "TICK")
+    turned = {n: getattr(segments, n) for n in knobs}
+    keep = (links.resolve, links.sources, links.open_page,
+            dict(links._origin),
+            {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")})
     page = "https://www.nowtv.com.tr/X/bolum/1"
-    stores = (links._known, links._pages, links._ids, links._prefer, links._origin)
-    was = (links._get, links._pull, links.RACE_SECONDS, config.FETCH_PROXY,
-           config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO,
-           [dict(s) for s in stores], fetch._ytdlp_once, fetch.RENEW_PAUSE)
-    rate, pulled, used = {links.DIRECT: 1, warp: 3}, set(), []
 
-    async def get(url, route, referer="", timeout=0, form=""):
-        way = route.proxy or links.DIRECT
-        if "/ajax/stream" in url:
-            return 200, json.dumps({"video_url": f"https://cdn.x/m.m3u8?ip={way}"})
-        if "m.m3u8" in url:
-            return ((200, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n"
-                     "#EXT-X-STREAM-INF:BANDWIDTH=2\ntop.m3u8\n")
-                    if url.endswith("ip=" + way) else (403, ""))
-        if "top.m3u8" in url:
-            return 200, "#EXTM3U\n" + "".join(f"s{i}.ts\n" for i in range(9000))
-        return 200, '<html><div data-video-id="5"></div></html>'
+    async def sources(url):
+        return ["a", "b"]
 
-    async def pull(url, way, seconds):
-        assert url.startswith("https://cdn.x/s"), url
-        pulled.add(way)
-        await asyncio.sleep(0.05)
-        return rate[way]
+    async def open_page(url, way):
+        assert url == page
+        turns[way] += 1
+        link = f"{root}/{way}{turns[way]}/a.m3u8"
+        return link, links.Route("bare", links.DIRECT), (box / "a.m3u8").read_text()
 
-    async def once(url, work, on_progress=None, fmt="", mode="", proxy="",
-                   cookies_ok=True, steady=0):
-        used.append(proxy)
-        if len(used) in fail:
-            raise fetch.FetchError("נתקע")
-        return Path("x.mp4")
-    fail = ()
+    async def resolve(url):
+        return links._keep(url, root + "/x/a.m3u8", "X 1. Bölüm")
 
-    def go():
+    async def note(done, total, eta, text=""):
+        notes.append((done, total))
+
+    def frames(path, stream):
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-map", stream, "-f",
+             "framemd5", "-"], capture_output=True, text=True, check=True).stdout
+        return [x.split(",")[-1].strip() for x in out.splitlines()
+                if x[:1] != "#"]
+
+    def run(name, fmt="best"):
+        work = box / name
+        work.mkdir()
+        return asyncio.run(fetch.download(page, work, note, fmt))
+    try:
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
+        for n in names[:4]:
+            setattr(config, n, "")
+        config.FETCH_PAGE_CONNECTIONS = 4
+        segments.RENEW_PAUSE, segments.CRAWL_SECONDS = 0.05, 2
+        segments.TICK = 0.2
+        links.resolve, links.sources, links.open_page = (
+            resolve, sources, open_page)
+        got = run("w")
+        for stream in ("0:v", "0:a"):
+            assert frames(got, stream) == frames(box / "a.m3u8", stream), stream
+        # המקטעים שנתקעו אצל b הושלמו, אצלו או אצל a, וכל קבוצת סירובים
+        # הייתה חידוש אחד ולא אחד לכל עובד
+        assert used["a1"] and used["a2"] and used["b1"], used
+        assert turns["a"] == 2 and turns["b"] <= 2, turns
+        assert notes and notes[-1][0] <= notes[-1][1], notes[-1:]
+        assert not list((box / "w" / "segments").iterdir())
+        # רק היציאה הנתקעת קיימת: אין מי שיעזור, והיא חייבת להתחדש בעצמה
+        turns.clear()
+        used.clear()
+
+        async def alone(url):
+            return ["b"]
+        links.sources = alone
+        got = run("w1")
+        assert frames(got, "0:v") == frames(box / "a.m3u8", "0:v")
+        assert turns["b"] == 2 and used["b2"], (turns, used)
+        # עצירה של המשתמש: לא נשאר curl שממשיך להוריד
+        turns.clear()
+        used.clear()
+
+        async def stopped():
+            work = box / "w3"
+            work.mkdir()
+            job = asyncio.ensure_future(fetch.download(page, work, None, "best"))
+            await asyncio.sleep(0.8)
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            assert job.cancelled()
+        asyncio.run(stopped())
+        left = subprocess.run(["pgrep", "-f", root], capture_output=True).stdout
+        assert not left.strip(), left
+        # אתר שמסרב תמיד: שגיאה, ולא לולאה או קובץ חלקי
+        links.sources = sources
+        dead["always"], segments.RENEW_TRIES = True, 2
+        try:
+            run("w2")
+            raise AssertionError("הורדה חסרה עברה")
+        except fetch.FetchError as exc:
+            assert "0 מתוך" in str(exc), exc
+        assert not (box / "w2" / "source.mp4").exists()
+    finally:
+        free.set()
+        for n, v in was.items():
+            setattr(config, n, v)
+        for n, v in turned.items():
+            setattr(segments, n, v)
+        links.resolve, links.sources, links.open_page = keep[:3]
+        links._origin.clear()
+        links._origin.update(keep[3])
+        for k, v in keep[4].items():
+            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        server.shutdown()
+        shutil.rmtree(box, ignore_errors=True)
+
+
+@check("[SEGMENTS] האיכות שנבחרה, מה נשאר ל-yt-dlp, והיציאות של NOW")
+def _():
+    from zovexsub import links, segments
+    master = ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8,RESOLUTION=640x360\nl.m3u8\n"
+              "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1,BANDWIDTH=28,"
+              "RESOLUTION=1920x1080\nh.m3u8\n"
+              "#EXT-X-STREAM-INF:BANDWIDTH=17,RESOLUTION=1280x720\nm.m3u8\n")
+    base = "https://c.x/d/p.m3u8?t=1"
+    for fmt, name in (("best", "h"), (fetch.format_for("720"), "m"),
+                      (fetch.format_for("1080"), "h"), ("b[height<=144]", "l")):
+        assert segments.pick(master, base, fmt) == f"https://c.x/d/{name}.m3u8", fmt
+    plain = "#EXTM3U\n#EXTINF:10.5, no\na.ts\n#EXTINF:2,\nb.ts\n#EXT-X-ENDLIST\n"
+    assert segments.pick(plain, base, "") == ""
+    assert segments.parts_of(plain, base) == (
+        ["https://c.x/d/a.ts", "https://c.x/d/b.ts"], [10.5, 2.0])
+    for bad in (plain.replace("#EXT-X-ENDLIST", ""),
+                '#EXT-X-KEY:METHOD=AES-128,URI="k"\n' + plain,
+                '#EXT-X-MAP:URI="i.mp4"\n' + plain):
+        try:
+            segments.parts_of(bad, base)
+            raise AssertionError(bad)
+        except segments.Unsupported:
+            pass
+    warp, abroad = "socks5://127.0.0.1:1", "http://127.0.0.1:2"
+    was = config.FETCH_PROXY, config.FETCH_PROXY_GEO, config.FETCH_PROXY_HOSTS
+    saved = dict(links._pages), dict(links._known)
+    page = "https://www.nowtv.com.tr/X/bolum/1"
+    try:
         links._pages.clear()
         links._known.clear()
-        used.clear()
-        pulled.clear()
-
-        async def run():
-            return await fetch._ytdlp(await links.resolve(page), Path("/nowhere"))
-        asyncio.run(run())
-        return used
-    try:
-        for s in stores:
-            s.clear()
-        links._get, links._pull, links.RACE_SECONDS = get, pull, 0.8
-        fetch._ytdlp_once, fetch.RENEW_PAUSE = once, 0
         config.FETCH_PROXY, config.FETCH_PROXY_GEO = warp, abroad
         config.FETCH_PROXY_HOSTS = ["other.com"]
-        assert go() == [warp], used                 # ברירת המחדל כאן היא ישיר
-        assert pulled == {links.DIRECT, warp}, pulled       # וחו"ל לא נמדד
-        assert go() == [warp] and not pulled        # התוצאה נזכרת
-        # המהירה מתה פעמיים ברצף: חוזרים ליציאה שפתחה את הדף
-        fail = (1, 2)
-        assert go()[-1] == links.DIRECT, used
-        fail = ()
-        # אף יציאה לא נמדדה: ממשיכים כרגיל ולא נופלים
-        rate[links.DIRECT] = rate[warp] = 0
-        links._prefer.clear()
-        assert go() == [links.DIRECT], used
-        config.FETCH_PROXY = ""
-        assert go() == [links.DIRECT] and not pulled        # אין במה לבחור
+        assert asyncio.run(links.sources(page)) == [links.DIRECT, warp]
+        assert asyncio.run(links.sources("https://tvdiziler.tv/a")) == [""]
+        # רק חו"ל הצליח לפתוח את הדף: גם הוא מוריד
+        links._keep(page, "https://c.x/a.m3u8", "")
+        links.remember("https://c.x/a.m3u8", links.Route("bare", abroad))
+        assert abroad in asyncio.run(links.sources(page))
     finally:
-        (links._get, links._pull, links.RACE_SECONDS, config.FETCH_PROXY,
-         config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO) = was[:6]
-        fetch._ytdlp_once, fetch.RENEW_PAUSE = was[7:]
-        for s, old in zip(stores, was[6]):
-            s.clear()
-            s.update(old)
+        (config.FETCH_PROXY, config.FETCH_PROXY_GEO,
+         config.FETCH_PROXY_HOSTS) = was
+        for store, old in zip((links._pages, links._known), saved):
+            store.clear()
+            store.update(old)
 
 
 @check("[ROUTES] הדרך הבאה לפי התקלה, והורדה שנחסמה עוברת לפרוקסי גם מחוץ לרשימה")
