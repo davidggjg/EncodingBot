@@ -6,7 +6,9 @@
 2. אי אפשר להמשיך אחריו: כשמורידים במקביל, המונה שהוא רושם ב-.ytdl סופר
    גם מקטעים שעוד לא נכתבו לקובץ, ובהמשך נעלם מקטע של עשר שניות בלי
    שגיאה. שוחזר בבדיקה.
-3. הוא יוצא מדרך אחת. ישירות התקבלו 0.8–1.2MB/s ודרך הפרוקסי כ-3.
+3. הוא יוצא מדרך אחת. דרך חו"ל התקבלו 0.8–1.2MB/s ודרך WARP כ-3, ו-NOW
+   לא עונה לשרת ישירות. WARP עצמו מפיל חלק מהפניות, ולכן יציאה שנפלה
+   ממשיכה לנסות כל עוד ההורדה מתקדמת, ואינה נפסלת.
 
 כאן כל מקטע הוא קובץ שמקבל את שמו רק כשהוא שלם. לכל יציאה כתובת משלה,
 והמקטעים מחולקים בתור אחד: מי שמהיר לוקח יותר, ומי שנפסל מתחדש לבדו.
@@ -26,8 +28,8 @@ from . import config, links, media
 
 log = logging.getLogger(__name__)
 
-RENEW_TRIES = 6                  # חידושים ברצף בלי אף מקטע, עד שיציאה נפסלת
-RENEW_PAUSE = 4.0
+GIVE_UP = 180.0                  # בלי אף מקטע חדש, מכל היציאות יחד
+RENEW_PAUSE, RENEW_LONGEST = 3.0, 20.0
 CRAWL_BYTES, CRAWL_SECONDS = 8000, 20       # חיבור איטי מזה מוחלף
 PART_TIMEOUT = 180.0
 TICK = 2.0
@@ -35,6 +37,10 @@ TICK = 2.0
 
 class Unsupported(RuntimeError):
     """רשימה שהמוריד הזה אינו מתאים לה, ו-yt-dlp כן."""
+
+
+PROBLEMS = (links.PageError, Unsupported, OSError, asyncio.TimeoutError,
+            ValueError)
 
 
 def _lines(text: str) -> list[str]:
@@ -96,14 +102,14 @@ class Exit:
         self.empty = 0                      # חידושים ברצף בלי מקטע
         self.bad = 0                        # כישלונות ברצף
         self.got = self.renewed = 0
-        self.dead = ""
+        self.dead = self.why = ""
         self.lock = asyncio.Lock()
 
     async def open(self) -> None:
         video, route, body = await links.open_page(self.job.page, self.way)
         chosen = pick(body, video, self.job.fmt)
         if chosen:
-            code, body = await links._get(chosen, route)
+            code, body = await links._again(chosen, route)
             if code != 200:
                 raise links.PageError(f"HTTP {code}")
             video = chosen
@@ -116,22 +122,20 @@ class Exit:
         async with self.lock:
             if self.dead or self.turn != turn:
                 return
-            while not self.dead:
+            while True:                     # Job עוצר כשאין התקדמות
                 self.empty += 1
-                if self.empty > RENEW_TRIES:
-                    self.dead = why or "לא נפתח"
-                    log.warning("[SEGMENTS] %s יצא מההורדה: %s", self.name,
-                                self.dead)
-                    return
-                await asyncio.sleep(RENEW_PAUSE * (self.empty - 1))
+                await asyncio.sleep(min(RENEW_LONGEST,
+                                        RENEW_PAUSE * (self.empty - 1)))
                 try:
                     await self.open()
-                except (links.PageError, Unsupported, OSError,
-                        asyncio.TimeoutError, ValueError) as exc:
-                    why = str(exc) or type(exc).__name__
+                except PROBLEMS as exc:
+                    self.why = why = str(exc) or type(exc).__name__
+                    if self.empty == 1:
+                        log.info("[SEGMENTS] %s לא נפתח: %s", self.name, why)
                     continue
-                if self.job.times and self.times != self.job.times:
+                if self.times != self.job.times:
                     self.dead = "רשימה אחרת"
+                    log.warning("[SEGMENTS] %s מסר רשימה אחרת", self.name)
                     return
                 self.renewed += 1
                 self.bad = 0
@@ -172,6 +176,7 @@ class Exit:
                     size = temp.stat().st_size
                     os.replace(temp, target)
                     self.job.done[index] = size
+                    self.job.gained = time.monotonic()
                     self.got += size
                 return True, ""
             return False, (f"HTTP {code}" if code not in ("000", "200", "")
@@ -199,6 +204,8 @@ class Job:
         self.done: dict[int, int] = {}          # מקטע → גודל
         self.queue: deque[int] = deque()
         self.flying: dict[int, int] = {}        # מקטע → כמה עותקים באוויר
+        self.gained = time.monotonic()          # מתי הגיע המקטע האחרון
+        self.lanes = max(1, config.FETCH_PAGE_CONNECTIONS)
 
     def file(self, index: int) -> Path:
         return self.folder / f"{index:06d}.ts"
@@ -215,6 +222,9 @@ class Job:
 
     async def worker(self, exit_: Exit, number: int) -> None:
         while not exit_.dead and len(self.done) < len(self.times):
+            if not exit_.urls:
+                await exit_.renew(0, "")        # עוד לא נפתחה
+                continue
             index = self.take()
             if index is None:
                 await asyncio.sleep(0.3)
@@ -234,7 +244,8 @@ class Job:
                 continue
             exit_.bad += 1
             # סירוב הוא כתובת שמתה. ניתוק בודד הוא רק ניתוק
-            if why.startswith("HTTP 4") or exit_.bad >= 3:
+            exit_.why = why
+            if why.startswith("HTTP 4") or exit_.bad >= max(6, self.lanes):
                 await exit_.renew(turn, why)
             else:
                 await asyncio.sleep(0.5)
@@ -247,6 +258,32 @@ class Job:
             except OSError:
                 continue
         return sum(self.done.values()) + live
+
+
+async def _first(exits: list[Exit]) -> Exit | None:
+    """היציאה הראשונה שנפתחה. לא מחכים לאיטיות: העובדים שלהן יפתחו אותן."""
+    for turn in range(3):
+        if turn:
+            await asyncio.sleep(RENEW_PAUSE)
+        tasks = {asyncio.ensure_future(e.open()): e for e in exits}
+        waiting = set(tasks)
+        try:
+            while waiting:
+                finished, waiting = await asyncio.wait(
+                    waiting, return_when=asyncio.FIRST_COMPLETED)
+                for task in finished:
+                    try:
+                        task.result()
+                        return tasks[task]
+                    except Unsupported:
+                        raise
+                    except PROBLEMS as exc:
+                        tasks[task].why = str(exc) or type(exc).__name__
+        finally:
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    return None
 
 
 async def _join(job: Job, target: Path) -> None:
@@ -286,34 +323,27 @@ async def download(page: str, work: Path, on_progress=None,
     from . import fetch
     job = Job(page, work, fmt)
     exits = [Exit(job, way) for way in await links.sources(page)]
-    opened = await asyncio.gather(*(e.open() for e in exits),
-                                  return_exceptions=True)
-    ready: list[Exit] = []
-    for exit_, problem in zip(exits, opened):
-        if isinstance(problem, Unsupported):
-            log.info("[SEGMENTS] עובר ל-yt-dlp: %s", problem)
-            return None
-        if isinstance(problem, asyncio.CancelledError):
-            raise problem
-        if isinstance(problem, BaseException):
-            log.info("[SEGMENTS] %s לא נפתח: %s", exit_.name,
-                     problem or type(problem).__name__)
-        elif ready and exit_.times != ready[0].times:
-            log.warning("[SEGMENTS] %s מסר רשימה אחרת", exit_.name)
-        else:
-            ready.append(exit_)
-    if not ready:
-        why = next((str(p) for p in opened if str(p or "")), "אין חיבור")
+    try:
+        first = await _first(exits)
+    except Unsupported as exc:
+        log.info("[SEGMENTS] עובר ל-yt-dlp: %s", exc)
+        return None
+    if first is None:
+        why = next((e.why for e in exits if e.why), "אין חיבור")
         raise fetch.FetchError(f"הסרטון לא נפתח ({why}).")
-    job.times = ready[0].times
+    job.times = first.times
+    job.gained = time.monotonic()
+    for other in exits:
+        if other.urls and other.times != job.times:
+            other.dead = "רשימה אחרת"
     job.queue.extend(range(len(job.times)))
     job.folder.mkdir(parents=True, exist_ok=True)
     for old in job.folder.iterdir():
         old.unlink(missing_ok=True)
-    lanes = max(1, config.FETCH_PAGE_CONNECTIONS)
-    log.info("[SEGMENTS] מוריד %d מקטעים (%.0f דקות) דרך %s, %d חיבורים לכל "
-             "אחת", len(job.times), sum(job.times) / 60,
-             " + ".join(e.name for e in ready), lanes)
+    lanes = job.lanes
+    log.info("[SEGMENTS] מוריד %d מקטעים (%.0f דקות), התחיל דרך %s, מנסה גם %s",
+             len(job.times), sum(job.times) / 60, first.name,
+             " + ".join(e.name for e in exits if e is not first) or "אין")
     began = time.monotonic()
 
     async def report() -> None:
@@ -322,7 +352,7 @@ async def download(page: str, work: Path, on_progress=None,
             have = job.bytes_now()
             size = sum(job.done.values())
             total = size / len(job.done) * len(job.times) if job.done else 0
-            waiting = all(e.lock.locked() or e.dead for e in ready)
+            waiting = all(e.lock.locked() or e.dead for e in exits)
             try:
                 await on_progress(have, max(total, have) if total else 0, 0.0,
                                   "🔁 מחדש את הקישור" if waiting else "")
@@ -332,7 +362,7 @@ async def download(page: str, work: Path, on_progress=None,
                 log.debug("דיווח נכשל: %s", exc)
 
     crew = [asyncio.ensure_future(job.worker(e, n * lanes + i))
-            for n, e in enumerate(ready) for i in range(lanes)]
+            for n, e in enumerate(exits) for i in range(lanes)]
     ticker = asyncio.ensure_future(report())
     try:
         # העובד האחרון שמסיים עוצר גם עותקים מיותרים שעוד באוויר
@@ -342,6 +372,8 @@ async def download(page: str, work: Path, on_progress=None,
                 pending, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
             for task in finished:
                 task.result()
+            if time.monotonic() - job.gained > GIVE_UP:
+                break
     finally:
         ticker.cancel()
         for task in crew:
@@ -352,11 +384,11 @@ async def download(page: str, work: Path, on_progress=None,
              len(job.times), took, " · ".join(
                  f"{e.name} {e.got / 1048576:.0f}MB "
                  f"({e.got / 1048576 / took:.1f}MB/s, {e.renewed} חידושים)"
-                 for e in ready))
+                 for e in exits))
     if len(job.done) < len(job.times):
         raise fetch.FetchError(
             f"האתר הפסיק למסור את הסרטון אחרי {len(job.done)} מתוך "
-            f"{len(job.times)} חלקים ({ready[0].dead or 'לא ידוע'}).")
+            f"{len(job.times)} חלקים ({first.why or 'לא ידוע'}).")
     target = work / "source.mp4"
     await _join(job, target)
     length = await media.duration_seconds(target)

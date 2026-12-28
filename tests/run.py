@@ -9728,7 +9728,7 @@ def _():
     names = ("FETCH_PROXY", "FETCH_PROXY_GEO", "FETCH_COOKIES", "COBALT_URL",
              "FETCH_PAGE_CONNECTIONS")
     was = {n: getattr(config, n) for n in names}
-    knobs = ("RENEW_PAUSE", "RENEW_TRIES", "CRAWL_SECONDS", "TICK")
+    knobs = ("RENEW_PAUSE", "GIVE_UP", "CRAWL_SECONDS", "TICK")
     turned = {n: getattr(segments, n) for n in knobs}
     keep = (links.resolve, links.sources, links.open_page,
             dict(links._origin),
@@ -9736,11 +9736,13 @@ def _():
     page = "https://www.nowtv.com.tr/X/bolum/1"
 
     async def sources(url):
-        return ["a", "b"]
+        return ["a", "b", "never"]
 
     async def open_page(url, way):
         assert url == page
         turns[way] += 1
+        if way == "never":              # כמו NOW ישירות מהשרת: לא עונה לעולם
+            raise links.PageError("אין חיבור לשרת")
         link = f"{root}/{way}{turns[way]}/a.m3u8"
         return link, links.Route("bare", links.DIRECT), (box / "a.m3u8").read_text()
 
@@ -9776,7 +9778,7 @@ def _():
         # המקטעים שנתקעו אצל b הושלמו, אצלו או אצל a, וכל קבוצת סירובים
         # הייתה חידוש אחד ולא אחד לכל עובד
         assert used["a1"] and used["a2"] and used["b1"], used
-        assert turns["a"] == 2 and turns["b"] <= 2, turns
+        assert turns["a"] <= 3 and turns["b"] <= 3, turns
         assert notes and notes[-1][0] <= notes[-1][1], notes[-1:]
         assert not list((box / "w" / "segments").iterdir())
         # רק היציאה הנתקעת קיימת: אין מי שיעזור, והיא חייבת להתחדש בעצמה
@@ -9806,7 +9808,7 @@ def _():
         assert not left.strip(), left
         # אתר שמסרב תמיד: שגיאה, ולא לולאה או קובץ חלקי
         links.sources = sources
-        dead["always"], segments.RENEW_TRIES = True, 2
+        dead["always"], segments.GIVE_UP = True, 1.5
         try:
             run("w2")
             raise AssertionError("הורדה חסרה עברה")
@@ -9860,12 +9862,20 @@ def _():
         links._known.clear()
         config.FETCH_PROXY, config.FETCH_PROXY_GEO = warp, abroad
         config.FETCH_PROXY_HOSTS = ["other.com"]
-        assert asyncio.run(links.sources(page)) == [links.DIRECT, warp]
+        assert asyncio.run(links.sources(page)) == [
+            links.DIRECT, warp, abroad]
         assert asyncio.run(links.sources("https://tvdiziler.tv/a")) == [""]
-        # רק חו"ל הצליח לפתוח את הדף: גם הוא מוריד
-        links._keep(page, "https://c.x/a.m3u8", "")
-        links.remember("https://c.x/a.m3u8", links.Route("bare", abroad))
-        assert abroad in asyncio.run(links.sources(page))
+        # פניה שנפלה חוזרת, ותשובה של סירוב לא
+        real, codes = links._get, [0, 0, 200, 403]
+
+        async def shaky(url, route, **kw):
+            return codes.pop(0), "x"
+        links._get = shaky
+        try:
+            assert asyncio.run(links._again("u", links.Route()))[0] == 200
+            assert asyncio.run(links._again("u", links.Route()))[0] == 403
+        finally:
+            links._get = real
     finally:
         (config.FETCH_PROXY, config.FETCH_PROXY_GEO,
          config.FETCH_PROXY_HOSTS) = was

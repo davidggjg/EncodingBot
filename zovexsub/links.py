@@ -39,6 +39,7 @@ GRACE = 0.8
 KEEP = 6 * 3600.0
 PAGE_KEEP = 600.0
 PAGE_TRIES, PAGE_PAUSE = 3, 4.0
+ASK_TRIES = 3
 MAX_TEXT = 6 * 1024 * 1024
 
 
@@ -197,6 +198,12 @@ def _named(proxy: str) -> str:
 
 async def open_playlist(url: str) -> tuple[Route | None, str, str]:
     """קורא רשימת HLS, וזוכר את הדרך שבה היא נפתחה."""
+    route = known(url)
+    if route is not None and page_of(url):
+        # חתומה ליציאה אחת: לשאר היציאות אין סיכוי, ולזו מגיע ניסיון נוסף
+        code, body = await _again(url, route)
+        if code == 200 and body.lstrip().startswith("#EXTM3U"):
+            return route, body, ""
     route, body, why = await find(
         url, lambda text: text.lstrip("\ufeff \r\n").startswith("#EXTM3U"))
     if route is not None:
@@ -284,24 +291,39 @@ async def _now_video(url: str, page: str, opened: str = "") -> str:
     raise PageError(f"NOW לא מסר את הסרטון ({why}).")
 
 
+async def _again(url: str, route: Route, **kw) -> tuple[int, str]:
+    """_get שחוזר כשלא היה חיבור. נמדד אצל המשתמש: מתוך שלוש פניות
+    ל-NOW דרך WARP באותו רגע שתיים ענו בשנייה, ואחת נפלה אחרי חמש."""
+    code, body = 0, ""
+    for _ in range(ASK_TRIES):
+        try:
+            code, body = await _get(url, route, **kw)
+        except asyncio.TimeoutError:
+            continue
+        if code:
+            break
+    return code, body
+
+
 async def _now_ask(url: str, way: str
                    ) -> tuple[str, Route | None, str, str]:
     """(וידאו, הדרך אליו, הרשימה, למה נכשל), הכול דרך יציאה אחת."""
     where = urllib.parse.urlsplit(url)
     try:
-        code, body = await _get(
+        code, body = await _again(
             f"{where.scheme}://{where.netloc}/ajax/stream", Route("bare", way),
             referer=url, form=f"video_id={_ids[url]}")
         answer = json.loads(body) if code == 200 else {}
         video = (answer.get("video_url") or ""
                  if isinstance(answer, dict) else "")
         if not video.startswith(("http://", "https://")):
-            return "", None, "", (f"HTTP {code}" if code != 200
+            return "", None, "", ("אין חיבור לשרת" if not code
+                                  else f"HTTP {code}" if code != 200
                                   else "האתר לא מסר כתובת לסרטון")
         if not is_playlist(video):
             return video, None, "", ""
         for mode in ("bare", "origin"):
-            code, body = await _get(video, Route(mode, way))
+            code, body = await _again(video, Route(mode, way))
             if code == 200 and body.lstrip().startswith("#EXTM3U"):
                 return video, Route(mode, way), body, ""
         return "", None, "", f"שרת הווידאו סירב, HTTP {code}"
@@ -317,14 +339,7 @@ def page_of(video: str) -> str:
 
 async def sources(page: str) -> list[str]:
     """היציאות שדרכן אפשר להוריד מהדף במקביל. ב-NOW לכל אחת כתובת משלה."""
-    if not _is_now(page):
-        return [""]
-    # הפרוקסי של חו"ל מיועד לחסימות, ונכנס רק כשהוא היחיד שפתח את הדף
-    ways = [w for w in _exits(page) if w in (DIRECT, config.FETCH_PROXY)]
-    route = known(_pages.get(page, ("", "", 0.0))[0])
-    if route is not None and route.proxy and route.proxy not in ways:
-        ways.append(route.proxy)
-    return ways
+    return _exits(page) if _is_now(page) else [""]
 
 
 async def open_page(page: str, way: str) -> tuple[str, Route, str]:
