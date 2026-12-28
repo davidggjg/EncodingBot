@@ -14,7 +14,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import config, media, naming
+from . import config, links, media, naming
 
 log = logging.getLogger(__name__)
 
@@ -155,7 +155,7 @@ def proxied(url: str) -> bool:
 # שהיה שונה הוא הכותרות: אנחנו שלחנו Referer ו-Origin של רשת ההפצה
 # עצמה, ורשת הפצה שמגנה מפני קישור חיצוני מסרבת בדיוק לזה
 HEADER_LADDER = ("origin", "bare", "kan")
-_KAN = "https://www.kan.org.il/"
+_KAN = links.KAN
 
 
 def _browser_args(url: str, mode: str = "origin",
@@ -202,6 +202,23 @@ def _browser_args(url: str, mode: str = "origin",
     if origin:
         args += ["--referer", origin,
                  "--add-header", f"Origin:{origin.rstrip('/')}"]
+    return args
+
+
+def _base_args() -> list[str]:
+    """מה שכל קריאה ל-yt-dlp צריכה, גם רשימת האיכויות וגם ההורדה.
+
+    הרשימה רצה בלי הדגלים האלה: יוטיוב קיבלה לקוח אחר ובלי PO token,
+    סירבה, והתפריט יצא ריק — בזמן שההורדה עצמה עברה.
+    --no-config: קובץ הגדרות אישי בשרת שינה התנהגות בלי שאיש ידע.
+    -4: רזולוציית IPv6 נכשלת בשקט אצל חלק מהספקים ועולה בזמן.
+    player_client: הלקוח שיוטיוב מגישה לו את הנגן, משתנה מגרסה לגרסה
+    """
+    args = ["--no-config", "-4", "--extractor-args",
+            f"youtube:player_client={config.FETCH_CLIENTS}"]
+    if config.FETCH_POT_URL:
+        args += ["--extractor-args",
+                 f"youtubepot-bgutilhttp:base_url={config.FETCH_POT_URL}"]
     return args
 
 
@@ -322,42 +339,123 @@ async def cookies_work(path: Path, timeout: float = 45.0) -> tuple[bool, str]:
     return False, (reason[-1][:200] if reason else "yt-dlp נכשל בלי הסבר")
 
 
-async def _info_json(url: str, timeout: float, what: str) -> bytes | None:
-    """קורא את פרטי הקישור מ-yt-dlp (-J), או None בכישלון.
+# [ROUTES] אותו קישור נשאל שלוש פעמים בבת אחת (איכויות, שמע, כתוביות).
+# קריאה אחת משותפת: מהיר פי שלושה, ושליש מהבקשות מול אתר שחוסם
+INFO_KEEP = 120.0
+_info_done: dict[str, tuple[float, bytes]] = {}
+_info_busy: dict[str, asyncio.Future] = {}
+_info_why: dict[str, str] = {}
 
-    סרטון שחסום בישראל נכשל כאן כמו בהורדה — ובלי ניסיון חוזר דרך
-    הפרוקסי של חו"ל, התפריט יצא בלי איכויות ובלי כתוביות. נמדד אצל
-    המשתמש: ההורדה עצמה עברה דרך הפרוקסי, אבל לא נשאל על איכות ולא
-    הוצעו כתוביות
-    """
-    async def attempt(proxy: str, cookies: bool):
-        cmd = _command() + _browser_args(url, proxy=proxy) + [
-            "-J", "--no-warnings", "--no-playlist", url]
-        if cookies and config.FETCH_COOKIES:
+
+def why_no_info(url: str) -> str:
+    """למה הקריאה האחרונה של הקישור נכשלה, או ריק."""
+    return _info_why.get(url, "")
+
+
+async def _info_json(url: str, timeout: float, what: str) -> bytes | None:
+    """פרטי הקישור מ-yt-dlp (-J), או None בכישלון. קריאה אחת לכל השואלים."""
+    at, kept = _info_done.get(url, (0.0, b""))
+    if kept and time.monotonic() - at < INFO_KEEP:
+        return kept
+    job = _info_busy.get(url)
+    if job is None or job.get_loop() is not asyncio.get_running_loop():
+        job = asyncio.ensure_future(_read_info(url, timeout, what))
+        _info_busy[url] = job
+        job.add_done_callback(lambda _: _info_busy.pop(url, None))
+    out = await asyncio.shield(job)
+    if out:
+        for old in [k for k, (t, _) in _info_done.items()
+                    if time.monotonic() - t > INFO_KEEP]:
+            del _info_done[old]
+        _info_done[url] = (time.monotonic(), out)
+    return out
+
+
+def _next_route(url: str, err: str, tried: list[links.Route]
+                ) -> links.Route | None:
+    """הדרך הבאה לנסות, לפי מה שהשתבש. None = אין טעם להמשיך."""
+    low = err.lower()
+    bot = _is_youtube(url) and ("not a bot" in low or "sign in to" in low
+                                or "429" in low)
+    if _geo_blocked(err):
+        # סרטון שחסום בישראל: רק FETCH_PROXY_GEO עוזר
+        order = [links.Route("origin", config.FETCH_PROXY_GEO)
+                 ] if config.FETCH_PROXY_GEO else []
+    elif _proxy_down(err) or bot:
+        # כותרות אחרות לא ישנו דבר, רק יציאה אחרת
+        order = [r for r in links.routes(url) if r.mode == "origin"]
+    elif "403" in low or "forbidden" in low:
+        order = [r for r in links.routes(url)
+                 if r.mode == "origin" or not _is_youtube(url)]
+    else:
+        return None
+    return next((r for r in order if r not in tried), None)
+
+
+async def _read_info(url: str, timeout: float, what: str) -> bytes | None:
+    """קורא בכל דרך שיש לה סיכוי, וזוכר את זו שעבדה גם להורדה."""
+    _info_why.pop(url, None)
+    try:
+        link = await links.resolve(url)
+    except links.PageError as exc:
+        _info_why[url] = str(exc)
+        return None
+    playlist = ""
+    if links.is_playlist(link):
+        _, playlist, why = await links.open_playlist(link)
+        if not playlist:
+            _info_why[url] = f"השרת של הסרטון סירב בכל הדרכים ({why})."
+            return None
+
+    async def attempt(mode: str, proxy: str):
+        cmd = _command() + _browser_args(link, mode, proxy) + _base_args() + [
+            "-J", "--no-warnings", "--no-playlist", link]
+        # בחו"ל בלי העוגיות של החשבון הישראלי
+        if config.FETCH_COOKIES and proxy != (config.FETCH_PROXY_GEO or "-"):
             cmd += ["--cookies", config.FETCH_COOKIES]
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, env=child_env())
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stderr=asyncio.subprocess.PIPE, env=child_env(),
+            start_new_session=True)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(),
+                                              timeout=timeout)
+        except asyncio.TimeoutError:
+            kill_tree(proc)
+            raise
         return proc.returncode, out, err.decode("utf-8", "replace")
 
-    try:
-        code, out, err = await attempt("", True)
-        if (code != 0 or not out) and _geo_blocked(err) \
-                and config.FETCH_PROXY_GEO:
-            log.info("%s: הסרטון חסום בישראל — קורא דרך הפרוקסי של חו\"ל",
-                     what)
-            code, out, err = await attempt(config.FETCH_PROXY_GEO, False)
-    except (asyncio.TimeoutError, OSError) as exc:
-        log.warning("%s נכשלה (%s)", what, exc)
-        return None
-    if code != 0 or not out:
+    route = links.known(link) or links.Route()
+    tried: list[links.Route] = []
+    err = ""
+    until = time.monotonic() + timeout * 2
+    while route is not None and time.monotonic() < until:
+        tried.append(route)
+        try:
+            code, out, err = await attempt(route.mode, route.proxy)
+        except (asyncio.TimeoutError, OSError) as exc:
+            log.warning("%s נכשלה (%s)", what, exc or type(exc).__name__)
+            err = "timed out"
+            break
+        if code == 0 and out:
+            if route != links.Route():
+                links.remember(link, route)
+            return out
+        route = _next_route(link, err, tried)
+        if route is not None:
+            log.info("%s: מנסה דרך אחרת (%s)", what, route.mode)
+    if playlist:
+        # הרשימה עצמה נקראה: האיכויות ידועות גם בלי yt-dlp
+        return json.dumps({"formats": [
+            {"height": h, "vcodec": "avc1", "acodec": "mp4a"}
+            for h in links.heights_in(playlist)]}).encode()
+    if err:
         # השגיאה נזרקה עד כה ל-DEVNULL, והקורא קיבל רשימה ריקה בלי
         # שום רמז למה. נמדד: שעה שלמה של חיפוש תקלה אצלנו
-        if err:
-            log.warning("קריאת הקישור נכשלה — %s", _explain(err, url))
-        return None
-    return out
+        _info_why[url] = ("הקישור לא ענה בזמן." if err == "timed out"
+                          else _explain(err, link))
+        log.warning("קריאת הקישור נכשלה — %s", _info_why[url])
+    return None
 
 
 async def heights(url: str, timeout: float = 45.0) -> list[int]:
@@ -457,7 +555,14 @@ async def grab_subtitles(url: str, work: Path, code: str,
     """מוריד את קובץ הכתוביות מהקישור וממיר ל-SRT. ללא הווידאו."""
     work.mkdir(parents=True, exist_ok=True)
     target = work / "linked"
-    cmd = _command() + _browser_args(url) + [
+    try:
+        url = await links.resolve(url)
+    except links.PageError as exc:
+        log.warning("הורדת הכתוביות נכשלה (%s)", exc)
+        return None
+    route = links.known(url) or links.Route()
+    cmd = _command() + _browser_args(url, route.mode, route.proxy
+                                     ) + _base_args() + [
         "--skip-download", "--no-playlist", "--no-warnings",
         "--write-auto-subs" if auto else "--write-subs",
         "--sub-langs", code,
@@ -583,6 +688,21 @@ async def download(url: str, work: Path, on_progress=None,
             return await torrent.download(url, work, on_progress)
         except torrent.TorrentError as exc:
             raise FetchError(str(exc)) from exc
+    page = url
+    try:
+        url = await links.resolve(page)
+    except links.PageError as exc:
+        raise FetchError(str(exc)) from exc
+    if links.is_playlist(url) and links.known(url) is None:
+        await links.open_playlist(url)     # זוכר את הדרך שעובדת
+    got = await _download(url, work, on_progress, fmt)
+    if page != url and links.title_of(page):
+        naming.note_origin(work, links.title_of(page))
+    return got
+
+
+async def _download(url: str, work: Path, on_progress=None,
+                    fmt: str = "") -> Path:
     if config.COBALT_URL:
         try:
             return await _cobalt(url, work, on_progress)
@@ -723,7 +843,7 @@ def _note_success() -> None:
 PROXY_ROUNDS = 2
 PROXY_PAUSE = 20.0
 # סימן ל-_browser_args: לעקוף את FETCH_PROXY ולהוריד ישר מהשרת
-DIRECT = "direct"
+DIRECT = links.DIRECT
 
 
 def _proxy_down(text: str) -> bool:
@@ -745,6 +865,13 @@ def _proxy_down(text: str) -> bool:
         "unable to connect to proxy"))
 
 
+def _server_blocked(text: str, url: str) -> bool:
+    """האתר מסרב לכתובת של השרת, ולכן יציאה אחרת עשויה לעזור."""
+    # ההודעה מגיעה גם אחרי _explain, בנוסח העברי
+    return "403" in text or (_is_youtube(url) and (
+        _is_block(text) or "אימות שאינך בוט" in text or "(429)" in text))
+
+
 def _flaky(text: str) -> bool:
     low = (text or "").lower()
     return _proxy_down(text) or any(
@@ -759,7 +886,18 @@ async def _ytdlp(url: str, work: Path, on_progress=None,
     for turn in range(rounds):
         try:
             return await _ytdlp_ladder(url, work, on_progress, fmt)
+        except StalePlayer:
+            raise
         except FetchError as exc:
+            if (config.FETCH_PROXY and not proxied(url)
+                    and _server_blocked(str(exc), url)):
+                # האתר אינו ברשימת FETCH_PROXY_HOSTS, והוא חוסם את השרת
+                # באותה צורה: הפרוקסי עדיף על כישלון
+                log.warning("האתר חוסם את השרת — מנסה דרך הפרוקסי")
+                for leftover in work.glob("source.*"):
+                    leftover.unlink(missing_ok=True)
+                return await _ytdlp_ladder(url, work, on_progress, fmt,
+                                           proxy=config.FETCH_PROXY)
             if turn == rounds - 1 and proxied(url) and _proxy_down(str(exc)):
                 # הפרוקסי מת לגמרי. ניסיון אחרון בלעדיו — עדיף הורדה ישירה
                 # שאולי תיחסם מאשר כישלון ודאי
@@ -794,6 +932,23 @@ async def _ytdlp_ladder(url: str, work: Path, on_progress=None,
                         fmt: str = "", proxy: str = "") -> Path:
     """מוריד, ואחרי 403 מנסה שוב עם כותרות אחרות. ראו HEADER_LADDER."""
     ladder = ("origin",) if _is_youtube(url) else HEADER_LADDER
+    route = None if proxy else links.known(url)
+    if route is not None:
+        # [ROUTES] הדרך שכבר הוכיחה את עצמה בקריאת האיכויות
+        try:
+            return await _ytdlp_once(
+                url, work, on_progress, fmt, route.mode, proxy=route.proxy,
+                cookies_ok=route.proxy != (config.FETCH_PROXY_GEO or "-"))
+        except StalePlayer:
+            raise
+        except FetchError as exc:
+            if not _flaky(str(exc)) and not _geo_blocked(str(exc)):
+                raise
+            log.warning("הדרך הזכורה נכשלה (%s) — מתחיל מהתחלה",
+                        str(exc)[:80])
+            links.forget(url)
+            for leftover in work.glob("source.*"):
+                leftover.unlink(missing_ok=True)
     for step, mode in enumerate(ladder):
         try:
             return await _ytdlp_once(url, work, on_progress, fmt, mode,
@@ -846,23 +1001,14 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
         log.warning("קובץ העוגיות לא נמצא ב-%s", cookies)
         cookies = None
 
-    cmd = _command() + _browser_args(url, mode, proxy) + [
-        # --no-config: קובץ הגדרות אישי בשרת שינה התנהגות בלי שאיש ידע.
-        # -4: רזולוציית IPv6 נכשלת בשקט אצל חלק מהספקים ועולה בזמן.
-        # player_client: הלקוח שיוטיוב מגישה לו את הנגן. הערכים משתנים
-        # מגרסה לגרסה, ולכן הוא ניתן להגדרה ולא מוטבע בקוד
-        "--no-config", "-4",
-        "--extractor-args", f"youtube:player_client={config.FETCH_CLIENTS}",
+    cmd = _command() + _browser_args(url, mode, proxy) + _base_args() + [
         "--no-playlist", "--newline",
         "--progress-template", TEMPLATE,
         "-f", _format_for(url, fmt),
         "--merge-output-format", "mp4",
         "--retries", "10", "--fragment-retries", "10",
         "--concurrent-fragments", str(config.FETCH_CONNECTIONS),
-    ] + (["--extractor-args",
-          f"youtubepot-bgutilhttp:base_url={config.FETCH_POT_URL}"]
-         if config.FETCH_POT_URL else []
-         ) + _aria2_args(url, proxy) + [
+    ] + _aria2_args(url, proxy) + [
         "-o", str(target),
         # [NAMING] הקובץ תמיד נקרא source, ולכן השם האמיתי נרשם בצד
         "--print-to-file", "before_dl:%(title)s",
@@ -1174,8 +1320,8 @@ def _explain(stderr: str, url: str = "") -> str:
         # כותרת, גרסה או דגל שמשנים את זה
         if config.FETCH_PROXY:
             return ("האתר חוסם את הבקשה (403), גם דרך הפרוקסי שהוגדר "
-                    f"({config.FETCH_PROXY}). ייתכן שגם הוא מזוהה "
-                    "ככתובת של שרת.")
+                    "(FETCH_PROXY). ייתכן שגם הוא מזוהה ככתובת של שרת, "
+                    "או שהקישור פג תוקף — העתק קישור טרי ונסה שוב.")
         return ("הקישור החזיר 403 (גישה נדחתה), גם אחרי שלושה ניסיונות "
                 "עם כותרות שונות.\n"
                 "סיבות אפשריות:\n"

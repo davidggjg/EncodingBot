@@ -1127,7 +1127,7 @@ def _ytdlp_nightly():
     assert not stale("Private video")
 
     # ניסיון אחד נוסף בלבד, ורק אחרי עדכון שהצליח
-    body = inspect.getsource(fetch.download)
+    body = inspect.getsource(fetch._download)
     assert "except StalePlayer" in body, "אין ניסיון חוזר אחרי עדכון"
     assert body.count("_ytdlp(") == 2, "הניסיון החוזר חייב להיות יחיד"
     assert issubclass(fetch.StalePlayer, fetch.FetchError)
@@ -3136,8 +3136,8 @@ def _browser_headers():
     # ושני מסלולי הקריאה ל-yt-dlp מקבלים אותן — גם בדיקת האיכויות
     # וגם ההורדה. אחרת התפריט יוצא ריק וההורדה נחסמת
     assert "_info_json(" in inspect.getsource(fetch.heights)
-    assert "_browser_args(url, proxy=proxy)" in inspect.getsource(
-        fetch._info_json)
+    assert "_browser_args(link, mode, proxy)" in inspect.getsource(
+        fetch._read_info)
     assert "_browser_args(url, mode, proxy)" in inspect.getsource(fetch._ytdlp_once)
 
     # ואחרי 403 יש סולם: בלי כותרות בכלל, ו-Referer של כאן. נמדד אצל
@@ -5075,10 +5075,11 @@ def _geo_block_is_explained() -> None:
     # והקריאות שבדקו את הקישור כבר אינן בולעות את השגיאה
     # כולן עוברות דרך _info_json, שקורא את השגיאה ומסביר אותה — ומנסה
     # שוב דרך הפרוקסי של חו"ל כשהסרטון חסום בישראל
-    helper = inspect.getsource(fetch._info_json)
+    helper = inspect.getsource(fetch._read_info)
     assert "stderr=asyncio.subprocess.PIPE" in helper
     assert "_explain(" in helper
-    assert "FETCH_PROXY_GEO" in helper
+    assert fetch._next_route.__code__ and "FETCH_PROXY_GEO" in inspect.getsource(
+        fetch._next_route)
     for name in ("heights", "subtitle_tracks", "audio_options"):
         flow = inspect.getsource(getattr(fetch, name))
         assert "_info_json(" in flow, f"{name} עדיין שותק על כישלון"
@@ -8798,6 +8799,384 @@ def _():
         asyncio.run(scene())
     finally:
         config.BOT_OWNER, allowlist.PATH, localbot.say, localbot.call = was
+
+
+@check("[ROUTES] רשימת איכויות: כל הדרכים בבת אחת, הדרך שעבדה נזכרת, ושלוש שאלות הן קריאה אחת")
+def _():
+    import http.server
+    import json
+    import os
+    import threading
+    from zovexsub import links
+    master = ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=1280x720\n"
+              "a.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=1920x1080\n"
+              "b.m3u8\n")
+    seen = []
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append((self.path, self.headers.get("Referer") or ""))
+            code, body = 200, ""
+            if self.path.startswith("/locked"):
+                # כמו הרשת של TvDiziler: מסרבת דווקא למי ששולח Referer
+                code = 403 if self.headers.get("Referer") else 200
+                body = master
+            elif self.path.startswith("/dead"):
+                code = 403
+            elif self.path == "/ep-7-bolum-izle":
+                body = ('<html><meta property="og:title" content="G&ouml;n&uuml;l '
+                        'Dağı 7.Bölüm izle | TvDiziler.tv">'
+                        '<div data-hhs="/vid/ply/x"></div></html>')
+            elif self.path == "/tube-izle":
+                body = '<html><i data-hhs="/player/git.php?id=1"></i></html>'
+            elif self.path == "/dizi/show":
+                body = "<html>רשימת פרקים</html>"
+            elif self.path == "/vid/ply/x":
+                body = f'jw.setup({{file:"{root}/locked/m.m3u8?tag=2"}})'
+            elif self.path.startswith("/player/"):
+                body = ('<iframe src="https://www.youtube.com/embed/'
+                        'OvCBxUT6dz4?rel=0"></iframe>')
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{server.server_port}"
+    was = (links._known.copy(), links._pages.copy(), links.is_page,
+           fetch._command, config.FETCH_PROXY, config.FETCH_PROXY_HOSTS,
+           config.FETCH_PROXY_GEO, config.FETCH_COOKIES, os.environ.get("no_proxy"))
+    box = Path(tempfile.mkdtemp())
+    count = box / "count"
+    fake = box / "ytdlp"
+    fake.write_text(f"#!/bin/sh\necho \"$@\" >> {count}\ncat <<'J'\n" + json.dumps(
+        {"formats": [{"height": 1080, "vcodec": "avc1"},
+                     {"height": 720, "vcodec": "avc1"}]}) + "\nJ\n")
+    fake.chmod(0o755)
+    os.environ["no_proxy"] = "127.0.0.1"
+    try:
+        fetch._command = lambda: [str(fake)]
+        config.FETCH_PROXY = config.FETCH_PROXY_GEO = config.FETCH_COOKIES = ""
+        config.FETCH_PROXY_HOSTS = []
+        url = root + "/locked/a.m3u8"
+
+        async def ask(link):
+            return await asyncio.gather(fetch.heights(link),
+                                        fetch.audio_options(link),
+                                        fetch.subtitle_tracks(link))
+        assert asyncio.run(ask(url)) == [[1080, 720], [], []]
+        runs = count.read_text().splitlines()
+        assert len(runs) == 1, runs                  # קריאה אחת ולא שלוש
+        assert "--referer" not in runs[0], runs      # ובדרך שנפתחה
+        assert "player_client" in runs[0]            # אותם דגלים כמו בהורדה
+        assert links.known(url).mode == "bare"
+        assert fetch.why_no_info(url) == ""
+        # yt-dlp נכשל אבל הרשימה נקראה: האיכויות עדיין ידועות
+        fake.write_text("#!/bin/sh\necho nope >&2\nexit 1\n")
+        assert asyncio.run(fetch.heights(root + "/locked/b.m3u8")) == [1080, 720]
+        # חסום בכל הדרכים: ריק, עם סיבה שמוצגת למשתמש
+        links._known.clear()
+        dead = root + "/dead/a.m3u8"
+        assert asyncio.run(fetch.heights(dead)) == []
+        assert "403" in fetch.why_no_info(dead)
+        from zovexsub import botmenu
+        assert "403" in botmenu._why_no_list(dead)
+        assert "איכות אחת" in botmenu._why_no_list(root + "/other")
+
+        # TvDiziler: דף ← נגן ← וידאו, עם השם
+        assert links.is_page("https://tvdiziler.tv/a") and links.is_page(
+            "https://www.tvdiziler.com/a")
+        assert not links.is_page("https://tvdiziler.tv.evil.com/a")
+        assert not links.is_page("https://nottvdiziler.tv/a")
+        links.is_page = lambda u: u.startswith(root)
+        page = root + "/ep-7-bolum-izle"
+        assert asyncio.run(links.resolve(page)) == root + "/locked/m.m3u8?tag=2"
+        assert links.title_of(page) == "Gönül Dağı 7. Bölüm", links.title_of(page)
+        assert ("/vid/ply/x", page) in seen          # הנגן דורש את הדף כ-Referer
+        assert asyncio.run(links.resolve(root + "/tube-izle")) == (
+            "https://www.youtube.com/watch?v=OvCBxUT6dz4")
+        try:
+            asyncio.run(links.resolve(root + "/dizi/show"))
+            raise AssertionError("דף סדרה עבר")
+        except links.PageError as exc:
+            assert "פרק" in str(exc)
+    finally:
+        links._known.clear()
+        links._pages.clear()
+        links._known.update(was[0])
+        links._pages.update(was[1])
+        (links.is_page, fetch._command, config.FETCH_PROXY,
+         config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO,
+         config.FETCH_COOKIES) = was[2:8]
+        if was[8] is None:
+            os.environ.pop("no_proxy", None)
+        else:
+            os.environ["no_proxy"] = was[8]
+        server.shutdown()
+        shutil.rmtree(box, ignore_errors=True)
+
+
+@check("[ROUTES] הדרך הבאה לפי התקלה, והורדה שנחסמה עוברת לפרוקסי גם מחוץ לרשימה")
+def _():
+    from zovexsub import links
+    R = links.Route
+    was = (config.FETCH_PROXY, config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO,
+           fetch._ytdlp_once, fetch.PROXY_PAUSE, links._known.copy())
+    warp, abroad = "socks5://127.0.0.1:1", "http://u:secret@127.0.0.1:2"
+    tried = []
+
+    async def once(url, work, on_progress=None, fmt="", mode="origin", proxy="",
+                   cookies_ok=True):
+        tried.append((mode, proxy))
+        if proxy != warp:
+            raise fetch.FetchError("HTTP Error 403: Forbidden")
+        return Path(work) / "source.mp4"
+    try:
+        links._known.clear()
+        config.FETCH_PROXY, config.FETCH_PROXY_GEO = warp, abroad
+        config.FETCH_PROXY_HOSTS = ["cdn-redge.media"]
+        site, tube = "https://site.com/v", "https://youtu.be/x"
+        step = fetch._next_route
+        assert step(site, "HTTP Error 403", [R()]) == R("bare")
+        assert step(site, "403", [R(m) for m in links.MODES]) == R("origin", warp)
+        # יוטיוב שחוסמת את השרת: יציאה אחרת, לא כותרות אחרות
+        assert step(tube, "Sign in to confirm you're not a bot", [R()]
+                    ) == R("origin", warp)
+        assert step(tube, "not available in your country", [R()]
+                    ) == R("origin", abroad)
+        assert step("https://r.cdn-redge.media/x", "Socks5Error", [R()]
+                    ) == R("origin", links.DIRECT)
+        assert step(site, "Unsupported URL", [R()]) is None
+        # הסיסמה שבכתובת הפרוקסי אינה מגיעה ללוג או למשתמש
+        assert "secret" not in links._named(abroad)
+        config.FETCH_PROXY = abroad
+        assert "secret" not in fetch._explain("HTTP Error 403: Forbidden", site)
+        config.FETCH_PROXY = warp
+        fetch._ytdlp_once, fetch.PROXY_PAUSE = once, 0
+        got = asyncio.run(fetch._ytdlp(site, Path("/nowhere")))
+        assert got.name == "source.mp4" and tried == [
+            ("origin", ""), ("bare", ""), ("kan", ""), ("origin", warp)], tried
+        # דרך שכבר הוכחה: ישר אליה
+        tried.clear()
+        links.remember(site, R("bare", warp))
+        asyncio.run(fetch._ytdlp(site, Path("/nowhere")))
+        assert tried == [("bare", warp)], tried
+        # הפרוקסי הוחלף ב-.env: הדרך הישנה נשכחת
+        config.FETCH_PROXY = "socks5://127.0.0.1:9"
+        assert links.known(site) is None
+    finally:
+        (config.FETCH_PROXY, config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO,
+         fetch._ytdlp_once, fetch.PROXY_PAUSE) = was[:5]
+        links._known.clear()
+        links._known.update(was[5])
+
+
+@check("[EARLY_UPLOAD] סרט שעולה בזמן הצריבה: זהה בית-בית, גם עם ניתוקים, ותקלה חוזרת למסלול הרגיל")
+def _():
+    import json
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    from zovexsub import accounts, botapi, earlyup, fastio
+    store, totals, drop, dead_line = {}, {}, [0], [False]
+    calls = [0]
+
+    class Sender:
+        dead = False
+
+        async def disconnect(self):
+            pass
+
+    class Client:
+        session = SimpleNamespace(dc_id=4)
+
+        async def _call(self, sender, req):
+            calls[0] += 1
+            await asyncio.sleep(0)
+            if dead_line[0] or sender.dead or (drop[0] and calls[0] % drop[0] == 0):
+                sender.dead = True
+                raise ConnectionError("נותק")
+            store[req.file_part] = req.bytes
+            totals[req.file_part] = req.file_total_parts
+            return True
+
+    client = Client()
+
+    async def senders(c, dc, count, **k):
+        return [Sender() for _ in range(count)]
+
+    async def order(user, which, size):
+        return [(client, "Premium")]
+
+    async def may(c):
+        return True
+    root = Path(tempfile.mkdtemp())
+    was = (fastio._open_senders, botapi.uploader, accounts.upload_order,
+           accounts.can_post, config.STORAGE_CHAT, config.burn_chunks,
+           config.BURN_PARALLEL_MIN_MINUTES, config.BURN_CODEC,
+           config.BURN_PRESET, config.EARLY_UPLOAD, config.TG_REVIVALS)
+    fastio._open_senders = senders
+    botapi.uploader = lambda size, premium: (client, "Premium")
+    accounts.upload_order, accounts.can_post = order, may
+    config.STORAGE_CHAT, config.EARLY_UPLOAD, config.TG_REVIVALS = "1", 1, 3
+    PART = earlyup.PART
+
+    async def grows(break_line=False):
+        """קובץ שגדל, ובסוף ההתחלה שלו נכתבת מחדש — כמו mp4."""
+        store.clear()
+        totals.clear()
+        path = root / "film.mp4"
+        path.write_bytes(b"")
+        body = [os.urandom(PART // 2) for _ in range(61)]
+        with earlyup.session() as early:
+            with path.open("r+b") as fh:
+                for index, block in enumerate(body):
+                    fh.write(block)
+                    fh.flush()
+                    if index == 10:
+                        early.open(path, PART, 30 * PART)
+                        dead_line[0] = break_line
+                    await asyncio.sleep(0.01)
+                fh.seek(100)
+                fh.write(b"moov" * 1000)
+            early.seal(path)
+        fresh = path.rename(root / "שם חדש.mp4")     # NAMING ו-UNSENT מזיזים
+        assert earlyup.client_for(fresh) == (client, "Premium") or break_line
+        got = await earlyup.claim(client, fresh)
+        return got, fresh
+
+    try:
+        poll, earlyup.POLL = earlyup.POLL, 0.01
+        for drop[0] in (0, 7):
+            got, film = asyncio.run(grows())
+            data = film.read_bytes()
+            assert got is not None and got.parts == 31, got
+            assert b"".join(store[i] for i in range(31)) == data
+            # באמצע הגודל לא ידוע, והחלק האחרון עולה עם המספר הסופי
+            assert totals[30] == 31 and -1 in totals.values(), totals
+            assert earlyup.client_for(film) is None
+        drop[0] = 0
+        # טלגרם לא עונה: None, ו-_relay_with מעלה מהתחלה
+        config.TG_REVIVALS = 0
+        got, film = asyncio.run(grows(break_line=True))
+        assert got is None
+        config.TG_REVIVALS = 3
+        dead_line[0] = False
+        # חשבון אחר מבקש את הקובץ: לא נותנים לו חלקים שאינם שלו
+        config.EARLY_UPLOAD = 0
+        with earlyup.session() as off:
+            assert off is None and earlyup.current() is None
+        config.EARLY_UPLOAD = 1
+
+        # וצריבה אמיתית: אותו סרט, אותם פריימים, כמו בהרכבה הרגילה
+        source, subs = root / "in.mkv", root / "a.srt"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+             "testsrc2=s=320x180:r=24000/1001:d=12,noise=alls=80:allf=t",
+             "-f", "lavfi", "-i", "sine=d=12", "-c:v", "libx264", "-preset",
+             "ultrafast", "-b:v", "14M", "-c:a", "aac", str(source)], check=True)
+        subs.write_text("1\n00:00:01,000 --> 00:00:03,000\nשלום\n",
+                        encoding="utf-8")
+        config.burn_chunks = lambda seconds: 4
+        config.BURN_PARALLEL_MIN_MINUTES = 0
+        config.BURN_CODEC, config.BURN_PRESET = "libx264", "ultrafast"
+        store.clear()
+
+        async def both():
+            live, plain = root / "live.mp4", root / "plain.mp4"
+            with earlyup.session() as early:
+                await media.burn(source, subs, live)
+            assert early.key, early.failed           # הורכב תוך כדי
+            if early.task is not None:
+                got = await earlyup.claim(client, live)
+                assert b"".join(store[i] for i in range(got.parts)
+                                ) == live.read_bytes()
+            await media.burn(source, subs, plain)
+            return live, plain
+        live, plain = asyncio.run(both())
+
+        def frames(path):
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v",
+                 "-show_entries", "packet=pts_time", "-of", "json", str(path)],
+                capture_output=True, text=True, check=True).stdout
+            return sorted(float(p["pts_time"]) for p in json.loads(out)["packets"])
+        one, two = frames(live), frames(plain)
+        assert len(one) == len(two) > 280, (len(one), len(two))
+        assert max(abs(a - b) for a, b in zip(one, two)) < 0.02
+        head = live.read_bytes()[:4096]
+        assert b"moov" in head                       # מתנגן בלי להוריד הכול
+        assert not list(root.glob("*.live.mp4"))
+    finally:
+        earlyup.POLL = poll
+        (fastio._open_senders, botapi.uploader, accounts.upload_order,
+         accounts.can_post, config.STORAGE_CHAT, config.burn_chunks,
+         config.BURN_PARALLEL_MIN_MINUTES, config.BURN_CODEC,
+         config.BURN_PRESET, config.EARLY_UPLOAD, config.TG_REVIVALS) = was
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@check("[EARLY_UPLOAD] המסירה: משתמשת במה שעלה, ואם טלגרם דחתה אותו מעלה מחדש")
+def _():
+    from types import SimpleNamespace
+    from zovexsub import accounts, botapi, botjob, earlyup, localbot
+    log_, refuse = [], [False]
+
+    class User:
+        async def get_me(self):
+            return SimpleNamespace(id=1)
+
+        async def send_file(self, where, handle, **k):
+            log_.append(handle)
+            if refuse[0] and handle == "early":
+                raise RuntimeError("FILE_PART_3_MISSING")
+            return SimpleNamespace(id=5, file=SimpleNamespace(
+                size=3 if handle != "short" else 1))
+    user = User()
+
+    async def claim(client, path, on_progress=None):
+        return early[0]
+
+    async def upload(client, path, on_progress=None):
+        return "full"
+
+    async def same(*a, **k):
+        return "where"
+
+    async def yes(*a):
+        return True
+
+    async def forward(*a):
+        return {}
+    screen = SimpleNamespace(show=lambda *a, **k: asyncio.sleep(0))
+    film = Path(tempfile.mkdtemp()) / "a.mp4"
+    film.write_bytes(b"abc")
+    was = (earlyup.claim, botjob.fastio.upload, botapi.storage,
+           accounts.can_post, localbot.forward, config.STORAGE_CHAT)
+    earlyup.claim, botjob.fastio.upload = claim, upload
+    botapi.storage, accounts.can_post = same, yes
+    localbot.forward, config.STORAGE_CHAT = forward, "1"
+    early = ["early"]
+    try:
+        def go():
+            log_.clear()
+            assert asyncio.run(botjob._relay_with(
+                user, "Premium", 1, film, {}, {}, None, screen, None, "x"))
+            return list(log_)
+        assert go() == ["early"]
+        refuse[0] = True
+        assert go() == ["early", "full"]
+        early[0] = "short"                           # הגיע חלקי: לא נמסר כך
+        assert go() == ["short", "full"]
+        early[0] = None
+        assert go() == ["full"]
+    finally:
+        (earlyup.claim, botjob.fastio.upload, botapi.storage,
+         accounts.can_post, localbot.forward, config.STORAGE_CHAT) = was
+        shutil.rmtree(film.parent, ignore_errors=True)
 
 
 def main() -> int:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import asyncio
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -456,12 +457,22 @@ async def greet_link(chat_id, url: str) -> None:
         await _after_quality(
             choice, message_id,
             f"🎞️ <b>איכות: {picked}p</b> — היחידה שיש בקישור" if tall
-            else "🎞️ <b>איכות: הטובה ביותר</b>\n"
-                 "<i>הקישור לא מסר רשימת איכויות.</i>")
+            else "🎞️ <b>איכות: הטובה ביותר</b>\n" + _why_no_list(url))
         return
 
     await localbot.edit(chat_id, message_id, QUALITY,
                         buttons=localbot.keyboard(quality_keys(tall)))
+
+
+def _why_no_list(url: str) -> str:
+    """למה אין רשימת איכויות. נכשל ואין-מה-לבחור הם שני דברים שונים."""
+    why = fetch.why_no_info(url)
+    if not why:
+        return "<i>הקישור הזה הוא של איכות אחת.</i>"
+    # הסיבה הראשונה בלבד: ההסבר המלא נשלח אם גם ההורדה נכשלת
+    first = re.sub(r"<[^>]+>", "", why).strip().splitlines()[0][:200]
+    return ("⚠️ <i>לא הצלחתי לקרוא את רשימת האיכויות: "
+            f"{localbot.escape(first)}</i>")
 
 
 async def _begin_raw(choice, message_id: int,
