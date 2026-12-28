@@ -170,6 +170,17 @@ async def _resume_download(client, message, dst: Path, size: int, have: int,
         watch.cancel()
 
 
+def write_all(handle: int, block: bytes, offset: int) -> None:
+    """כותב את כל הבלוק. ‏pwrite רשאי לכתוב רק חלק ולהחזיר כמה, בלי שגיאה
+    (דיסק שמתמלא), והחלק סומן כאילו ירד — חור בסרט שאיש לא ידע עליו."""
+    view = memoryview(block)
+    while view:
+        count = os.pwrite(handle, view, offset)
+        if count <= 0:
+            raise OSError("הכתיבה לדיסק נעצרה")
+        view, offset = view[count:], offset + count
+
+
 def _flush_cache(handle: int, start: int, length: int) -> None:
     """דוחף לדיסק טווח אחד ומשחרר את המטמון שלו בלבד.
 
@@ -762,7 +773,7 @@ async def _parallel_download(client, message, dst: Path, size: int,
         """
         nonlocal since_sync, sync_from
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, os.pwrite, handle, block, offset)
+        await loop.run_in_executor(None, write_all, handle, block, offset)
         if not config.TG_SYNC_EVERY:
             return
         async with write_lock:

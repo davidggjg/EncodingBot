@@ -182,7 +182,8 @@ async def _download(sources, dst: Path, size: int, on_progress) -> dict[str, int
             return
         # הכתיבה נרשמת, ובסיום מחכים לה: סגירת הקובץ בזמן שחוט עוד
         # כותב אליו הייתה עלולה לכתוב לקובץ אחר שקיבל את אותו מספר
-        job = loop.run_in_executor(None, os.pwrite, handle, block, index * part)
+        job = loop.run_in_executor(
+            None, fastio.write_all, handle, block, index * part)
         writes.add(job)
         job.add_done_callback(writes.discard)
         await asyncio.shield(job)

@@ -383,8 +383,13 @@ async def cut_audio(audio: Path, start: float, end: float, dst: Path) -> Path:
 
 
 async def _run_progress(cmd: list[str], total: float, on_progress, *,
-                        timeout: float | None = None) -> None:
-    """מריץ ffmpeg וקורא את ההתקדמות שלו תוך כדי ריצה."""
+                        timeout: float | None = None) -> dict[str, int]:
+    """מריץ ffmpeg וקורא את ההתקדמות שלו תוך כדי ריצה.
+
+    מחזיר את המונים של ffmpeg עצמו: כמה פריימים יצאו, כמה מהם שוכפלו
+    וכמה נזרקו. פריים משוכפל הוא תמונה קפואה, ורק כאן רואים אותו
+    """
+    counts = {"frame": 0, "dup_frames": 0, "drop_frames": 0}
     full = _nice_prefix() + cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:]
     proc = await asyncio.create_subprocess_exec(
         *full, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -409,6 +414,10 @@ async def _run_progress(cmd: list[str], total: float, on_progress, *,
             line = raw.decode("utf-8", "replace").strip()
             if line.startswith("speed="):
                 speed = line.split("=", 1)[1].strip()
+            elif line.partition("=")[0] in counts:
+                name, _, value = line.partition("=")
+                if value.strip().isdigit():
+                    counts[name] = int(value)
             elif line.startswith("out_time_us=") and total > 0:
                 try:
                     done = int(line.split("=", 1)[1]) / 1_000_000
@@ -434,6 +443,7 @@ async def _run_progress(cmd: list[str], total: float, on_progress, *,
 
     if proc.returncode != 0:
         raise FFmpegError("\n".join(tail[-12:]) or f"ffmpeg נכשל (exit {proc.returncode})")
+    return counts
 
 
 @dataclass
@@ -1243,6 +1253,8 @@ async def burn(video: Path, srt: Path, dst: Path, on_progress=None,
                                             segments, on_progress, style,
                                             profile, reuse=attempt > 1,
                                             track=track)
+            except FrozenPicture:
+                raise
             except Exception as failure:  # noqa: BLE001
                 exc = failure
                 if attempt == 1:
@@ -1423,6 +1435,108 @@ async def _probe_size(video: Path, settings: dict, duration: float) -> float:
     return (video_bytes + audio_bytes) / 1024 ** 2
 
 
+class FrozenPicture(FFmpegError):
+    """[FROZEN] רוב התמונה קפואה. ניסיון נוסף על אותו מקור ייצא אותו דבר."""
+
+
+def _zero_share(video: Path, points: int = 400) -> float:
+    """איזה חלק מהקובץ הוא אפסים, כלומר מקום שהוקצה ומעולם לא נכתב."""
+    block = 65536
+    size = video.stat().st_size
+    if size < block * 4:
+        return 0.0
+    empty = 0
+    with video.open("rb") as fh:
+        for index in range(points):
+            fh.seek(int((size - block) * index / (points - 1)))
+            empty += not any(fh.read(block))
+    return empty / points
+
+
+class Frozen:
+    """[FROZEN] סופר כמה מהפלט הוא תמונה משוכפלת, ועוצר כשזה הרבה.
+
+    נמדד אצל המשתמש: סרט של שעתיים וחצי יצא תקוע על תמונה אחת ונשלח.
+    כשפריימים חסרים במקור, ffmpeg משכפל את האחרון כדי לשמור על קצב
+    אחיד — ולכן האורך, הקצב ומספר הפריימים יוצאים מושלמים, ו-_verify
+    עובר. הסימן היחיד הוא dup_frames
+    """
+
+    def __init__(self, video: Path, duration: float, fps: float):
+        self.video, self.fps = video, fps
+        self.total = duration
+        self.limit = max(10.0, duration * config.BURN_FROZEN_MAX / 100)
+        self.seconds = 0.0
+        self.places: list[tuple[float, float]] = []
+
+    async def add(self, begin: float, length: float,
+                  counts: dict | None) -> None:
+        if self.fps <= 0 or not counts or config.BURN_FROZEN_MAX <= 0:
+            return
+        # תמונות שלא יצאו בכלל נספרות יחד עם אלה ששוכפלו
+        short = max(0.0, length - counts["frame"] / self.fps)
+        extra = counts["dup_frames"] / self.fps + short
+        # חצי שנייה לקטע היא עיגול רגיל, לא תקלה
+        if extra <= 0.5:
+            return
+        # שכפול לבדו אינו תקלה: מקור עם פחות תמונות בשנייה משוכפל תמיד,
+        # באופן אחיד. קפוא הוא רווח שאין בו תמונות, או תמונות שלא פוענחו
+        times = await _picture_times(self.video, begin, length)
+        if times is not None:
+            edges = [begin, *times, begin + length]
+            gaps = sum(b - a for a, b in zip(edges, edges[1:]) if b - a > 1.0)
+            decoded = (counts["frame"] - counts["dup_frames"]
+                       + counts["drop_frames"])
+            lost = max(0, len(times) - decoded) / max(1, len(times))
+            extra = min(extra, gaps + lost * (length - gaps))
+            if extra <= 0.5:
+                return
+        self.seconds += extra
+        self.places.append((begin, extra))
+        log.warning("[FROZEN] מ-%s: %.0f שניות של תמונה קפואה "
+                    "(שוכפלו %d, נזרקו %d, מתוך %d)", _clock(begin), extra,
+                    counts["dup_frames"], counts["drop_frames"], counts["frame"])
+        if self.seconds <= self.limit:
+            return
+        try:
+            empty = await asyncio.to_thread(_zero_share, self.video)
+        except OSError:
+            empty = 0.0
+        first = _clock(min(at for at, _ in self.places))
+        why = (f"חלק מקובץ המקור ריק ({empty * 100:.0f}%), כלומר הוא ירד חסר. "
+               "כדאי לשלוח אותו שוב" if empty > 0.005 else
+               "חלק מהתמונות בקובץ המקור חסרות או פגומות. כדאי לשלוח אותו "
+               "שוב, ואם זה חוזר, לנסות עותק אחר")
+        log.error("[FROZEN] נעצר: %.0f שניות קפואות עד עכשיו, %.1f%% מהקובץ "
+                  "אפסים", self.seconds, empty * 100)
+        raise FrozenPicture(
+            f"עצרתי את הצריבה: התמונה קפואה סביב {first}. {why}.")
+
+
+def _clock(seconds: float) -> str:
+    whole = int(seconds)
+    return f"{whole // 3600:02d}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
+
+
+async def _picture_times(video: Path, begin: float,
+                         length: float) -> list[float] | None:
+    """מתי מוצגת כל תמונה שיש במקור בקטע הזה, בלי לפענח. None כשלא ידוע."""
+    try:
+        head = await _run(["ffprobe", "-v", "error", "-show_entries",
+                           "format=start_time", "-of", "default=nw=1:nk=1",
+                           str(video)], timeout=60)
+        start = float(head.strip() or 0)
+        out = await _run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-read_intervals",
+                          f"{begin + start:.3f}%{begin + start + length + 1:.3f}",
+                          "-show_entries", "packet=pts_time", "-of",
+                          "default=nw=1:nk=1", str(video)], timeout=300)
+        times = sorted(float(x) - start for x in out.split())
+    except (FFmpegError, OSError, ValueError):
+        return None
+    return [t for t in times if begin <= t < begin + length]
+
+
 async def _burn_single(video: Path, srt: Path, dst: Path, duration: float,
                        on_progress=None, style: Style | None = None,
                        profile: str = "", track: int = 0) -> Path:
@@ -1438,13 +1552,16 @@ async def _burn_single(video: Path, srt: Path, dst: Path, duration: float,
                              LIGHT_CAP.get() * config.BURN_SEGMENT_THREADS))
 
     cmd = [
-        "ffmpeg", "-nostdin", "-y", "-threads", str(threads),
+        "ffmpeg", "-nostdin", "-y", "-max_error_rate", "1",
+        "-threads", str(threads),
         # פענוח בחומרה כשיש. הפריימים חוזרים לזיכרון המערכת מאליהם, ולכן
         # מסנן הכתוביות ממשיך לעבוד כרגיל, וכשאין חומרה ffmpeg נופל חזרה
         # לתוכנה בלי להיכשל
         "-hwaccel", "auto",
         "-i", str(video), "-vf", _video_filters(marked, credit, style),
     ] + _encoder_args(settings, threads, duration, video)
+    fps = await video_fps(video)
+    frozen = Frozen(video, duration, fps)
     cmd += await _audio_args(video, track)
     cmd += ["-movflags", "+faststart", str(dst)]
 
@@ -1453,10 +1570,12 @@ async def _burn_single(video: Path, srt: Path, dst: Path, duration: float,
     # גם תהליך יחיד נרשם כעבודה, כדי שלא יתחרה בצריבה שרצה לידו
     pool = core_pool()
     async with pool.job() as token, pool.slot(token):
-        if on_progress:
-            await _run_progress(cmd, duration, on_progress, timeout=limit)
-        else:
-            await _run(cmd, timeout=limit)
+        async def quiet(fraction: float, speed: str) -> None:
+            return None
+
+        counts = await _run_progress(cmd, duration, on_progress or quiet,
+                                     timeout=limit)
+    await frozen.add(0.0, duration, counts)
 
     await _check_codec(dst, config.BURN_CODEC or settings["codec"])
     log.info("הצריבה הסתיימה: %.0fMB", dst.stat().st_size / 1024 ** 2)
@@ -1501,6 +1620,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         log.warning("קצב הפריימים של המקור לא נקרא — ההרכבה עלולה להישבר")
     else:
         log.info("קצב פריימים אחיד לכל הקטעים: %.3f", fps)
+    frozen = Frozen(video, duration, fps)
 
     threads = config.BURN_SEGMENT_THREADS
     # חיתוך על גבולות פריימים מלאים, ולא על זמן עגול. ב-23.976 פריימים
@@ -1653,7 +1773,9 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
                 log.warning("מחיקת הקטע הפגום נכשלה: %s", exc)
 
         cmd = [
-            "ffmpeg", "-nostdin", "-y",
+            # בלי התקרה של ffmpeg על תמונות פגומות (שני שלישים): קטע אחד
+            # פגום הפיל את כל הצריבה המקבילית. ‏Frozen מחליט על הסרט כולו
+            "ffmpeg", "-nostdin", "-y", "-max_error_rate", "1",
             "-ss", f"{begin:.3f}", "-t", f"{length + 2 * step:.3f}",
             "-threads", str(threads), "-hwaccel", "auto", "-i", str(video),
             "-vf", filters,
@@ -1673,7 +1795,10 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         # התקרה המדויקת. ‎-t שלמעלה נשאר כגבול פענוח בלבד
         if piece_frames > 0:
             cmd += ["-frames:v", str(piece_frames)]
-        cmd += ["-an", str(piece)]
+        # השם הסופי ניתן רק לקטע שהצליח. קטע שנכשל נשאר באורך מלא וקפוא,
+        # והניסיון השני דילג עליו כאילו הוא גמור והכניס אותו לסרט
+        draft = work / f"draft{index:02d}.mp4"
+        cmd += ["-an", str(draft)]
 
         async def progress(fraction: float, speed: str) -> None:
             async with lock:
@@ -1702,7 +1827,9 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         # ממתין למקום פנוי במכונה. זה מה שמחלק את הליבות בין צריבות
         # מקבילות: קטע שמחכה לא צורך כלום
         async with pool.slot(token):
-            await _run_progress(cmd, length, progress, timeout=limit)
+            counts = await _run_progress(cmd, length, progress, timeout=limit)
+        await frozen.add(begin, length, counts)
+        draft.replace(piece)
         # כאן היה אימות אורך שהוספתי, והוא הוסר.
         #
         # הוא מדד קטעים מיד אחרי הצריבה וזרק שגיאה כשהאורך לא תאם.
@@ -1718,7 +1845,15 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         return piece
 
     async with pool.job() as token:
-        pieces = await asyncio.gather(*(one(i) for i in range(segments)))
+        # קטע שנופל מבטל את האחרים. ‏gather לבדו משאיר אותם רצים, והם
+        # תפסו ליבות וכתבו לאותם קבצים בזמן שהניסיון הבא כבר עבד עליהם
+        jobs = [asyncio.create_task(one(i)) for i in range(segments)]
+        try:
+            pieces = await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
     # מכאן והלאה כשלון משאיר את הקטעים על הדיסק בכוונה: הם תקינים,
     # והניסיון הבא מדלג עליהם במקום לצרוב את כל הסרט מחדש
 

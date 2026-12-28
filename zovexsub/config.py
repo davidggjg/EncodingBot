@@ -496,6 +496,9 @@ def burn_chunks(duration: float) -> int:
                       -(-int(duration) // max(1, BURN_CHUNK_SECONDS))))
 # וידאו קצר לא מרוויח מהפיצול, ורק מסבך
 BURN_PARALLEL_MIN_MINUTES = _int("BURN_PARALLEL_MIN_MINUTES", 3)
+# [FROZEN] כמה אחוזים מהסרט מותר שיהיו תמונה קפואה (פריימים שחסרים
+# במקור ושוכפלו) לפני שהצריבה נעצרת. 0 מבטל את הבדיקה
+BURN_FROZEN_MAX = float(os.getenv("BURN_FROZEN_MAX") or 3)
 # כמה צריבות מותר להריץ בו-זמנית. מעבר לזה נכנסים לתור
 BURN_JOBS = _int("BURN_JOBS", 2)
 # בוט: כמה צריבות רצות בבת אחת (השאר מחכות בתור לפי הסדר), וכמה עבודות

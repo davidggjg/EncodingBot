@@ -8974,6 +8974,110 @@ def _():
         links._known.update(was[5])
 
 
+@check("[FROZEN] סרט שחסרות בו תמונות נעצר מיד עם הסיבה, וסרט תקין ומקור בקצב משתנה עוברים")
+def _():
+    import asyncio, os, re, subprocess, tempfile
+    from pathlib import Path
+    from zovexsub import config, fastio, media
+    work = Path(tempfile.mkdtemp())
+    sh = lambda *a: subprocess.run(["ffmpeg", "-v", "error", "-y", *a], check=True)
+    good, vfr, bad = work / "good.mp4", work / "vfr.mkv", work / "bad.mp4"
+    x264 = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-g", "25"]
+    noise = "testsrc2=size=320x180:rate=25:duration=40,noise=alls=20:allf=t"
+    sh("-f", "lavfi", "-i", noise, "-f", "lavfi", "-i",
+       "sine=duration=40", *x264, "-c:a", "aac", str(good))
+    # חצי מהתמונות נזרקו בלי לכווץ את הזמן: כך נראה צילום מסך תקין
+    sh("-i", str(good), "-vf", "select='not(mod(n,2))'", "-vsync", "vfr",
+       *x264, "-c:a", "copy", str(vfr))
+    # 40% מהקובץ מעולם לא נכתב, כמו הורדה חסרה
+    data = bytearray(good.read_bytes())
+    begin, count = len(data) // 4, int(len(data) * 0.4)
+    data[begin:begin + count] = bytes(count)
+    bad.write_bytes(data)
+    srt = work / "s.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nשלום\n", encoding="utf-8")
+    keep = (config.BURN_PARALLEL_MIN_MINUTES, config.burn_chunks,
+            config.BURN_CODEC, config.BURN_PRESET)
+    runs = []
+    real = media._burn_single
+
+    async def single(*a, **k):
+        runs.append("single")
+        return await real(*a, **k)
+
+    async def refused(chunks):
+        config.burn_chunks = lambda _: chunks
+        out = work / f"bad{chunks}" / "o.mp4"
+        out.parent.mkdir()
+        try:
+            await media.burn(bad, srt, out)
+        except media.FrozenPicture as exc:
+            return str(exc)
+        return ""
+
+    async def go():
+        for name, src in (("g", good), ("v", vfr)):
+            config.burn_chunks = lambda _: 4
+            out = work / name / "o.mp4"
+            out.parent.mkdir()
+            await media.burn(src, srt, out)
+            assert out.stat().st_size, name
+        assert not runs, "סרט תקין נפל למסלול היחיד"
+        said = await refused(4)
+        assert "קפואה" in said and "ירד חסר" in said, said
+        assert not runs, "על מקור פגום אין טעם לצרוב שוב מהתחלה"
+        said = await refused(1)
+        assert "קפואה" in said, said
+        # קטע שנכשל אינו נשאר כאילו הוא גמור. הניסיון השני דילג עליו
+        fails = []
+        run = media._run_progress
+
+        async def broken(cmd, *a, **k):
+            counts = await run(cmd, *a, **k)
+            if "-an" in cmd and not fails:
+                fails.append(Path(cmd[-1]))
+                raise media.FFmpegError("Conversion failed!")
+            return counts
+
+        config.burn_chunks = lambda _: 4
+        media._run_progress = broken
+        made = []
+        try:
+            out = work / "again" / "o.mp4"
+            out.parent.mkdir()
+            log = media.log.info
+            media.log.info = lambda t, *a: (made.append(t % a if a else t),
+                                            log(t, *a))[1]
+            await media.burn(good, srt, out)
+        finally:
+            media._run_progress = run
+            media.log.info = log
+        index = int(re.search(r"(\d+)\.mp4$", fails[0].name).group(1)) + 1
+        assert not any(f"קטע {index}/4 כבר קיים" in x for x in made), made
+        assert any(f"קטע {index}/4 הסתיים" in x for x in made), made
+
+    config.BURN_PARALLEL_MIN_MINUTES = 0
+    config.BURN_CODEC, config.BURN_PRESET = "libx264", "ultrafast"
+    media._burn_single = single
+    try:
+        asyncio.run(go())
+    finally:
+        media._burn_single = real
+        (config.BURN_PARALLEL_MIN_MINUTES, config.burn_chunks,
+         config.BURN_CODEC, config.BURN_PRESET) = keep
+    # כתיבה חלקית לדיסק מושלמת, ולא מסומנת כאילו הכול נכתב
+    whole = os.pwrite
+    handle = os.open(work / "w", os.O_CREAT | os.O_RDWR)
+    try:
+        os.pwrite = lambda h, b, at: whole(h, bytes(b)[:7], at)
+        fastio.write_all(handle, bytes(range(100)), 5)
+    finally:
+        os.pwrite = whole
+    assert os.pread(handle, 100, 5) == bytes(range(100))
+    os.close(handle)
+
+
 def main() -> int:
     failed = 0
     for name, fn in CHECKS:
