@@ -36,11 +36,23 @@ except ModuleNotFoundError as missing:                                 # noqa: E
 
 # הבדיקות לעולם לא נוגעות במודל המקומי האמיתי. בשרת .env מגדיר אותו,
 # ואז בדיקת סבבי ההצלה הפעילה את השירות ותרגמה בו באמת
-config.LOCAL_LLM_URL = ""
-config.LOCAL_LLM_SERVICE = ""
-config.UNSENT_DIR = tempfile.mkdtemp(prefix="zovex-unsent-")
-config.OPENROUTER_API_KEYS = []
-config.GROQ_TRANSLATE_MODEL = ""
+_UNSENT = tempfile.mkdtemp(prefix="zovex-unsent-")
+
+
+def _isolate() -> None:
+    """מנתק את הבדיקות מה-.env של השרת. נקרא לפני כל בדיקה, ולא פעם אחת:
+    בדיקה שטוענת את config מחדש החזירה את הכול, ובדיקות תקינות שאחריה
+    נכשלו רק בשרת. מי שבודק הגדרה קובע אותה בעצמו"""
+    config.LOCAL_LLM_URL = ""
+    config.LOCAL_LLM_SERVICE = ""
+    config.UNSENT_DIR = _UNSENT
+    config.OPENROUTER_API_KEYS = []
+    config.GROQ_TRANSLATE_MODEL = ""
+    config.FETCH_PROXY, config.FETCH_PROXY_GEO = "", ""
+    config.FETCH_PROXY_HOSTS = []
+
+
+_isolate()
 
 CHECKS: list = []
 
@@ -9136,12 +9148,9 @@ def _():
 
 def main() -> int:
     failed = 0
-    # ה-.env של השרת נטען גם כאן. הפרוקסי שלו שינה את הדרכים, ובדיקות
-    # תקינות נכשלו רק שם. מי שבודק פרוקסי קובע אותו בעצמו
-    config.FETCH_PROXY, config.FETCH_PROXY_GEO = "", ""
-    config.FETCH_PROXY_HOSTS = []
     for name, fn in CHECKS:
         started = time.monotonic()
+        _isolate()
         try:
             fn()
         except Exception as exc:  # noqa: BLE001
