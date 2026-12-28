@@ -10,13 +10,15 @@ set -uo pipefail
 BOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY=${ZOVEX_PY:-/opt/zovexsub/venv/bin/python}
 SERVICE=${ZOVEX_SERVICE:-zovexsub}
-IMAGE=yarmak/opera-proxy
+VERSION=v1.15.0
+IMAGE=zovex-opera-proxy:$VERSION
 ZONES=(EU AS AM)
 PAGE=${1:-https://www.nowtv.com.tr/Sahtekarlar/bolum/1}
 
 WORK="$(sed -n 's/^WORK_DIR=//p' "$BOT/.env" 2>/dev/null | head -1)"
 ACTIVE="${WORK:-/tmp/zovexsub}/active.json"
-if [[ -s "$ACTIVE" ]] && grep -q '[0-9]' "$ACTIVE"; then
+busy() { [[ -s "$ACTIVE" ]] && grep -q '[0-9]' "$ACTIVE"; }
+if busy; then
   echo "⏳ עבודה רצה בבוט. לעצור אותה או לחכות שתסתיים, ואז להריץ שוב."; exit 1
 fi
 command -v docker >/dev/null || { echo "❌ אין docker בשרת"; exit 1; }
@@ -28,7 +30,26 @@ if [[ "$PAGE" == --off ]]; then
   systemctl restart "$SERVICE"; echo "✅ היציאות הנוספות הוסרו"; exit 0
 fi
 
-docker pull -q "$IMAGE" || { echo "❌ ההורדה של $IMAGE נכשלה"; exit 1; }
+# אין תמונה מוכנה ב-Docker Hub, ולכן בונים מהמקור. הגרסה קבועה, ו-go מאמת
+# את הקוד מול sum.golang.org. נבנה פעם אחת, והתוצאה כ-10MB
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "בונה את opera-proxy $VERSION מהמקור (פעם אחת, כמה דקות)"
+  BUILD="$(mktemp -d)"
+  cat > "$BUILD/Dockerfile" <<EOF
+FROM golang:1.24-alpine AS build
+RUN CGO_ENABLED=0 GOBIN=/out go install -ldflags "-s -w" github.com/Snawoot/opera-proxy@$VERSION
+FROM scratch
+COPY --from=build /out/opera-proxy /opera-proxy
+USER 9999:9999
+EXPOSE 18080/tcp
+ENTRYPOINT ["/opera-proxy", "-bind-address", "0.0.0.0:18080"]
+EOF
+  docker build -q -t "$IMAGE" "$BUILD" >/dev/null 2>"$BUILD/err"; built=$?
+  if (( built )); then
+    echo "❌ הבנייה נכשלה:"; tail -8 "$BUILD/err"; rm -rf "$BUILD"; exit 1
+  fi
+  rm -rf "$BUILD"
+fi
 port=18081; list=""
 for z in "${ZONES[@]}"; do
   drop "$z"
@@ -58,4 +79,8 @@ for z in "${ZONES[@]}"; do
   port=$((port+1))
 done
 (( code == 0 )) || sed -i '/^FETCH_PROXY_EXTRA=/d' "$BOT/.env"
-systemctl restart "$SERVICE" && echo "✅ נשמרו $kept יציאות חדשות, והבוט הופעל מחדש"
+if busy; then
+  echo "✅ נשמרו $kept יציאות. עבודה התחילה בינתיים, ולכן כשתסתיים: systemctl restart $SERVICE"
+else
+  systemctl restart "$SERVICE" && echo "✅ נשמרו $kept יציאות חדשות, והבוט הופעל מחדש"
+fi
