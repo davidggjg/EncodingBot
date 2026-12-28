@@ -711,6 +711,7 @@ async def _renewing(page: str, url: str, work: Path, on_progress=None,
     כאן נשארים הקבצים החלקיים, מבקשים כתובת חדשה, ו-yt-dlp ממשיך משם
     """
     most, idle = 0, 0
+    lanes = max(1, config.FETCH_PAGE_CONNECTIONS)
     while True:
         try:
             if not url:
@@ -719,7 +720,7 @@ async def _renewing(page: str, url: str, work: Path, on_progress=None,
             return await _ytdlp_once(
                 url, work, on_progress, fmt, route.mode, proxy=route.proxy,
                 cookies_ok=route.proxy != (config.FETCH_PROXY_GEO or "-"),
-                steady=True)
+                steady=lanes)
         except StalePlayer:
             raise
         except (FetchError, links.PageError) as exc:
@@ -739,6 +740,7 @@ async def _renewing(page: str, url: str, work: Path, on_progress=None,
                 except Exception:  # noqa: BLE001
                     pass
             url = ""
+            lanes = max(min(4, lanes), lanes // 2)
             await asyncio.sleep(RENEW_PAUSE * idle)
 
 
@@ -1030,10 +1032,11 @@ def _geo_blocked(text: str) -> bool:
 async def _ytdlp_once(url: str, work: Path, on_progress=None,
                       fmt: str = "", mode: str = "origin",
                       proxy: str = "", cookies_ok: bool = True,
-                      steady: bool = False) -> Path:
+                      steady: int = 0) -> Path:
     """מוריד את הווידאו הטוב ביותר שנכנס במגבלה, וממזג לקובץ אחד.
 
-    steady: תקיעה מפילה את הניסיון, ומי שקרא ממשיך משם (_renewing)"""
+    steady: כמה מקטעים במקביל בהורדה שמתחדשת. תקיעה מפילה את הניסיון,
+    ומי שקרא ממשיך משם (_renewing). 0 = הורדה רגילה"""
     if not available():
         raise FetchError("yt-dlp לא מותקן על השרת. התקנה: pip install yt-dlp")
     rest = _breaker_open()
@@ -1057,7 +1060,7 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
         "-f", _format_for(url, fmt),
         "--merge-output-format", "mp4",
         "--retries", "10", "--fragment-retries", "10",
-        "--concurrent-fragments", str(config.FETCH_CONNECTIONS),
+        "--concurrent-fragments", str(steady or config.FETCH_CONNECTIONS),
     ] + _aria2_args(url, proxy) + [
         "-o", str(target),
         # [NAMING] הקובץ תמיד נקרא source, ולכן השם האמיתי נרשם בצד
@@ -1073,8 +1076,10 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
     # איזה מוריד באמת פועל קובע אם ההתקדמות מדווחת מהמוריד או מהדיסק,
     # ובלי השורה הזאת אין דרך לדעת זאת מהלוג
     log.info("מוריד: %s · חלקים במקביל: %s · תבנית: %s",
-             "aria2c" if "--downloader" in cmd else "פנימי של yt-dlp",
-             config.FETCH_CONNECTIONS, _format_for(url, fmt))
+             # aria2c אינו יודע רשימות HLS, ו-yt-dlp מוריד אותן בעצמו
+             "aria2c" if "--downloader" in cmd and not steady
+             else "פנימי של yt-dlp",
+             steady or config.FETCH_CONNECTIONS, _format_for(url, fmt))
 
     # קבוצת תהליכים משלו: yt-dlp מפעיל ffmpeg או aria2c כתהליכי בן, וכשעוצרים
     # רק אותו הם ממשיכים לרוץ יתומים. נמדד אצל המשתמש: "העבודה נעצרה"

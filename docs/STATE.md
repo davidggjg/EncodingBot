@@ -70,6 +70,7 @@ cd /opt/zovexsub/repo/bot && /opt/zovexsub/venv/bin/python -c \
 | `TG_PIPELINE` | 3 | 1 |
 | `TG_INFLIGHT_MAX` | 48 | 16 |
 | `FETCH_CONNECTIONS` | 4 | 8 |
+| `FETCH_PAGE_CONNECTIONS` | - | 24 |
 
 אחרי התיקון: 1.91GB הגיע ל-60% בכחצי דקה (לפני כן 3–7MB/s).
 

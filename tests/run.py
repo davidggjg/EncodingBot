@@ -9642,6 +9642,7 @@ def _():
                     "-g", "25", "-c:a", "aac", "-f", "hls", "-hls_time", "1",
                     "-hls_list_size", "0", str(box / "a.m3u8")], check=True)
     parts = len(list(box.glob("*.ts")))
+    once = fetch._ytdlp_once
     served = collections.Counter()      # מקטע ← כמה פעמים נשלח
     used = collections.Counter()        # כתובת ← כמה מקטעים כבר מסרה
     given, notes, free = [0], [], threading.Event()
@@ -9678,7 +9679,8 @@ def _():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = f"http://127.0.0.1:{server.server_port}"
     names = ("FETCH_PROXY", "FETCH_PROXY_GEO", "FETCH_COOKIES", "COBALT_URL",
-             "FETCH_STALL", "FETCH_WATCH_EVERY", "FETCH_ARIA2")
+             "FETCH_STALL", "FETCH_WATCH_EVERY", "FETCH_ARIA2",
+             "FETCH_PAGE_CONNECTIONS")
     was = {n: getattr(config, n) for n in names}
     keep = (links.resolve, links._known.copy(), links._pages.copy(),
             fetch.RENEW_PAUSE, fetch.RENEW_TRIES,
@@ -9706,6 +9708,13 @@ def _():
             setattr(config, n, "")
         config.FETCH_STALL, config.FETCH_WATCH_EVERY = 3.0, 0.5
         fetch.RENEW_PAUSE = 0.05
+        config.FETCH_PAGE_CONNECTIONS = 8
+        lanes = []
+
+        async def counted(*a, **k):
+            lanes.append(k["steady"])
+            return await once(*a, **k)
+        fetch._ytdlp_once = counted
         links.resolve = resolve
         links._known.clear()
         links._pages.clear()
@@ -9716,7 +9725,9 @@ def _():
         lost = {f.name for f in box.glob("*.ts")} - set(served)
         assert not lost, (lost, parts, sorted(served.values()))
         # המשיך ולא התחיל מאפס: רק מקטעים שהיו באוויר ירדו שוב
-        assert sum(served.values()) <= parts + 2 * config.FETCH_CONNECTIONS, served
+        assert sum(served.values()) <= parts + 16, served
+        # כל קטיעה מורידה את מספר החיבורים, ולא מתחת לארבעה
+        assert lanes == [8, 4, 4], lanes
         # כל תמונה, פעם אחת ובסדר הנכון
         assert frames(got) == frames(box / "a.m3u8"), len(frames(got))
         length = asyncio.run(media.duration_seconds(got))
@@ -9735,6 +9746,7 @@ def _():
         assert given[0] == 5, given
     finally:
         free.set()
+        fetch._ytdlp_once = once
         for n, v in was.items():
             setattr(config, n, v)
         links.resolve, fetch.RENEW_PAUSE, fetch.RENEW_TRIES = (
