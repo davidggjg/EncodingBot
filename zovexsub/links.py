@@ -38,6 +38,7 @@ PROBE_WAIT = 12.0
 GRACE = 0.8
 KEEP = 6 * 3600.0
 PAGE_KEEP = 600.0
+PAGE_TRIES, PAGE_PAUSE = 3, 4.0
 MAX_TEXT = 6 * 1024 * 1024
 
 
@@ -362,10 +363,21 @@ async def resolve(url: str) -> str:
     video, _, at = _pages.get(url, ("", "", 0.0))
     if video and time.monotonic() - at < PAGE_KEEP:
         return video
-    route, page, why = await find(url, lambda t: "<html" in t[:2000].lower(),
-                                  modes=("origin",))
+    # נמדד אצל המשתמש (28/12): NOW לא ענה לשרת באף דרך, ודקות קודם כן.
+    # כישלון אחד של כמה שניות הפיל את כל העבודה
+    for turn in range(PAGE_TRIES):
+        route, page, why = await find(
+            url, lambda t: "<html" in t[:2000].lower(), modes=("origin",))
+        if page or why.startswith(("HTTP 404", "HTTP 410", "curl")):
+            break
+        if turn < PAGE_TRIES - 1:
+            log.info("הדף לא נפתח (%s), ניסיון %d", why, turn + 2)
+            await asyncio.sleep(PAGE_PAUSE)
     if not page:
         site = "NOW" if _is_now(url) else "TvDiziler"
+        if why == "אין חיבור לשרת":
+            why = ("האתר לא עונה לשרת שלנו, גם לא דרך הפרוקסי. בדפדפן שלך "
+                   "הוא כנראה כן נפתח")
         raise PageError(f"הדף של {site} לא נפתח ({why}).")
     if _is_now(url):
         # פרק שאינו קיים מופנה לדף הבית, ושם אין נגן

@@ -9602,6 +9602,23 @@ def _():
         assert links.page_of(video) == base + "bolum/1"
         assert asked == [(warp, "video_id=128911", base + "bolum/1")], asked
         assert links.title_of(base + "bolum/1") == "Sahtekarlar 1. Bölüm"
+        # הדף שותק פעמיים ואז עונה: לא מוותרים אחרי פעם אחת
+        links._pages.clear()
+        links.PAGE_PAUSE, quiet = 0, [2]
+        find = links.find
+
+        async def shy(*args, **kw):
+            if quiet[0]:
+                quiet[0] -= 1
+                return None, "", "אין חיבור לשרת"
+            return await find(*args, **kw)
+        links.find = shy
+        try:
+            assert asyncio.run(links.resolve(base + "bolum/1"))
+            quiet[0] = 9
+            assert "לא עונה" in refused(base + "bolum/1") and quiet[0] == 6
+        finally:
+            links.find, links.PAGE_PAUSE = find, 4.0
         # יציאה שהאתר חוסם: עוברים לבאה, ושוב שתי הבקשות יחד
         assert links._exits(base, links.DIRECT)[0] == links.DIRECT
         links._pages.clear()
