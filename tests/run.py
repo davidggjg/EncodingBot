@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import shutil
 import sys
 import tempfile
@@ -1562,10 +1563,7 @@ def _speaker_gender_table():
     assert sure is False, "בלי דוברים אי אפשר להיות ודאי"
 
     # הטבלה נעוצה בחלון התרגום, ואינה נשרפת שם מחדש מהפרוזה
-    window = inspect.getsource(hebrew._translate_all)
-    assert "genders: str" in window, "הטבלה אינה מועברת לתרגום"
-    assert "gender_table(notes)" not in window, "עדיין שורף מהפרוזה בכל חלון"
-
+    # שהטבלה באמת מגיעה לפרומפטים נבדק בהרצה מלאה, ב-[GENDERS_REACH_PROMPTS]
     # מעבר התיקון מדולג כשהטבלה ודאית, אלא אם נדרש במפורש
     flow = inspect.getsource(hebrew.build_hebrew)
     assert "speaker_genders" in flow, "הטבלה אינה נבנית"
@@ -4228,7 +4226,7 @@ def _addressee_not_skipped():
 
     body = inspect.getsource(hebrew)
     start = body.index("ADDRESSEE_SYSTEM, prompt")
-    chunk = body[start:start + 1400]
+    chunk = body[start:start + 1600]
     assert chunk.count("ADDRESSEE_TIMEOUT") >= 2, "אין ניסיון שני"
     assert "ניסיון שני" in chunk, chunk[:120]
     # והדילוג נשאר אפשרות אחרונה, אחרי שני כשלונות
@@ -5213,34 +5211,326 @@ def _netbench_is_safe() -> None:
     assert "config.TG_CONNECTIONS" in flow
 
 
-@check("מעבר מגדר הפנייה מטפל רק בדוברים שלא הוכרעו")
-def _addressee_pass_is_narrowed() -> None:
-    from zovexsub import stt
-    # נמדד אצל המשתמש: עשרים דקות על 656 כתוביות. הסיבה הייתה דובר
-    # משני אחד — שומר שאומר משפט — שזיהוי המגדר לא הכריע עליו,
-    # ו-sure הפך ל-False, ואז המעבר רץ על כל הסרט
-    flow = inspect.getsource(hebrew.enforce_addressee)
-    assert "_UNRESOLVED" in flow, "המעבר עדיין סורק הכל"
-    assert "narrowed" in flow
+def _film(count: int = 160):
+    """סרט מדומה: שני חלקי אודיו, ובכל חלק הדוברים A ו-B מחדש."""
+    from zovexsub.stt import Segment
+    out = []
+    for i in range(count):
+        part = 1 if i < count // 2 else 2
+        out.append(Segment(index=i, start=i * 2.0, end=i * 2.0 + 1.5,
+                           text=f"please bring me number {i}",
+                           speaker=f"{part}-{'AB'[i % 2]}"))
+    return out
 
-    table = inspect.getsource(hebrew.speaker_genders)
-    assert "unresolved.add(who)" in table, "הדוברים שלא הוכרעו אינם נרשמים"
 
-    # ההיצרות חלה רק כשיש ממה לצמצם: בלי תוויות דובר אין לפי מה,
-    # וכשאיש לא הוכרע הצמצום היה משאיר את הקובץ ריק
-    assert "narrowed and len(narrowed) < len(indexed)" in flow, flow[:200]
+def _build(segs, model, measured=None, notes="הנחיות\n@מגדר: 1-A=נקבה"):
+    """מריץ את build_hebrew כולו מול מודל מדומה, בלי רשת."""
+    from zovexsub import gemini, groqfix, spelling
+    asked = []
 
-    segs = [stt.Segment(index=i, start=i, end=i + 1, text=f"line {i}",
-                        speaker="A" if i < 90 else "B")
-            for i in range(100)]
-    hebrew._UNRESOLVED.clear()
+    async def fake(system, prompt, **kw):
+        asked.append((system, prompt, kw))
+        if system == hebrew.TRANSLATE_SYSTEM and kw.get("trace") is not None:
+            kw["trace"]["model"] = "gemini-flash-latest"
+        return model(system, prompt, kw)
+
+    async def ready():
+        return notes
+
+    async def clean_words(_lines, _known=""):
+        return {}
+
+    saved = gemini.ask_json, spelling.suspects, config.CONDENSE, config.GROQ_API_KEYS
+    gemini.ask_json, spelling.suspects = fake, clean_words
+    config.CONDENSE, config.GROQ_API_KEYS = False, []
+
+    async def go():
+        return await hebrew.build_hebrew(
+            segs, "en", measured=measured, research=asyncio.ensure_future(ready()))
+
     try:
-        hebrew._UNRESOLVED.update({"B"})
-        kept = [i for i in range(100)
-                if getattr(segs[i], "speaker", "") in hebrew._UNRESOLVED]
-        assert len(kept) == 10, len(kept)
+        lines, _ = asyncio.run(go())
     finally:
-        hebrew._UNRESOLVED.clear()
+        (gemini.ask_json, spelling.suspects, config.CONDENSE,
+         config.GROQ_API_KEYS) = saved
+    return lines, asked
+
+
+def _asked_lines(prompt: str) -> list[int]:
+    tail = prompt.split("לפי האינדקסים שלהן:")[1].split("החזר JSON")[0]
+    return [int(n) for n in re.findall(r"^\[(\d+)\]", tail, re.M)]
+
+
+@check("[GENDERS_REACH_PROMPTS] המגדר שנמדד מהקול מגיע לכל שלב, וגובר על הניחוש")
+def _measured_genders_reach_every_prompt() -> None:
+    def model(system, prompt, kw):
+        if system == hebrew.SPEAKER_SYSTEM:
+            return {"speakers": [{"id": "1-A", "gender": "נקבה"},
+                                 {"id": "1-B", "gender": "זכר"},
+                                 {"id": "2-B", "gender": "לא ידוע"}]}
+        if system == hebrew.TRANSLATE_SYSTEM:
+            return {"lines": [{"i": i, "he": f"תביא לי את מספר {i}"}
+                              for i in _asked_lines(prompt)]}
+        return {"fixes": []}
+
+    _, asked = _build(_film(), model, measured={"1-A": "זכר", "2-A": "נקבה"})
+    # הקול אמר זכר, הטקסט והחקר אמרו נקבה — הקול קובע, ואין שורה סותרת
+    for stage in (hebrew.TRANSLATE_SYSTEM, hebrew.CHECK_SYSTEM,
+                  hebrew.ADDRESSEE_SYSTEM):
+        prompts = [p for s, p, _ in asked if s == stage]
+        assert prompts, stage[:40]
+        first, last = prompts[0], prompts[-1]
+        assert "1-A=זכר" in first and "1-A=נקבה" not in first, first[:400]
+        assert "2-A=נקבה" in last, last[:400]
+        # נעוצים רק הדוברים שבקטע, ומי שלא הוכרע אינו נועץ ניחוש
+        row = next(r for r in last.splitlines() if r.startswith("מגדר הדוברים"))
+        assert "2-A" in row and "2-B" not in row, row
+
+
+@check("[ADDRESSEE_ALL_LINES] מגדר הפנייה נבדק בכל שורה, אחרון, ומשנה רק צורות")
+def _addressee_checks_every_line() -> None:
+    order = []
+
+    def model(system, prompt, kw):
+        if system == hebrew.SPEAKER_SYSTEM:
+            return {"speakers": [{"id": w, "gender": "זכר"}
+                                 for w in ("1-A", "1-B", "2-A")]}
+        if system == hebrew.TRANSLATE_SYSTEM:
+            return {"lines": [{"i": i, "he": f"תביא לי את מספר {i}"}
+                              for i in _asked_lines(prompt)]}
+        order.append("משמעות" if system == hebrew.CHECK_SYSTEM else "מגדר")
+        if system == hebrew.ADDRESSEE_SYSTEM:
+            body = prompt.split("השורות לבדיקה:")[1]
+            rows = sorted({int(n) for n in re.findall(r"^\[(\d+)\]", body, re.M)})
+            seen.update(rows)
+            # תיקון נקי, ותיקון שמנצל את ההזדמנות לנסח מחדש
+            return {"fixes": [
+                {"i": i, "he": f"תביאי לי את מספר {i}" if i % 2
+                 else f"תביאי מהר את המספר {i}"} for i in rows]}
+        return {"fixes": []}
+
+    seen: set = set()
+    segs = _film()
+    lines, _ = _build(segs, model)
+    # גבר שמגדרו ודאי פונה לאישה: גם השורות שלו נבדקות
+    assert seen == set(range(len(segs))), len(seen)
+    assert order.index("מגדר") > max(i for i, s in enumerate(order)
+                                     if s == "משמעות"), order
+    assert lines[1] == "תביאי לי את מספר 1", lines[1]
+    assert lines[2] == "תביאי לי את מספר 2", lines[2]
+
+
+@check("[SPEAKER_PER_PART] אותיות דובר מחלקי אודיו שונים אינן אותו אדם")
+def _speaker_labels_do_not_leak_between_parts() -> None:
+    from zovexsub import gemini_stt
+
+    def word(at, who, length=0.5):
+        return {"text": "x", "start": at, "end": at + length, "speaker": who}
+
+    # חלק 1 נגמר ב-600, חלק 2 מתחיל ב-590. בחפיפה מדבר האדם שחלק 1 קרא
+    # לו B וחלק 2 קרא לו A
+    results = {
+        0: [word(5, "A"), word(300, "B"), *(word(590 + k * .5, "B") for k in range(8))],
+        1: [*(word(590 + k * .5, "A") for k in range(8)), word(700, "A"), word(800, "B")],
+        2: [word(1300, "A")],
+    }
+    flat = [{**w, "part": i} for i in results for w in results[i]]
+    names = {(w["part"], old["speaker"]): w["speaker"]
+             for w, old in zip(gemini_stt.link_speakers(flat, results), flat)}
+    assert names[(0, "A")] != names[(1, "A")], names
+    assert names[(0, "B")] == names[(1, "A")] == "1-B", names   # אותו אדם
+    assert names[(1, "B")] not in (names[(0, "A")], names[(0, "B")]), names
+    # בלי חפיפה אין לפי מה לחבר, ולכן אדם חדש
+    assert names[(2, "A")] == "3-A", names
+    # ובלי זיהוי דוברים כלום לא נתקע
+    assert gemini_stt.link_speakers([{**word(1, ""), "part": 0}],
+                                    {0: [word(1, "")]})[0]["speaker"] == ""
+
+
+@check("[STUCK_ON_WEAK] מכסה שנגמרה פעם אחת אינה משאירה את הבוט על המודל החלש")
+def _strong_model_returns_after_quota() -> None:
+    import types
+    from zovexsub import gemini
+    now, state, used = [1000.0], {"code": "daily"}, []
+
+    class Reply:
+        def __init__(self, code, text): self.status_code, self.text = code, text
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+
+    class Web:
+        async def post(self, url, **kw):
+            name = url.split("/")[-1].split(":")[0]
+            if "lite" not in name and state["code"]:
+                wait = "3600s" if state["code"] == "daily" else "20s"
+                return Reply(429, '{"retryDelay": "%s"}' % wait)
+            used.append(name)
+            return Reply(200, "")
+
+    class Pool:
+        def __init__(self): self.turn = 0
+        async def wait_for_free(self):
+            self.turn += 1
+            return ("k1", "k2")[self.turn % 2]
+        def penalize(self, *a): pass
+        def report_ok(self, *a): pass
+        def mask(self, key): return key
+
+    async def web(): return Web()
+    async def same(name): return name
+    async def nap(seconds):
+        now[0] += seconds
+        if state["code"] == "minute":
+            state["code"] = ""                # המכסה לדקה חזרה
+
+    saved = (gemini.client, gemini._resolve, gemini._pool, gemini.time,
+             gemini.asyncio, config.GEMINI_API_KEYS)
+    gemini.client, gemini._resolve, gemini._pool = web, same, Pool()
+    gemini.time = types.SimpleNamespace(monotonic=lambda: now[0])
+    gemini.asyncio = types.SimpleNamespace(**{**vars(asyncio), "sleep": nap})
+    config.GEMINI_API_KEYS = ["k1", "k2"]
+    gemini._blocked.clear()
+    try:
+        trace: dict = {}
+        asyncio.run(gemini.ask_json("s", "u", strong=True, trace=trace))
+        assert gemini.is_weak(trace["model"]), trace   # אין ברירה, ונאמר מי ענה
+        assert not gemini.strong_ready()
+        now[0] += 7200
+        state["code"] = ""
+        assert gemini.strong_ready()
+        asyncio.run(gemini.ask_json("s", "u"))
+        assert not gemini.is_weak(used[-1]), used      # חזר לבד למודל הטוב
+
+        # מכסה לדקה: strong ממתין לה, ולא יורד למודל החלש
+        state["code"] = "minute"
+        asyncio.run(gemini.ask_json("s", "u", strong=True, trace=trace))
+        assert not gemini.is_weak(trace["model"]), trace
+    finally:
+        (gemini.client, gemini._resolve, gemini._pool, gemini.time,
+         gemini.asyncio, config.GEMINI_API_KEYS) = saved
+        gemini._blocked.clear()
+        gemini._overloaded.clear()
+
+
+@check("[MEANING] בדיקת המשמעות רואה דובר, קול והקשר, ומכוונת לשורות חשודות")
+def _meaning_review_sees_the_scene() -> None:
+    from zovexsub import qa_checks
+    # מקרים אמיתיים מקבצים שתוקנו ביד
+    for source, line, why in (
+            ("Not until he apologizes. To all of us.",
+             "עד שהוא יתנצל. בפני כולנו.", "השלילה"),
+            ("Oh, Miss Notty.", "מה קרה לך?", "שאלה"),
+            ("- It's my deck. - You stacked the deck,", "- זה שלי.", "שני דוברים")):
+        assert any(why in d for d in qa_checks.doubts(source, line)), (source, line)
+    for source, line in (("I don't know what you want.", "אין לי מושג מה אתה רוצה."),
+                         ("Are you ready?", "מוכנה?"), ("Ben gidiyorum.", "אני הולך.")):
+        assert not qa_checks.doubts(source, line), qa_checks.doubts(source, line)
+
+    segs = _film(100)
+    segs[7].text = "I will never bring you number 7"
+    segs[8].refs["קול"] = "אישה"
+
+    def model(system, prompt, kw):
+        if system == hebrew.TRANSLATE_SYSTEM:
+            return {"lines": [{"i": i, "he": f"תביא לי את מספר {i}"}
+                              for i in _asked_lines(prompt)]}
+        if system == hebrew.CHECK_SYSTEM and "[7] ⚠" in prompt:
+            return {"fixes": [
+                {"i": 7, "he": "לעולם לא אביא לך את מספר 7"},
+                {"i": 9, "he": "תביא let me see"},              # לא נקי
+                {"i": 10, "he": "מאוד " * 40}]}                 # לא כתובית
+        return {"fixes": []}
+
+    lines, asked = _build(segs, model)
+    first = next((p, k) for s, p, k in asked if s == hebrew.CHECK_SYSTEM)
+    assert "[8] קול: אישה" in first[0] and "דובר: 1-A" in first[0]
+    assert first[1]["thinking"] == config.REVIEW_THINKING and first[1]["strong"]
+    assert lines[7] == "לעולם לא אביא לך את מספר 7", lines[7]
+    assert lines[9] == "תביא לי את מספר 9" and lines[10] == "תביא לי את מספר 10"
+
+
+@check("הגהה, עריכה וקיצור אינם הופכים זכר לנקבה אחרי שהמגדר נקבע")
+def _late_stages_keep_gender() -> None:
+    from zovexsub import genderforms as forms
+    for a, b in (("עייף", "עייפה"), ("תביא", "תביאי"), ("אתה", "את"),
+                 ("ואתה", "ואת"), ("שלך", "שלכם"), ("רוצה", "רוצים"),
+                 ("ילד", "ילדה"), ("בוא", "בואי")):
+        assert forms.variant(a, b) and forms.variant(b, a), (a, b)
+    for a, b in (("עלי", "עליי"), ("תכנסו", "תיכנסו"), ("מטאטן", "מטאטא"),
+                 ("בית", "כלב"), ("הולך", "הלך")):
+        assert not forms.variant(a, b), (a, b)
+    lines = ["תביאי לי את המטאטן", "אני עייפה מזה", "להקיא אותי החוצה"]
+    hebrew._take_edits(lines, {0: "תביא לי את המטאטא", 1: "אני עייף מזה",
+                               2: "לפלוט אותי"})
+    assert lines == ["תביאי לי את המטאטן", "אני עייפה מזה", "לפלוט אותי"], lines
+    flow = inspect.getsource(hebrew.build_hebrew)
+    assert flow.count("_take_edits(lines") == 2
+    for stage in (hebrew.repair_spelling, hebrew.condense):
+        assert "genderforms.flips" in inspect.getsource(stage), stage
+
+
+@check("חלון תרגום נחתך בשתיקה ולא באמצע שיחה, וכל שורה בדיוק בחלון אחד")
+def _windows_cut_at_scene_breaks() -> None:
+    from zovexsub.stt import Segment
+    at, segs = 0.0, []
+    for i in range(130):
+        at += 30.0 if i == 41 else 2.0          # הסצנה מתחלפת לפני שורה 41
+        segs.append(Segment(index=i, start=at, end=at + 1.5, text="x"))
+    cuts = hebrew._windows(segs)
+    assert cuts[0] == (0, 41), cuts
+    assert [i for a, b in cuts for i in range(a, b)] == list(range(130)), cuts
+    assert max(b - a for a, b in cuts) <= hebrew.WINDOW
+    assert hebrew._windows(segs[:1]) == [(0, 1)] and hebrew._windows([]) == []
+
+
+@check("חלון שהמודל החלש תרגם מתורגם שוב כשהמודל הטוב חוזר, ואחרת נשמר ונאמר")
+def _weak_windows_are_redone() -> None:
+    from zovexsub import gemini
+    segs, said, state = _film(100), [], {"weak": True}
+
+    async def fake(system, prompt, trace=None, **kw):
+        rows = _asked_lines(prompt)
+        weak = state["weak"] and rows[0] == 0
+        trace["model"] = "gemini-flash-lite" if weak else "gemini-flash"
+        word = "גרוע" if weak else "טוב"
+        return {"lines": [{"i": i, "he": f"{word} {i}"} for i in rows]}
+
+    async def watch(note, _fraction):
+        said.append(note)
+        if "משפר" in note:
+            state["weak"] = state["stay"]
+
+    saved = gemini.ask_json, gemini.strong_ready
+    gemini.ask_json, gemini.strong_ready = fake, lambda: True
+    try:
+        state["stay"] = False
+        out = asyncio.run(hebrew._translate_all(segs, "en", "", watch))
+        assert all(line.startswith("טוב") for line in out), out[:3]
+        assert not any("חלש" in s and "⚠️" in s for s in said)
+        state.update(weak=True, stay=True)
+        out = asyncio.run(hebrew._translate_all(segs, "en", "", watch))
+        assert out[0] == "גרוע 0" and out[-1] == "טוב 99", (out[0], out[-1])
+        assert any("⚠️" in s and "חלש" in s for s in said), said[-3:]
+    finally:
+        gemini.ask_json, gemini.strong_ready = saved
+
+
+@check("אין מודל של OpenAI בשום ברירת מחדל, וגם לא דרך .env")
+def _no_openai_models() -> None:
+    import importlib
+    import os as _os
+    saved = _os.environ.get("GROQ_FIX_MODELS")
+    try:
+        for value in ("", "openai/gpt-oss-120b", "openai/gpt-oss-20b,qwen/q"):
+            _os.environ["GROQ_FIX_MODELS"] = value
+            got = importlib.reload(config).GROQ_FIX_MODELS
+            assert got and not any("openai" in m or "gpt" in m for m in got), got
+    finally:
+        if saved is None:
+            _os.environ.pop("GROQ_FIX_MODELS", None)
+        else:
+            _os.environ["GROQ_FIX_MODELS"] = saved
+        importlib.reload(config)
 
 
 @check("קצב הקריאה הוא של מבוגרים, לא של ילדים")
@@ -5747,7 +6037,7 @@ def _english_repair_translates() -> None:
     lines = ["[Mommy boops softly]", "Hello there", "שלום לך"]
     asked: list[str] = []
 
-    async def fake(system, prompt, schema=None, temperature=0.0):
+    async def fake(system, prompt, schema=None, temperature=0.0, **_kw):
         asked.append(system)
         return {"lines": [{"i": 0, "he": "[מלמלת ומלטפת]"},
                           {"i": 1, "he": "שלום שם"}]}
@@ -6040,7 +6330,7 @@ def _spelling_pass_is_narrow() -> None:
     async def marked(_lines, known=""):
         return {0: ["לסייום"], 1: ["ראסל"]}
 
-    async def fake(system, prompt, schema=None, temperature=0.0):
+    async def fake(system, prompt, schema=None, temperature=0.0, **_kw):
         assert "מסומן: לסייום" in prompt, prompt
         return {"lines": [
             {"i": 0, "he": "אני יכולה לסיים, בבקשה?"},
@@ -6078,7 +6368,7 @@ def _failed_windows_are_rescued() -> None:
              config.TRANSLATE_RESCUE_ROUNDS)
     state = {"down": True}
 
-    async def fake(system, prompt, schema=None, temperature=0.0):
+    async def fake(system, prompt, schema=None, temperature=0.0, **_kw):
         asked = sorted({int(n) for n in _re.findall(r"\[(\d+)\] line", prompt)})
         # המכסה "נגמרת" לחצי השני של הסרט, עד שסבב ההצלה מתחיל
         if state["down"] and asked and asked[-1] >= 20:
@@ -6150,7 +6440,7 @@ def _untranslated_any_language() -> None:
     lines = ["إنه أنا . مع من أتحدث؟", "מורכב ומעוצב بدقة."]
     asked: list[str] = []
 
-    async def fake(system, prompt, schema=None, temperature=0.0):
+    async def fake(system, prompt, schema=None, temperature=0.0, **_kw):
         asked.append(system)
         if "מתרגם" in system:
             return {"lines": [{"i": 0, "he": "זה אני. עם מי אני מדבר?"}]}
@@ -6217,7 +6507,7 @@ def _idle_learning_is_polite() -> None:
     idle._state.update(busy_at=0.0, pause_until=0.0, day="", done_today=0)
     calls: list[str] = []
 
-    async def fake(system, prompt, schema=None, temperature=0.0):
+    async def fake(system, prompt, schema=None, temperature=0.0, **_kw):
         calls.append(prompt)
         rows = [l for l in prompt.splitlines() if l.startswith("[")]
         return {"lines": [{"i": i, "en": f"English line {i} here"}

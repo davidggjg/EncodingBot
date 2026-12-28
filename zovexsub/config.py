@@ -148,8 +148,10 @@ GROQ_EDIT_BATCH = _int("GROQ_EDIT_BATCH", 60)
 GROQ_EDIT_MAX_SHARE = float(os.getenv("GROQ_EDIT_MAX_SHARE") or 0.25)
 GROQ_EDIT_TIMEOUT = float(os.getenv("GROQ_EDIT_TIMEOUT") or 360)
 GROQ_FIX_MODELS = [m.strip() for m in (os.getenv("GROQ_FIX_MODELS")
-                   or "openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",")
-                   if m.strip()]
+                   or "qwen/qwen3.8-27b,llama-3.3-70b-versatile").split(",")
+                   # בלי מודלים של OpenAI, גם כשהם פתוחים — החלטת בעל הבוט
+                   if m.strip() and not m.strip().startswith("openai/")
+                   ] or ["qwen/qwen3.8-27b"]
 # כמה סבלנות לתת לתקלה זמנית אצל הספק לפני שמנסים דרך אחרת
 STT_ATTEMPTS = _int("STT_ATTEMPTS", 10)
 # כמה קטעים לתמלל במקביל. 0 = לפי מספר המפתחות. כל קטע תופס מפתח אחר,
@@ -1059,7 +1061,7 @@ TRANSLATE_FAIL_SHARE = float(os.getenv("TRANSLATE_FAIL_SHARE") or 5)
 # ומטופל מחדש, כך ש-14 חלונות הפכו ל-67 קריאות. חיתוך עולה הרבה
 # יותר מהמתנה, ולכן התקרה נדיבה: היא נועדה לתפוס חלון שבאמת מת,
 # לא חלון שעובד לאט
-GEMINI_WINDOW_TIMEOUT = float(os.getenv("GEMINI_WINDOW_TIMEOUT") or 420)
+GEMINI_WINDOW_TIMEOUT = float(os.getenv("GEMINI_WINDOW_TIMEOUT") or 540)
 # התאמת המגדר מקבלת תקרה נדיבה משלה. היא התיקון הנראה ביותר
 # בעברית, וחלון שמדולג בה משאיר "אתה" לדמות אישה — נמדד מול
 # תרגום אולפן: צורות זכר קפצו מ-14 ל-51 כשהתקרה כאן הושוותה לשאר
@@ -1089,6 +1091,12 @@ if GEMINI_THINKING in ("", "0", "OFF", "NO", "DEFAULT"):
     GEMINI_THINKING = ""
 GEMINI_CONNECTIONS = _int("GEMINI_CONNECTIONS", 24)
 GEMINI_ROUNDS = _int("GEMINI_ROUNDS", 4)
+# כמה סבבים להמתין למודלים הטובים לפני שיורדים לחלש, בתרגום ובבדיקות
+GEMINI_STRONG_ROUNDS = _int("GEMINI_STRONG_ROUNDS", 3)
+# רמת החשיבה של התרגום ושל בדיקת המשמעות. החשיבה הכללית נשארת LOW
+# למשימות הקטנות; כאן היא מה שמבדיל בין משפט שהובן למשפט שהומצא
+TRANSLATE_THINKING = (os.getenv("TRANSLATE_THINKING") or "MEDIUM").strip().upper()
+REVIEW_THINKING = (os.getenv("REVIEW_THINKING") or "HIGH").strip().upper()
 GEMINI_COOLDOWN = float(os.getenv("GEMINI_COOLDOWN") or 50)
 
 

@@ -210,6 +210,54 @@ def _segments(words: list[dict]) -> list[Segment]:
     return out
 
 
+def link_speakers(words: list[dict],
+                  results: dict[int, list[dict]]) -> list[dict]:
+    """נותן לכל דובר שם אחד לאורך הסרט, ושם שונה לכל אדם שונה.
+
+    [SPEAKER_PER_PART] האודיו נשלח בחלקים של עשר דקות, והמודל מתחיל את
+    אותיות הדובר מחדש בכל חלק: "A" בחלק הראשון ו-"A" בחלק החמישי הם
+    אנשים שונים. עד עכשיו האותיות חוברו כמו שהן, והפרומפטים אמרו "זה
+    נתון עובדתי, כל השורות של A יצאו מאותו אדם" — ומגדר אחד ננעץ לכמה
+    אנשים לאורך כל הסרט.
+
+    עכשיו הדובר הוא "3-A" (חלק 3, אות A). שני חלקים סמוכים חופפים בכמה
+    שניות, ושם שניהם שמעו את אותן מילים: אם באותן שניות "A" של חלק 3
+    ו-"B" של חלק 4 דיברו יחד, זה אותו אדם, והוא ממשיך עם השם הראשון
+    """
+    names: dict[tuple[int, str], str] = {}
+    for index in sorted(results):
+        said = {w["speaker"] for w in results[index] if w.get("speaker")}
+        shared: dict[str, dict[str, float]] = {}
+        before = results.get(index - 1) or []
+        if before and results[index]:
+            begin = results[index][0]["start"]
+            tail = [w for w in before if w["end"] > begin and w.get("speaker")]
+            for old in tail:
+                for new in results[index]:
+                    if new["start"] >= old["end"]:
+                        break
+                    both = min(old["end"], new["end"]) - max(old["start"],
+                                                             new["start"])
+                    if both > 0 and new.get("speaker"):
+                        row = shared.setdefault(new["speaker"], {})
+                        row[old["speaker"]] = row.get(old["speaker"], 0.0) + both
+        taken: set[str] = set()
+        for label in sorted(said, key=lambda s: -max(
+                shared.get(s, {"": 0.0}).values())):
+            row = shared.get(label) or {}
+            best = max(row, key=row.get) if row else ""
+            # שנייה של דיבור משותף ורוב ברור — אחרת זה דובר חדש. לחבר
+            # בטעות שני אנשים גרוע מלספור אדם אחד פעמיים
+            if (best and row[best] >= 1.0 and row[best] >= 0.8 * sum(row.values())
+                    and names[(index - 1, best)] not in taken):
+                names[(index, label)] = names[(index - 1, best)]
+            else:
+                names[(index, label)] = f"{index + 1}-{label}"
+            taken.add(names[(index, label)])
+    return [{**w, "speaker": names.get((w.get("part", 0), w["speaker"]), "")}
+            if w.get("speaker") else w for w in words]
+
+
 async def _hedged_chunk(path: Path, diarize: bool,
                         took: list[float]) -> tuple[list[dict], bool, str]:
     """מתמלל חלק, ואם הוא מתעכב הרבה מעבר לאחרים — שולח אותו שוב במקביל.
@@ -361,6 +409,7 @@ async def transcribe(audio: Path, on_step=None) -> Transcript | None:
         # ההרכבה לפי הסדר, והחפיפה מסוננת כאן ולא תוך כדי
         for index in sorted(results):
             for word in results[index]:
+                word["part"] = index
                 if collected and word["start"] < collected[-1]["end"] - 0.05:
                     continue
                 collected.append(word)
@@ -370,6 +419,7 @@ async def transcribe(audio: Path, on_step=None) -> Transcript | None:
         import shutil
         shutil.rmtree(work, ignore_errors=True)
 
+    collected = link_speakers(collected, results)
     if not collected:
         log.warning("תמלול ג'ימיני לא החזיר אף מילה — נופלים ל-Groq")
         return None

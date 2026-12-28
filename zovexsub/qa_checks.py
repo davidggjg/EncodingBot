@@ -334,3 +334,43 @@ def series_note(title: str) -> str:
     pairs = ", ".join(f"{en} = {he}" for en, he in sorted(names.items())[:60])
     return ("\n\n## שמות קבועים בסדרה (נקבעו בפרקים קודמים — חובה להשתמש "
             f"בדיוק בכתיב הזה)\n{pairs}")
+
+
+# ------------------------------------------------ משמעות: מה חשוד מול המקור
+_NOT = re.compile(r"\b(?:not|no|never|nothing|nobody|none|without|cannot|"
+                  r"neither|nor)\b|n['’]t\b", re.I)
+_HE_NOT = re.compile(r"(?<![א-ת])[ושכ]?(?:לא|לאו|אל|אין|אינ[א-ת]*|איני|בלי|ללא|"
+                     r"אף|כלום|שום|לעולם|מעולם|טרם|אסור|חוץ|די|מספיק|פחות|"
+                     r"נכון|נמאס)(?![א-ת])")
+_ENGLISH = re.compile(r"\b(?:the|you|and|is|to|what|it|of|that|do|we|he|she|"
+                      r"not|no|never|don['’]t)\b", re.I)
+_TURN = re.compile(r"(?:^|\s)[-–]\s*(?=[^\s\d])")
+
+
+def doubts(source: str, line: str) -> list[str]:
+    """למה שורה מתורגמת חשודה, לפי השוואה פשוטה למקור. ריק = לא חשודה.
+
+    נמדד על 8,582 שורות מקור-תרגום משבעה סרטים שתוקנו ביד: 25% מהשורות
+    תוקנו בכלל, אבל 50% מאלה שהשלילה נעלמה בהן ו-52% מאלה שנוסף בהן
+    סימן שאלה. כל הסימנים יחד: 220 שורות, 38% מהן תוקנו. זה רמז ולא פסק דין — הוא מכוון את הבדיקה ואינו משנה דבר
+    """
+    source, line = (source or "").strip(), (line or "").strip()
+    if not source or not line:
+        return []
+    out = []
+    a = len(re.findall(r"\w+", source))
+    b = len(re.findall(r"\w+", line))
+    if (a >= 4 and _ENGLISH.search(source) and _NOT.search(source)
+            and not _HE_NOT.search(line)):
+        out.append("השלילה שבמקור לא מופיעה")
+    if "?" in line and not re.search(r"[?？؟]", source):
+        out.append("שאלה שאינה במקור")
+    if a >= 6 and b < a * 0.38:
+        out.append("קצר מדי — אולי נשמט חלק")
+    if b >= 6 and b > a * 1.6:
+        out.append("ארוך מדי — אולי נוסף משהו")
+    if len(_TURN.findall(source)) >= 2 and len(_TURN.findall(line)) < 2:
+        out.append("שני דוברים במקור ואחד בתרגום")
+    if "**" in line or "```" in line:
+        out.append("סימני עיצוב בתוך השורה")
+    return out

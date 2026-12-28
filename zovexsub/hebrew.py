@@ -16,8 +16,8 @@ import logging
 import re
 import time
 
-from . import (cleanup, cloudllm, config, gemini, idiom, localllm, memory,
-               qa_checks,
+from . import (cleanup, cloudllm, config, gemini, genderforms, idiom,
+               localllm, memory, qa_checks,
                spelling, studio)
 from .stt import Segment
 
@@ -29,15 +29,16 @@ log = logging.getLogger(__name__)
 # קריאות ונותן למודל יותר שיחה לראות. שורה שחוזרת חסרה עדיין מתוקנת
 # בקריאת תיקון נקודתית, כך שחלון גדול יותר אינו מסכן שלמות
 WINDOW = 50          # שורות שמתורגמות בקריאה אחת
-CONTEXT = 12         # שורות הקשר לפני ואחרי (לא מתורגמות שוב)
+CONTEXT = 20         # שורות הקשר לפני ואחרי (לא מתורגמות שוב)
 
 # חלוקת טווחי ההתקדמות. כל אחד מהמעברים האחרונים הוא קריאה אחת ארוכה
 # על כל הטקסט, ולכן מקבל טווח משלו ולא כמה אחוזים בסוף
 RESEARCH_TO = 0.15       # מסמך החקר
 TRANSLATE_FROM = 0.15
 TRANSLATE_TO = 0.65      # התרגום עצמו
-ADDRESSEE_TO = 0.82      # התאמת מגדר הפנייה
-QUALITY_TO = 0.95        # בקרת איכות וניקוי
+REVIEW_TO = 0.80         # בדיקת משמעות מול המקור
+ADDRESSEE_TO = 0.93      # התאמת מגדר הפנייה — אחרונה, על הנוסח הסופי
+QUALITY_TO = 0.95        # ניקוי
 
 PEOPLE_SYSTEM = """אתה עורך לשוני ראשי באולפן כתוביות מקצועי בישראל.
 לפניך תמליל גולמי של סרטון. תפקידך למפות מי מדבר ואל מי — זה מה שקובע
@@ -64,8 +65,8 @@ PEOPLE_USER = """{titled}להלן תמליל גולמי (שפת מקור: {langu
 בסוף המסמך כתוב **שתי שורות** נפרדות, בפורמט הזה בדיוק ובלי שום
 טקסט נוסף בשורה. שתיהן יוצמדו לכל קטע תרגום.
 
-@מגדר: A=זכר, B=נקבה, C=לא ידוע
-לפי אותיות הדובר שבתמליל. אם אין בתמליל אותיות דובר — כתוב
+@מגדר: 1-A=זכר, 1-B=נקבה, 2-A=לא ידוע
+לפי תוויות הדובר שבתמליל. אם אין בתמליל תוויות דובר — כתוב
 "@מגדר: אין".
 
 @דמויות: שם=מגדר, שם=מגדר
@@ -77,9 +78,10 @@ PEOPLE_USER = """{titled}להלן תמליל גולמי (שפת מקור: {langu
 
 התמליל:
 {transcript}
-כשמופיע "(דובר A)" לפני שורה — זהו זיהוי אוטומטי של מי מדבר. זה נתון
-עובדתי ולא ניחוש: כל השורות של אותו דובר יצאו מאותו אדם. השתמש בו כדי
-לקבוע מגדר אחיד לכל דובר, ולזהות מי פונה אל מי בחילופי דברים.
+כשמופיע "(דובר 3-A)" לפני שורה — זהו זיהוי אוטומטי של מי מדבר, לפי הקול.
+המספר הוא החלק בסרט, והאות היא האדם **בתוך אותו חלק**. שורות עם אותה תווית
+בדיוק נאמרו בידי אותו אדם. "3-A" ו-"4-A" הם בדרך כלל אנשים שונים — אל תסיק
+מהאות לבדה. השתמש בתווית כדי לדעת מי פונה אל מי בחילופי הדברים.
 """
 
 FACTS_SYSTEM = """אתה עורך לשוני באולפן כתוביות. לפניך קטע מתוך תמליל
@@ -139,36 +141,47 @@ TRANSLATE_SYSTEM = """אתה מתרגם כתוביות בכיר באולפן י�
    - פנייה ליחיד: "אתה יודע", "בוא", "תגיד".
    - דוברת על עצמה: "אני הלכתי ואמרתי לו שאני עייפה" (לא "עייף").
    - קהל מעורב: לשון זכר רבים.
-   - אם ההנחיות אומרות "לא ידוע": בחר את הצורה הנייטרלית ביותר, או נסח
-     מחדש כדי להימנע מהכרעה מגדרית. אל תמציא מגדר.
+   - אם ההנחיות אומרות "לא ידוע": חפש רמז בשורות שמסביב. אין — נסח בלי
+     מגדר **רק אם המשפט נשאר טבעי ומדויק** ("אפשר לשבת?"). משמעות קודמת.
    - פנייה לחיה, ליצור או לחפץ: המגדר לפי הרמזים במקור על הדמות עצמה —
      buddy / handsome / good boy / "he" = זכר; girl / good girl / "she" =
      נקבה — ולא לפי מין המילה. בלי רמז: לפי מין המילה בעברית (כלב, תמנון —
      זכר; מדוזה, חתולה — נקבה), ועקבי לאורך כל הסצנה.
    - רמזים בשורות הסמוכות קובעים: "You're a good mom" — נקבה; "Thank you,
      sir" — זכר; כינוי he/she על אותה דמות בשורה הבאה או הקודמת.
-2. עברית נכונה: סמיכות, יחס, מספרים (שלוש בנות / שלושה בנים), ו' החיבור,
+2. משמעות. הבן קודם מה קורה בסצנה, ורק אז תרגם. הטעויות החמורות ביותר:
+   - מילה עם כמה מובנים, או ביטוי, שתורגמו לפי המילון ולא לפי הסצנה
+     ("deck" הוא חפיסת קלפים אצל שחקני קלפים, ו"spit me out" הוא "לפלוט
+     אותי"). אם התרגום לא מתקשר למה שנאמר לפניו ואחריו — הוא שגוי.
+   - משפט שנמשך על כמה שורות: קרא את כולו לפני שאתה מתרגם את חלקיו.
+   - שלילה שנעלמה או התהפכה, ושאלה שהפכה לקביעה ולהפך.
+   - תוספת שאינה במקור, או חלק שנשמט. שני דוברים בשורה אחת ("- ... - ...")
+     — שניהם מתורגמים, כל אחד עם המקף שלו.
+   - מילה שנראית כטעות תמלול: תרגם את מה שנאמר באמת לפי ההקשר. לא ברור
+     בכלל — תרגם פשוט ומילולי. אסור להמציא.
+3. עברית נכונה: סמיכות, יחס, מספרים (שלוש בנות / שלושה בנים), ו' החיבור,
    זמנים. בלי תרגום מילולי מאנגלית ובלי תחביר זר.
-3. משלב: שמור על הטון של המקור. דיבור יומיומי נשאר יומיומי; הרצאה נשארת
+4. משלב: שמור על הטון של המקור. דיבור יומיומי נשאר יומיומי; הרצאה נשארת
    רשמית. קללה מתורגמת, לא מרוככת, אלא אם זה תוכן חינוכי.
-4. כתוביות: שורה קצרה וקריאה. בלי "אמ", "אהה", גמגום וחזרות מיותרות.
+5. כתוביות: שורה קצרה וקריאה. בלי "אמ", "אהה", גמגום וחזרות מיותרות.
    בלי שמות דוברים, בלי סוגריים מרובעים, בלי הערות שלך.
-5. התאמה אחד-לאחד: לכל שורת מקור יוצאת שורת עברית אחת, באותו אינדקס.
+6. התאמה אחד-לאחד: לכל שורת מקור יוצאת שורת עברית אחת, באותו אינדקס.
    אם שורה במקור ריקה מתוכן — החזר מחרוזת ריקה. אסור לאחד או לפצל שורות.
-6. אם המקור כבר בעברית: אל תתרגם — ערוך. תקן זכר/נקבה, פיסוק, שיבושי
+7. אם המקור כבר בעברית: אל תתרגם — ערוך. תקן זכר/נקבה, פיסוק, שיבושי
    תמלול ומילים קטועות, ושמור על הניסוח המקורי.
 
 מחזיר תמיד JSON בלבד.
-כשמופיע "(דובר A)" לפני שורה — זהו זיהוי אוטומטי של מי מדבר. זה נתון
-עובדתי ולא ניחוש: כל השורות של אותו דובר יצאו מאותו אדם. השתמש בו כדי
-לקבוע מגדר אחיד לכל דובר, ולזהות מי פונה אל מי בחילופי דברים.
+כשמופיע "(דובר 3-A)" לפני שורה — זהו זיהוי אוטומטי של מי מדבר, לפי הקול.
+המספר הוא החלק בסרט, והאות היא האדם **בתוך אותו חלק**. שורות עם אותה תווית
+בדיוק נאמרו בידי אותו אדם. "3-A" ו-"4-A" הם בדרך כלל אנשים שונים — אל תסיק
+מהאות לבדה. השתמש בתווית כדי לדעת מי פונה אל מי בחילופי הדברים.
 """
 
-CHECK_SYSTEM = """אתה בקרת איכות לשונית באולפן כתוביות. אתה מקבל כתוביות
-בעברית ואת מסמך ההנחיות, ומאתר שגיאות. אתה לא משפר סגנון — אתה מוצא
-שגיאות אמיתיות, ובראשן התאמת מגדר שגויה (פנייה בלשון זכר למי שהיא אישה
-ולהפך), חוסר עקביות במונחים ובשמות, מספרים שלא מותאמים, ומשפטים שאיבדו
-את המשמעות של המקור. מחזיר תמיד JSON בלבד."""
+CHECK_SYSTEM = """אתה העורך האחרון באולפן כתוביות. אתה משווה כל שורת מקור
+לתרגום שלה, בתוך הסצנה, ומוצא תרגומים **שגויים**: משפט שאומר משהו אחר
+ממה שנאמר, שאינו קשור למה שקורה בסצנה, או שאיש לא היה אומר בעברית. אתה לא
+משפר סגנון של שורה נכונה, ולא נוגע בזכר ובנקבה — לזה יש שלב נפרד שרואה מי
+מדבר. מחזיר תמיד JSON בלבד."""
 
 
 ADDRESSEE_SYSTEM = """אתה עורך כתוביות שתפקידו היחיד הוא התאמת מגדר הפנייה
@@ -192,9 +205,10 @@ he/she על אותה דמות בשורות הסמוכות. פנייה לחיה �
 
 אתה מתקן רק צורות פנייה ומגדר. אסור לשנות מילים, ניסוח, פיסוק או
 משמעות. מחזיר תמיד JSON בלבד.
-כשמופיע "(דובר A)" לפני שורה — זהו זיהוי אוטומטי של מי מדבר. זה נתון
-עובדתי ולא ניחוש: כל השורות של אותו דובר יצאו מאותו אדם. השתמש בו כדי
-לקבוע מגדר אחיד לכל דובר, ולזהות מי פונה אל מי בחילופי דברים.
+כשמופיע "(דובר 3-A)" לפני שורה — זהו זיהוי אוטומטי של מי מדבר, לפי הקול.
+המספר הוא החלק בסרט, והאות היא האדם **בתוך אותו חלק**. שורות עם אותה תווית
+בדיוק נאמרו בידי אותו אדם. "3-A" ו-"4-A" הם בדרך כלל אנשים שונים — אל תסיק
+מהאות לבדה. השתמש בתווית כדי לדעת מי פונה אל מי בחילופי הדברים.
 """
 
 
@@ -282,22 +296,11 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
     if not indexed:
         return lines
 
-    # רק השורות של הדוברים שזיהוי המגדר לא הכריע עליהם.
-    #
-    # עד כה דובר משני אחד שלא הוכרע — שומר שאומר משפט — גרר מעבר
-    # על כל הסרט. נמדד אצל המשתמש: עשרים דקות על 656 כתוביות.
-    #
-    # ההיצרות חלה רק כשיש תוויות דובר ורק כשחלק מהן הוכרעו: בלי
-    # תוויות אין לפי מה לצמצם, וכשאיש לא הוכרע הצמצום היה משאיר הכל
-    if _UNRESOLVED:
-        narrowed = [i for i in indexed
-                    if getattr(segments[i], "speaker", "") in _UNRESOLVED]
-        if narrowed and len(narrowed) < len(indexed):
-            log.info("מגדר פנייה: %d שורות מתוך %d — רק הדוברים שלא "
-                     "הוכרעו (%s)", len(narrowed), len(indexed),
-                     ", ".join(sorted(_UNRESOLVED)))
-            indexed = narrowed
-
+    # [ADDRESSEE_ALL_LINES] כל השורות, תמיד. קודם נבדקו רק שורות של
+    # דוברים שמגדרם לא הוכרע — אבל המעבר הזה קובע **אל מי** פונים, וזה
+    # לא תלוי במגדר של מי שמדבר: גבר שמגדרו ודאי ואומר לאישה "אתה"
+    # דולג. בנוסף הרשימה נשמרה מסרט לסרט, וצמצמה סרט אחד לפי דוברים
+    # של סרט אחר. המחיר הוא זמן, והחלונות רצים במקביל
     schema = {
         "type": "object",
         "properties": {
@@ -334,13 +337,13 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
         before = indexed[max(0, start - ADDRESSEE_CONTEXT):start]
         after = indexed[start + ADDRESSEE_WINDOW:start + ADDRESSEE_WINDOW + ADDRESSEE_CONTEXT]
 
-        genders = gender_table(notes)
+        near = [segments[i] for i in before + window + after]
         # שורות אולפן אמיתיות שבהן פונים לאשה ולגבר. ההחלטה למי
         # פונים נעשית מההקשר וזה עובד; מה שחסר היה **איך** צורה
         # כזאת נשמעת כשמקצוען כותב אותה, ולא כמו ספר לימוד
         guide = REFS_NOTE if any(getattr(segments[i], "refs", None)
                                  for i in window) else ""
-        prompt = guide + pinned_genders(notes) + idiom.gender_guide() + f"""מסמך הנחיות:
+        prompt = guide + pinned_genders(notes, near) + idiom.gender_guide() + f"""מסמך הנחיות:
 ---
 {_cap(notes, 12_000)}
 ---
@@ -375,7 +378,7 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                 done += len(window)
                 if on_step:
                     await on_step(f"מתאים מגדר פנייה {done}/{len(indexed)}",
-                                  TRANSLATE_TO + (ADDRESSEE_TO - TRANSLATE_TO)
+                                  REVIEW_TO + (ADDRESSEE_TO - REVIEW_TO)
                                   * done / max(1, len(indexed)))
 
         async with gate:
@@ -391,7 +394,7 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                         ADDRESSEE_SYSTEM, prompt, schema=schema,
                         temperature=0.0,
                         model=config.ADDRESSEE_MODEL or None,
-                        thinking=config.ADDRESSEE_THINKING),
+                        thinking=config.ADDRESSEE_THINKING, strong=True),
                     config.ADDRESSEE_HEDGE_AFTER, config.ADDRESSEE_TIMEOUT,
                     f"מגדר {window[0]}-{window[-1]}")
             except (gemini.GeminiError, asyncio.TimeoutError) as first:
@@ -407,7 +410,8 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                         gemini.ask_json(ADDRESSEE_SYSTEM, prompt,
                                         schema=schema, temperature=0.0,
                                         model=config.ADDRESSEE_MODEL or None,
-                                        thinking=config.ADDRESSEE_THINKING),
+                                        thinking=config.ADDRESSEE_THINKING,
+                                        strong=True),
                         timeout=config.ADDRESSEE_TIMEOUT)
                 except (gemini.GeminiError, asyncio.TimeoutError) as again:
                     await skip(f"{type(again).__name__} פעמיים")
@@ -423,7 +427,11 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                     text = str(item.get("he", "")).strip()
                 except (KeyError, TypeError, ValueError):
                     continue
-                if 0 <= index < len(lines) and text and text != lines[index]:
+                if not 0 <= index < len(lines) or not text:
+                    continue
+                # הצורות נכנסות, ניסוח חדש לא: השלב הזה אינו מתרגם
+                text = genderforms.take(lines[index], text)
+                if text != lines[index]:
                     log.info("מגדר [%d] (%s): %s ⇐ %s", index,
                              item.get("addressee", "?"), text[:45], lines[index][:45])
                     lines[index] = text
@@ -431,7 +439,7 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
             done += len(window)
             if on_step:
                 await on_step(f"מתאים מגדר פנייה {done}/{len(indexed)}",
-                              TRANSLATE_TO + (ADDRESSEE_TO - TRANSLATE_TO)
+                              REVIEW_TO + (ADDRESSEE_TO - REVIEW_TO)
                               * done / max(1, len(indexed)))
 
     await asyncio.gather(*(one(start) for start in starts))
@@ -658,7 +666,8 @@ async def repair_spelling(segments: list[Segment], lines: list[str],
         if index not in marked or not text or text == lines[index]:
             continue
         if cleanup.has_foreign(text) or not _small_fix(
-                lines[index], text, marked[index]):
+                lines[index], text, marked[index]) or genderforms.flips(
+                lines[index], text):
             continue
         log.info("איות [%d]: %s ⇐ %s", index, text[:40], lines[index][:40])
         lines[index] = text
@@ -749,7 +758,8 @@ async def condense(segments: list[Segment], lines: list[str],
         if (len(text) >= len(old) * 0.95 or not cleanup.HEBREW.search(text)
                 or cleanup.has_foreign(text)
                 or sorted(_digits(old)) != sorted(_digits(text))
-                or len(text) < len(old) * 0.4):
+                or len(text) < len(old) * 0.4
+                or genderforms.flips(old, text)):
             continue
         log.info("קיצור [%d]: %s ⇐ %s", index, text[:50], old[:50])
         lines[index] = text
@@ -936,7 +946,10 @@ async def research_notes(numbered: str, language: str, on_step=None,
 
 def numbered_text(segments: list[Segment]) -> str:
     """התמליל הממוספר שהחקר קורא — אותו פורמט בכל מקום שמתחיל חקר."""
-    return "\n".join(f"[{s.index}] {s.text}" for s in segments)
+    # עם תווית הדובר: החקר מתבקש למפות אותה למגדר, ולא ראה אותה
+    return "\n".join(
+        f"[{s.index}] " + (f"(דובר {s.speaker}) " if getattr(s, "speaker", "")
+                           else "") + s.text for s in segments)
 
 
 _LINE_REF = re.compile(r"((?:מ|ב|ל|ו|עד )?שור(?:ה|ות)\s+|\[)(\d+)"
@@ -1051,38 +1064,40 @@ async def build_hebrew(segments: list[Segment], language: str,
         await on_step("מזהה את מגדר הדוברים", RESEARCH_TO)
     genders, sure = await staged("מגדר דוברים",
                                  speaker_genders(segments, language, notes))
-    if measured:
-        # המדידה האקוסטית גוברת על ההסקה מהטקסט. זה לא עניין של
-        # אמון במודל: תדר היסוד של הקול הוא נתון שנמדד, וההסקה
-        # מהטקסט היא ניחוש מתוך מה שנאמר. היכן שהמדידה שתקה —
-        # מוזיקה, רעש, או התחום שבו גברים ונשים חופפים — היא אינה
-        # מופיעה כאן כלל, ושם ההסקה ממשיכה להכריע לבדה
-        for who, gender in measured.items():
-            was = re.search(rf"\b{re.escape(who)}=(\S+)", genders or "")
-            if was and was.group(1) != gender:
-                log.warning("דובר %s: הטקסט אמר %s, הקול נמדד כ-%s — "
-                            "הולכים אחרי הקול", who, was.group(1), gender)
-        kept = [part for part in (genders or "").split(" · ")
-                if part and part.split("=")[0] not in measured]
-        rows = [f"{who}={gender}" for who, gender in sorted(measured.items())]
-        genders = " · ".join(rows + kept)[:600]
-        log.info("מגדר נעוץ: %d דוברים מהקול, %d מהטקסט",
-                 len(measured), len(kept))
+    # המדידה האקוסטית גוברת על ההסקה מהטקסט. זה לא עניין של
+    # אמון במודל: הקול הוא נתון שנמדד, וההסקה מהטקסט היא ניחוש מתוך
+    # מה שנאמר. היכן שהמדידה שתקה — מוזיקה, רעש, או התחום שבו גברים
+    # ונשים חופפים — ההסקה ממשיכה להכריע לבדה
+    kept = dict(speaker_rows(genders))
+    for who, gender in sorted((measured or {}).items()):
+        if kept.get(who, gender) != gender:
+            log.warning("דובר %s: הטקסט אמר %s, הקול נמדד כ-%s — "
+                        "הולכים אחרי הקול", who, kept[who], gender)
+        kept[who] = gender
+    if kept:
+        # [GENDERS_REACH_PROMPTS] הטבלה נכנסת למסמך עצמו, במקום השורה
+        # שהחקר ניחש. קודם היא חושבה, נרשמה בלוג — ולא הגיעה לשום
+        # פרומפט: התרגום קרא את הניחוש של החקר, גם כשהקול סתר אותו
+        genders = " · ".join(f"{who}={gender}" for who, gender in kept.items())
+        notes = f"@מגדר: {genders}\n" + _GENDER_LINE.sub("", notes)
+        log.info("מגדר נעוץ: %d דוברים, מהם %d מהקול",
+                 len(kept), len(measured or {}))
 
     lines = await staged("תרגום",
-                         _translate_all(segments, language, notes, on_step,
-                                        genders))
+                         _translate_all(segments, language, notes, on_step))
+    # המשמעות לפני המגדר: שורה שתורגמה מחדש צריכה לעבור גם היא את
+    # מעבר הפנייה, ולא לצאת אחריו עם צורה שאיש לא בדק
+    if on_step:
+        await on_step("בודק משמעות מול המקור", TRANSLATE_TO)
+    lines = await staged("בדיקת משמעות",
+                         _quality_pass(segments, lines, notes, on_step))
     if sure and not config.ADDRESSEE_ALWAYS:
         log.info("מדלגים על מעבר מגדר הפנייה — הטבלה הכריעה את כל הדוברים")
     else:
         if on_step:
-            await on_step("מתאים מגדר פנייה", TRANSLATE_TO)
+            await on_step("מתאים מגדר פנייה", REVIEW_TO)
         lines = await staged("מגדר פנייה",
                              enforce_addressee(segments, lines, notes, on_step))
-    if on_step:
-        await on_step("בודק איכות ועקביות", ADDRESSEE_TO)
-    lines = await staged("בקרת איכות",
-                         _quality_pass(segments, lines, notes, on_step))
 
     # ניקוי ארטיפקטים: ניקוד מוסר ישירות, אותיות זרות נשלחות לתיקון ממוקד
     lines, foreign = cleanup.clean(lines)
@@ -1125,8 +1140,7 @@ async def build_hebrew(segments: list[Segment], language: str,
             proof = await asyncio.wait_for(
                 groqfix.proofread(lines, [s.text for s in segments]),
                 timeout=config.GROQ_PROOF_TIMEOUT)
-            for index, text in proof.items():
-                lines[index] = text
+            _take_edits(lines, proof)
         except asyncio.TimeoutError:
             log.warning("הגהת Groq עברה %.0f שניות — ממשיכים בלעדיה",
                         config.GROQ_PROOF_TIMEOUT)
@@ -1140,8 +1154,7 @@ async def build_hebrew(segments: list[Segment], language: str,
             edits = await asyncio.wait_for(
                 groqfix.edit(lines, [s.text for s in segments]),
                 timeout=config.GROQ_EDIT_TIMEOUT)
-            for index, text in edits.items():
-                lines[index] = text
+            _take_edits(lines, edits)
         except asyncio.TimeoutError:
             log.warning("עריכת Groq עברה %.0f שניות — ממשיכים בלעדיה",
                         config.GROQ_EDIT_TIMEOUT)
@@ -1176,6 +1189,22 @@ async def build_hebrew(segments: list[Segment], language: str,
     return lines, notes
 
 
+def _take_edits(lines: list[str], edits: dict[int, str]) -> None:
+    """תיקוני הגהה ועריכה, בלי אלה שהופכים זכר ונקבה.
+
+    ההגהה רואה משפט ולא שיחה. כשהיא "מתקנת" את "תביאי" ל"תביא" היא
+    מנחשת, אחרי שמעבר הפנייה כבר קבע לפי הדובר והקול
+    """
+    refused = 0
+    for index, text in edits.items():
+        if genderforms.flips(lines[index], text):
+            refused += 1
+            continue
+        lines[index] = text
+    if refused:
+        log.info("נדחו %d תיקונים שהפכו זכר ונקבה", refused)
+
+
 def consistent_names(segments: list[Segment], lines: list[str],
                      title: str = "") -> list[str]:
     """שם שתורגם בכמה צורות מאוחד לצורה אחת; הצורות נשמרות לסדרה."""
@@ -1194,8 +1223,27 @@ def consistent_names(segments: list[Segment], lines: list[str],
     return lines
 
 
+def _windows(segments: list[Segment]) -> list[tuple[int, int]]:
+    """חלונות תרגום שנחתכים בשתיקה, ולא באמצע שיחה.
+
+    חיתוך כל 50 שורות נפל באמצע משפט: חצי ראשון תורגם בקריאה אחת וחצי
+    שני באחרת, בלי שאחת ראתה את התרגום של השנייה. בשליש האחרון של כל
+    חלון בוחרים את הרווח הארוך ביותר בין שורות — שם מתחלפת הסצנה
+    """
+    out, start, total = [], 0, len(segments)
+    while start < total:
+        stop = min(start + WINDOW, total)
+        if stop < total:
+            first = start + max(1, WINDOW * 2 // 3)
+            stop = max(range(first, stop + 1), key=lambda i: (
+                segments[i].start - segments[i - 1].end, i))
+        out.append((start, stop))
+        start = stop
+    return out
+
+
 async def _translate_all(segments: list[Segment], language: str, notes: str,
-                         on_step=None, genders: str = "") -> list[str]:
+                         on_step=None) -> list[str]:
     """מתרגם את כל החלונות במקביל.
 
     כל חלון עומד בפני עצמו: ההקשר שלו נלקח משורות המקור שלפניו ואחריו,
@@ -1221,7 +1269,10 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
         "required": ["lines"],
     }
 
-    starts = list(range(0, len(segments), WINDOW))
+    ends = dict(_windows(segments))
+    starts = list(ends)
+    # חלונות שהמודל החלש תרגם, כי המכסה של הטובים נגמרה באותו רגע
+    weak: set[int] = set()
     workers = config.parallel(config.TRANSLATE_PARALLEL, config.GEMINI_API_KEYS)
     gate = asyncio.Semaphore(workers)
     finished = 0
@@ -1261,11 +1312,13 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
         async with report_lock:
             live[start] = time.monotonic()
             await refresh()
-        window = segments[start:start + WINDOW]
+        stop = ends[start]
+        window = segments[start:stop]
         before = segments[max(0, start - CONTEXT):start]
-        after = segments[start + WINDOW:start + WINDOW + CONTEXT]
+        after = segments[stop:stop + CONTEXT]
+        trace: dict = {}
 
-        pinned = pinned_genders(notes)
+        pinned = pinned_genders(notes, before + window + after)
         # זיכרון התרגום: ההתאמות הקרובות לשורות של החלון הזה בלבד.
         # חיפוש פר-חלון ולא פעם אחת לכל הסרט, כי התאמה רלוונטית לקטע
         # אחד היא דוגמה רחוקה לקטע אחר — ודוגמה רחוקה מזיקה
@@ -1311,7 +1364,9 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
                 # את כל התרגום, ושבע מכסות ג'מיני אינן עוזרות לו —
                 # בקשה בודדת רצה על מפתח אחד
                 result = await asyncio.wait_for(
-                    gemini.ask_json(TRANSLATE_SYSTEM, prompt, schema=schema),
+                    gemini.ask_json(TRANSLATE_SYSTEM, prompt, schema=schema,
+                                    thinking=config.TRANSLATE_THINKING,
+                                    strong=True, trace=trace),
                     timeout=config.GEMINI_WINDOW_TIMEOUT)
             except asyncio.TimeoutError:
                 # ההודעה אמרה "יטופלו אחת-אחת", וזה כבר לא מה שקורה:
@@ -1351,7 +1406,9 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
                             config.TRANSLATE_WINDOW_TRIES)
                 async with gate:
                     again = await _bounded(gemini.ask_json(
-                        TRANSLATE_SYSTEM, prompt, schema=schema))
+                        TRANSLATE_SYSTEM, prompt, schema=schema,
+                        thinking=config.TRANSLATE_THINKING,
+                        strong=True, trace=trace))
                 got = _collect(again)
                 for seg in window:
                     out[seg.index] = (got.get(seg.index) or "").strip()
@@ -1420,6 +1477,10 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
             else:
                 out[idx] = fixed or seg.text
 
+        if gemini.is_weak(trace.get("model", "")):
+            weak.add(start)
+        elif trace:
+            weak.discard(start)
         finished += len(window)
         log.info("תורגמו %d/%d שורות", finished, len(segments))
         async with report_lock:
@@ -1462,7 +1523,7 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
                               if not (text or "").strip()}
         return [start for start in starts
                 if all(seg.index in lost
-                       for seg in segments[start:start + WINDOW])]
+                       for seg in segments[start:ends[start]])]
 
     for turn in range(1, config.TRANSLATE_RESCUE_ROUNDS + 1):
         again = stuck()
@@ -1480,13 +1541,39 @@ async def _translate_all(segments: list[Segment], language: str, notes: str,
                           f"וחוזר אליהם (סבב {turn})", TRANSLATE_TO)
         await asyncio.sleep(rest)
         for start in again:
-            for seg in segments[start:start + WINDOW]:
+            for seg in segments[start:ends[start]]:
                 out[seg.index] = ""
                 if seg.index in failed:
                     failed.remove(seg.index)
-            finished -= len(segments[start:start + WINDOW])
+            finished -= ends[start] - start
         await asyncio.gather(*(translate_window(start) for start in again),
                              return_exceptions=True)
+
+    # חלון שהמודל החלש תרגם מקבל עוד הזדמנות, עכשיו כשהעומס ירד. התרגום
+    # הקיים נשמר, ומוחלף רק אם התשובה החדשה באמת הגיעה ממודל טוב
+    if weak and gemini.strong_ready():
+        log.warning("%d חלונות תורגמו במודל החלש — מנסה אותם שוב", len(weak))
+        if on_step:
+            await on_step(f"משפר {len(weak)} קטעים שתורגמו במודל חלש",
+                          TRANSLATE_TO)
+        kept = list(out)
+        redo = sorted(weak)
+        finished -= sum(ends[start] - start for start in redo)
+        lost = set(failed)
+        await asyncio.gather(*(translate_window(start) for start in redo),
+                             return_exceptions=True)
+        for start in redo:
+            span = range(start, ends[start])
+            if start in weak or any(i in failed for i in span):
+                for i in span:
+                    out[i] = kept[i]
+        failed[:] = sorted(lost)
+    if weak:
+        count = sum(ends[start] - start for start in weak)
+        log.warning("%d שורות נשארו בתרגום של המודל החלש", count)
+        if on_step:
+            await on_step(f"⚠️ המכסה של המודלים הטובים נגמרה: {count} "
+                          "שורות תורגמו במודל חלש", TRANSLATE_TO)
 
     await _local_rescue(segments, language, notes, out, failed, on_step)
 
@@ -1680,7 +1767,8 @@ def lost_numbers(source: str, hebrew: str) -> list[str]:
     return [d for d in _digits(source) if d not in flat]
 
 
-QUALITY_WINDOW = 120
+QUALITY_WINDOW = 80
+QUALITY_CONTEXT = 10
 
 _QUALITY_SCHEMA = {
     "type": "object",
@@ -1702,40 +1790,64 @@ _QUALITY_SCHEMA = {
 }
 
 
-def _quality_prompt(notes: str, paired: str) -> str:
+def _quality_prompt(notes: str, paired: str, around: str = "",
+                    segs: list[Segment] | None = None) -> str:
     if not paired.strip():
         return ""
-    genders = gender_table(notes)
-    pinned = pinned_genders(notes)
-    return pinned + f"""מסמך הנחיות:
+    context = (f"""
+ההקשר שלפני ואחרי (לקריאה בלבד, אין לתקן):
+{around}
+""" if around.strip() else "")
+    return pinned_genders(notes, segs) + f"""מסמך הנחיות:
 ---
 {_cap(notes, 20_000)}
 ---
-
-הכתוביות המלאות (מקור מול עברית):
+{context}
+השורות לבדיקה (מקור מול עברית):
 {_cap(paired, 200_000)}
 
-אתר רק שגיאות אמיתיות. סדר הבדיקה:
+קרא קודם את הסצנה כולה והבן מה קורה בה. אחר כך השווה כל שורה למקור שלה:
 
-א. **עקביות הפנייה לאורך רצף**: עבור על השורות ברצף וזהה קטעים שבהם אותו
-   דובר פונה לאותו אדם. בתוך קטע כזה חייבת להיות צורה אחת בלבד —
-   או הכל "אתה/תגיד/שלך", או הכל "את/תגידי/שלך". כל מעבר באמצע הוא שגיאה,
-   אלא אם מסמך ההנחיות אומר במפורש שהנמען התחלף שם. דוגמה לשגיאה:
-   "אתה מוחץ ומוחץ" ואחריה "ואז פתאום את רואה" — אותו מונולוג, שתי צורות.
-   הכרע לפי מסמך ההנחיות ולפי רוב הקטע, ותקן את כל השורות החורגות.
-ב. דובר שמדבר על עצמו — התאמה למגדר שלו ("אני עייפה" מול "אני עייף").
+א. **משמעות שגויה**: התרגום אומר משהו אחר מהמקור, או שאינו קשור למה שנאמר
+   לפניו ואחריו. בדוק במיוחד מילה עם כמה מובנים, ביטוי שתורגם מילולית,
+   שלילה שנעלמה או התהפכה, ומי עשה מה למי.
+ב. **חסר או מיותר**: חלק מהמשפט נשמט, דובר שני בשורה נעלם, או נוסף משהו
+   שלא נאמר.
 ג. **מילים שגויות**: מילה שאינה קיימת בעברית, או קיימת אך לא מתאימה
    להקשר ונראית כמו בחירה שגויה של שורש דומה. דוגמה אמיתית: "נותרה נכה"
-   תורגם בטעות ל"נכתשה". בדוק כל מילה חריגה מול המקור.
-ד. עקביות מונחים ושמות לאורך כל הסרטון.
-ה. מספרים מותאמים (שלוש בנות / שלושה בנים).
-ו. ניסוח מסורבל שנשמע כמו תרגום מילולי. דוגמה: "מעדיף את הצד של
-   הפלילים" במקום "נוטה לגנבה". תקן לעברית טבעית בלי לשנות משמעות.
-ז. משמעות שאבדה מול המקור.
+   תורגם בטעות ל"נכתשה".
+ד. **עברית שאיש לא היה אומר**: תרגום מילולי שנשמע זר. "מעדיף את הצד של
+   הפלילים" במקום "נוטה לגנבה". תקן בלי לשנות משמעות.
+ה. שמות, מונחים ומספרים שאינם עקביים (שלוש בנות / שלושה בנים).
 
-לכל שגיאה החזר את השורה המתוקנת במלואה.
-אם אין שגיאות החזר מערך ריק. אל תשנה שורות תקינות ואל תשפר סגנון.
+שורה שמסומנת ב-⚠ נמצאה חשודה בבדיקה אוטומטית. בדוק אותה בתשומת לב, אבל
+אם היא נכונה — אל תיגע בה.
+
+אל תשנה זכר/נקבה: השאר את צורת הפנייה שבשורה גם כשאתה מנסח אותה מחדש.
+אל תשנה שורות תקינות ואל תשפר סגנון. כל תיקון הוא של שורה אחת, בלי להעביר
+תוכן לשורה שכנה, ובאורך של כתובית.
+
+לכל שגיאה החזר את השורה המתוקנת במלואה. אם אין שגיאות החזר מערך ריק.
 החזר JSON: {{"fixes": [{{"i": <אינדקס>, "he": "<עברית מתוקנת>", "why": "<הסיבה>"}}]}}"""
+
+
+def _doubt(segment: Segment, line: str) -> list[str]:
+    """למה השורה חשודה — מול המקור, ואם יש כתוביות באנגלית אז גם מולן."""
+    found = qa_checks.doubts(segment.text, line)
+    english = (getattr(segment, "refs", None) or {}).get("en", "")
+    if english:
+        found += [why for why in qa_checks.doubts(english, line)
+                  if why not in found]
+    return found
+
+
+def _sound_fix(segment: Segment, old: str, new: str) -> bool:
+    """תיקון שמותר לקבל: עברית נקייה, באורך של כתובית, בלי מספר שאבד."""
+    return (bool(cleanup.HEBREW.search(new)) and not cleanup.has_foreign(new)
+            and "**" not in new and "\n[" not in new
+            and len(new) <= max(len(old) * 2, len(segment.text) * 1.6, 24)
+            and not (lost_numbers(segment.text, new)
+                     and not lost_numbers(segment.text, old)))
 
 
 async def _bounded(coro, default: dict | None = None) -> dict:
@@ -1760,17 +1872,30 @@ async def _quality_pass(segments: list[Segment], lines: list[str], notes: str,
                         on_step=None) -> list[str]:
     """סריקת איכות בחלונות מקביליים, ואחריה תיקון ממוקד."""
     starts = list(range(0, len(segments), QUALITY_WINDOW))
+    suspicious = sum(bool(_doubt(segment, line))
+                     for segment, line in zip(segments, lines))
     done = 0
     lock = asyncio.Lock()
 
     async def one(start: int) -> list:
-        nonlocal done
         stop = min(start + QUALITY_WINDOW, len(segments))
-        paired = "\n".join(
-            f"[{i}] מקור: {segments[i].text}\n[{i}] עברית: {lines[i]}"
-            for i in range(start, stop) if lines[i]
-        )
-        prompt = _quality_prompt(notes, paired)
+        rows = []
+        for i in range(start, stop):
+            if not lines[i]:
+                continue
+            rows.append(_addressee_listing(segments, lines, [i]))
+            why = _doubt(segments[i], lines[i])
+            if why:
+                rows.append(f"[{i}] ⚠ {'; '.join(why)}")
+        def plain(numbers) -> str:
+            return "\n".join(f"[{i}] {segments[i].text} ⇒ {lines[i]}"
+                             for i in numbers if lines[i])
+
+        around = "\n".join(part for part in (
+            plain(range(max(0, start - QUALITY_CONTEXT), start)),
+            plain(range(stop, min(len(segments), stop + QUALITY_CONTEXT)))) if part)
+        prompt = _quality_prompt(notes, "\n".join(rows), around,
+                                 segments[start:stop])
         if not prompt:
             return []
         async def step() -> None:
@@ -1779,14 +1904,15 @@ async def _quality_pass(segments: list[Segment], lines: list[str], notes: str,
                 done += 1
                 if on_step:
                     await on_step(f"בודק איכות {done}/{len(starts)}",
-                                  ADDRESSEE_TO + (1.0 - ADDRESSEE_TO)
+                                  TRANSLATE_TO + (REVIEW_TO - TRANSLATE_TO)
                                   * done / max(1, len(starts)))
 
         try:
             # אותה תקרה כמו בהתאמת המגדר, ומאותה סיבה
             result = await asyncio.wait_for(
                 gemini.ask_json(CHECK_SYSTEM, prompt,
-                                schema=_QUALITY_SCHEMA, temperature=0.0),
+                                schema=_QUALITY_SCHEMA, temperature=0.0,
+                                thinking=config.REVIEW_THINKING, strong=True),
                 timeout=config.GEMINI_WINDOW_TIMEOUT)
         except (gemini.GeminiError, asyncio.TimeoutError) as exc:
             # חלון שנכשל לא מפיל את השאר. קודם כשל יחיד החזיר את כל
@@ -1800,18 +1926,24 @@ async def _quality_pass(segments: list[Segment], lines: list[str], notes: str,
         return (result.get("fixes") or []) if isinstance(result, dict) else []
 
     batches = await asyncio.gather(*(one(s) for s in starts))
-    applied = 0
+    applied = refused = 0
     for fix in (f for batch in batches for f in batch):
         try:
             idx = int(fix["i"])
             text = str(fix["he"]).strip()
         except (KeyError, TypeError, ValueError):
             continue
-        if 0 <= idx < len(lines) and text and text != lines[idx]:
-            log.info("תיקון [%d]: %s", idx, str(fix.get("why", ""))[:120])
-            lines[idx] = text
-            applied += 1
-    log.info("בדיקת האיכות רצה ב-%d חלונות ותיקנה %d שורות", len(starts), applied)
+        if not 0 <= idx < len(lines) or not text or text == lines[idx]:
+            continue
+        if not _sound_fix(segments[idx], lines[idx], text):
+            refused += 1
+            continue
+        log.info("תיקון [%d] (%s): %s ⇐ %s", idx, str(fix.get("why", ""))[:80],
+                 text[:45], lines[idx][:45])
+        lines[idx] = text
+        applied += 1
+    log.info("בדיקת המשמעות רצה ב-%d חלונות: %d שורות חשודות, תוקנו %d, "
+             "נדחו %d", len(starts), suspicious, applied, refused)
     return lines
 
 
@@ -1889,20 +2021,13 @@ _CAST_LINE = re.compile(r"^@דמויות:\s*(.+)$", re.MULTILINE)
 
 
 SPEAKER_SYSTEM = (
-    "אתה מנתח דוברים בתסריט. מזהה לכל דובר את מגדרו הדקדוקי בעברית, "
-    "ואת מגדר מי שהוא פונה אליו. חשוב: בעברית צורת זכר משמשת גם כצורה "
-    "גנרית, ולכן אל תסיק מגדר נמען מצורת הפנייה בטקסט — הסק אותו ממי "
-    "שבפועל נמצא בשיחה. כשאין די ראיות החזר \"לא ידוע\" ולא ניחוש."
+    "אתה מנתח דוברים בתסריט, ומזהה לכל דובר את מגדרו הדקדוקי בעברית לפי "
+    "מה שהוא אומר על עצמו. כשאין די ראיות החזר \"לא ידוע\" ולא ניחוש."
 )
 
 # כמה שורות לדגום מכל דובר. די בהן כדי להכריע מגדר, והן קטנות מספיק
 # כדי שכל הדוברים ייכנסו לקריאה אחת
 SPEAKER_SAMPLE = 12
-
-
-# הדוברים שזיהוי המגדר לא הכריע עליהם. מעבר מגדר הפנייה מטפל
-# בשורות שלהם בלבד, במקום לסרוק את כל הסרט בגלל דובר משני אחד
-_UNRESOLVED: set[str] = set()
 
 
 async def speaker_genders(segments: list[Segment], language: str,
@@ -1939,18 +2064,16 @@ async def speaker_genders(segments: list[Segment], language: str,
                 "id": {"type": "string"},
                 "gender": {"type": "string",
                            "enum": ["זכר", "נקבה", "לא ידוע"]},
-                "addressee": {"type": "string",
-                              "enum": ["זכר", "נקבה", "רבים", "לא ידוע"]},
             },
-            "required": ["id", "gender", "addressee"]}}},
+            "required": ["id", "gender"]}}},
         "required": ["speakers"],
     }
     try:
         answer = await gemini.ask_json(
             SPEAKER_SYSTEM,
-            f"שפת המקור: {language}\n\n{_cap(sample, 12_000)}\n\n"
-            "לכל דובר: מה מגדרו, ולאיזה מגדר הוא פונה ברוב דבריו?",
-            schema=schema)
+            f"שפת המקור: {language}\n\n{_cap(sample, 60_000, 'מגדר דוברים')}\n\n"
+            "לכל דובר: מה מגדרו? התווית היא חלק-אות, וכל תווית היא אדם אחר.",
+            schema=schema, strong=True)
     except Exception as exc:  # noqa: BLE001 — נופלים למסמך החקר
         log.warning("זיהוי מגדר הדוברים נכשל (%s) — נשארים על מסמך החקר", exc)
         return gender_table(notes), False
@@ -1962,28 +2085,33 @@ async def speaker_genders(segments: list[Segment], language: str,
         # המשתמש: "'str' object has no attribute 'get'" הפיל תרגום שלם
         if not isinstance(item, dict):
             continue
-        who = str(item.get("id", "")).strip()
+        who = str(item.get("id", "")).strip().removeprefix("דובר").strip()
         mine = str(item.get("gender", "")).strip()
-        theirs = str(item.get("addressee", "")).strip()
-        if not who or not mine:
+        if who not in speakers or not mine:
             continue
-        if mine == "לא ידוע" or theirs == "לא ידוע":
-            # דובר אחד שלא הוכרע הפך את sure ל-False, ואז מעבר מגדר
-            # הפנייה רץ על **כל** הכתוביות. נמדד אצל המשתמש: עשרים
-            # דקות על 656 כתוביות, בגלל שומר שאומר משפט אחד.
-            # הדובר נרשם, והמעבר יטפל בשורות שלו בלבד
+        if mine == "לא ידוע":
+            # לא נועצים "לא ידוע": השורה האישית והקול עדיין יכולים להכריע
             unresolved.add(who)
             sure = False
-        rows.append(f"דובר {who}: מדבר כ{mine}, פונה ל{theirs}")
+            continue
+        rows.append(f"{who}={mine}")
     if not rows:
-        return gender_table(notes), False
+        return "", False
     log.info("מגדר הדוברים נקבע מזיהוי הדוברים: %d דוברים, %s%s",
              len(rows), "ודאי" if sure else "חלקי",
              f" (לא הוכרעו: {', '.join(sorted(unresolved))})"
              if unresolved else "")
-    _UNRESOLVED.clear()
-    _UNRESOLVED.update(unresolved)
-    return " · ".join(rows)[:600], sure
+    return " · ".join(rows), sure
+
+
+def speaker_rows(row: str) -> list[tuple[str, str]]:
+    """"1-A=זכר · 1-B=נקבה" ← זוגות. מה שאינו בצורה הזאת נזרק."""
+    out = []
+    for part in re.split(r"\s*[·,]\s*", row or ""):
+        who, eq, gender = part.partition("=")
+        if eq and who.strip() and gender.strip() in ("זכר", "נקבה"):
+            out.append((who.strip(), gender.strip()))
+    return out
 
 
 def gender_table(notes: str) -> str:
@@ -1999,14 +2127,17 @@ def gender_table(notes: str) -> str:
         log.warning("אין שורת @מגדר במסמך החקר — התרגום ירוץ בלי "
                     "טבלת מגדר דוברים")
         return ""
-    row = " ".join(found.group(1).split())[:300]
+    row = " ".join(found.group(1).split())[:4000]
     if row.strip() in ("אין", "-", "—"):
         return ""
     return row
 
 
-def pinned_genders(notes: str) -> str:
+def pinned_genders(notes: str, segs: list[Segment] | None = None) -> str:
     """שתי שורות המגדר שנעוצות בראש כל קטע תרגום.
+
+    segs: שורות הקטע. נועצים רק את הדוברים שמדברים בו — טבלה של כל
+    הסרט היא עשרות שמות שרובם לא שם
 
     טבלת הדמויות קודמת בכוונה: היא לפי שם, ולכן עובדת גם בלי זיהוי
     דוברים, והיא זו שעונה על "אל מי פונים"
@@ -2016,6 +2147,11 @@ def pinned_genders(notes: str) -> str:
     if cast:
         rows.append("מגדר הדמויות (מחייב, לפי שם): " + cast)
     speakers = gender_table(notes)
+    here = {getattr(s, "speaker", "") for s in segs or []} - {""}
+    if here and speaker_rows(speakers):
+        speakers = ", ".join(f"{who}={gender}"
+                             for who, gender in speaker_rows(speakers)
+                             if who in here)
     if speakers:
         rows.append("מגדר הדוברים (מחייב): " + speakers)
     if not rows:
@@ -2042,7 +2178,7 @@ def cast_table(notes: str) -> str:
         log.warning("אין שורת @דמויות במסמך החקר — המגדר יישען על "
                     "הקשר בלבד, וזו הנקודה שבה הוא נשבר")
         return ""
-    return " ".join(found.group(1).split())[:400]
+    return " ".join(found.group(1).split())[:1500]
 
 
 def _cap(text: str, limit: int, what: str = "") -> str:

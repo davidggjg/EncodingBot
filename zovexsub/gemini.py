@@ -163,6 +163,7 @@ class Tally:
         self.quota_wait = 0.0     # שניות בהמתנה למפתח פנוי
         self.model_wait = 0.0     # שניות בהמתנה לתשובת המודל
         self.rate_limited = 0     # כמה פעמים חזר 429
+        self.models: dict[str, int] = {}   # איזה מודל ענה, וכמה פעמים
 
     def report(self, label: str) -> str:
         if not self.calls:
@@ -170,15 +171,14 @@ class Tally:
         return (f"{label}: {self.calls} קריאות · "
                 f"המתנה למפתח {self.quota_wait:.0f}ש · "
                 f"המתנה למודל {self.model_wait:.0f}ש · "
-                f"429: {self.rate_limited}")
+                f"429: {self.rate_limited} · "
+                + ", ".join(f"{name}×{count}"
+                            for name, count in self.models.items()))
 
 
 tally = Tally()
 
 _dead: set[tuple[str, str]] = set()
-# מודלים שכל המפתחות מיצו אותם כרגע. זה זמני: מכסה לדקה מתאפסת תוך
-# דקה, ולכן הרשימה מתרוקנת בין סבבים
-_exhausted: set[str] = set()
 # מפתח שגוגל דחתה לגמרי (401/403): פרויקט מושעה, חשבון שירות שנמחק,
 # מפתח שבוטל. נמדד אצל המשתמש: "The bound service account is deleted or
 # disabled" (ACCOUNT_STATE_INVALID) אחרי השעיית פרויקט — והשגיאה הפילה
@@ -201,6 +201,26 @@ REVOKED_MESSAGE = ("כל מפתחות ג'ימיני נדחו על ידי גוג�
                    "הפסולים עם /delkey והוסף מפתח תקין עם /addkey.")
 
 
+def _spent(name: str) -> bool:
+    """האם כל המפתחות מיצו את המודל הזה **ברגע זה**.
+
+    [STUCK_ON_WEAK] קודם זו הייתה רשימה שהתרוקנה רק כשכל השרשרת נכשלה.
+    המודל החלש כמעט תמיד ענה, ולכן היא לא התרוקנה: מכסה יומית שנגמרה
+    פעם אחת השאירה את כל התרגומים על flash-lite עד להפעלה מחדש של
+    השירות, גם ימים אחרי שהמכסה חזרה. עכשיו זה מחושב לפי השעון
+    """
+    now = time.monotonic()
+    keys = config.GEMINI_API_KEYS
+    return bool(keys) and all(
+        (name, key) in _dead or _blocked.get((name, key), 0.0) > now
+        for key in keys)
+
+
+def is_weak(name: str) -> bool:
+    """המודל שנשאר לסוף השרשרת: עונה תמיד, ומתרגם גרוע."""
+    return bool(name) and "lite" in name
+
+
 def _chain(model: str) -> list[str]:
     """שרשרת ירידה: המודל שביקשנו, ואחריו החלופות החלשות יותר."""
     options = [model, config.GEMINI_FALLBACK_MODEL, config.GEMINI_LAST_RESORT_MODEL]
@@ -210,6 +230,12 @@ def _chain(model: str) -> list[str]:
             seen.add(name)
             chain.append(name)
     return chain
+
+
+def strong_ready() -> bool:
+    """האם יש כרגע מודל טוב שהמכסה שלו לא נגמרה."""
+    return any(not _spent(_resolved.get(name, name))
+               for name in _chain(config.GEMINI_MODEL) if not is_weak(name))
 
 
 def _transient(message: str) -> bool:
@@ -227,20 +253,39 @@ def _transient(message: str) -> bool:
     return any(f"HTTP {code}" in message for code in range(500, 600))
 
 
-async def _call(model: str, body: dict, *, timeout: float = 300.0) -> dict:
+async def _call(model: str, body: dict, *, timeout: float = 300.0,
+                strong: bool = False, trace: dict | None = None) -> dict:
     """שולח את הבקשה, ויורד למודל הבא כשהנוכחי חסום או עמוס.
 
     כשכל המודלים חסומים במכסה לדקה, ההרצה לא נכשלת: מכסה כזו מתאפסת
     תוך דקה, ולכן ממתינים ומנסים את כל השרשרת שוב. קודם העבודה כולה
     מתה בגלל המתנה של שישים שניות.
     """
+    # strong: מכסה לדקה אינה סיבה לרדת למודל החלש — היא חוזרת תוך דקה.
+    # ממתינים לה, ויורדים רק כשהמכסה היומית של המודלים הטובים נגמרה
+    better = [name for name in _chain(model) if not is_weak(name)]
+    if strong and better and len(better) < len(_chain(model)):
+        for attempt in range(1, config.GEMINI_STRONG_ROUNDS + 1):
+            try:
+                return await _chain_once(model, body, timeout=timeout,
+                                         chain=better, trace=trace)
+            except GeminiError as exc:
+                if _all_revoked():
+                    raise
+                if not _transient(str(exc)) or attempt == config.GEMINI_STRONG_ROUNDS:
+                    log.warning("המודלים הטובים לא זמינים (%s) — יורדים "
+                                "למודל החלש", exc)
+                    break
+                wait = min(getattr(exc, "retry_after", 0.0) or 20.0,
+                           GEMINI_WAIT_CAP) * (1.0 + random.random() * 0.4)
+                _overloaded.clear()
+                await asyncio.sleep(wait)
     for attempt in range(1, config.GEMINI_ROUNDS + 1):
         try:
-            return await _chain_once(model, body, timeout=timeout)
+            return await _chain_once(model, body, timeout=timeout, trace=trace)
         except GeminiError as exc:
             if not _transient(str(exc)) or attempt == config.GEMINI_ROUNDS:
                 raise
-            _exhausted.clear()
             _overloaded.clear()
             # קודם ישנו כאן GEMINI_COOLDOWN שניות קבועות, שלא היה להן
             # שום קשר למה שגוגל ביקשה. היא מחזירה retryDelay במפורש —
@@ -259,20 +304,22 @@ async def _call(model: str, body: dict, *, timeout: float = 300.0) -> dict:
     raise GeminiError("כל המודלים נכשלו")
 
 
-async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict:
+async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
+                      chain: list[str] | None = None,
+                      trace: dict | None = None) -> dict:
     last_error = "לא ידוע"
     asked_wait = 0.0
 
     if _all_revoked():
         raise GeminiError(REVOKED_MESSAGE)
     web = await client()
-    chain = _chain(model)
+    chain = chain or _chain(model)
     now = time.monotonic()
     available = [m for m in chain if _overloaded.get(m, 0.0) <= now]
     for wanted in (available or chain):
         name = await _resolve(wanted)
-        if name in _exhausted or all(
-                (name, k) in _dead for k in config.GEMINI_API_KEYS):
+        if _spent(name):
+            last_error = f"{name}: מכסה יומית"
             continue
 
         # ארבעה ניסיונות קבועים לא הספיקו לסבב על שבעה מפתחות:
@@ -315,6 +362,9 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
 
             if resp.status_code == 200:
                 _pool.report_ok(key)
+                tally.models[name] = tally.models.get(name, 0) + 1
+                if trace is not None:
+                    trace["model"] = name
                 return resp.json()
 
             text = resp.text[:400]
@@ -398,11 +448,7 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0) -> dict
             raise GeminiError(f"Gemini HTTP {resp.status_code}: {text}")
 
         # אם כל המפתחות מיצו את המודל הזה, אין טעם לבדוק אותו שוב
-        now = time.monotonic()
-        if config.GEMINI_API_KEYS and all(
-            _blocked.get((name, key), 0.0) > now for key in config.GEMINI_API_KEYS
-        ):
-            _exhausted.add(name)
+        if _spent(name):
             log.warning("כל המפתחות מיצו את %s כרגע", name)
 
         log.warning("עובר למודל הבא אחרי %s", last_error)
@@ -448,8 +494,11 @@ def _drop_thinking(body: dict) -> bool:
 
 async def ask_json(system: str, user: str, *, schema: dict | None = None,
                    model: str | None = None, temperature: float = 0.2,
-                   thinking: str | None = None) -> object:
-    """שאלה שהתשובה שלה חייבת להיות JSON תקין."""
+                   thinking: str | None = None, strong: bool = False,
+                   trace: dict | None = None) -> object:
+    """שאלה שהתשובה שלה חייבת להיות JSON תקין.
+
+    strong: לא לרדת למודל החלש בגלל מכסה לדקה. trace["model"] — מי ענה"""
     gen: dict = {"temperature": temperature, "response_mime_type": "application/json",
                  "maxOutputTokens": 65536}
     if schema:
@@ -478,7 +527,8 @@ async def ask_json(system: str, user: str, *, schema: dict | None = None,
         "generationConfig": gen,
     }
     for attempt in range(2):
-        payload = await _call(model or config.GEMINI_MODEL, body)
+        payload = await _call(model or config.GEMINI_MODEL, body,
+                              strong=strong, trace=trace)
         parsed = _loose_json(_text_of(payload))
         if parsed is not None:
             return parsed
