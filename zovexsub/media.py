@@ -372,6 +372,34 @@ async def extract_audio(src: Path, dst: Path, track: int = 0) -> Path:
     return dst
 
 
+async def small_copy(source: Path, dst: Path, track: int = 0) -> Path:
+    """עותק זעיר של הסרט לצפייה של המודל: שני פריימים בשנייה וקול מונו.
+
+    המודל דוגם פריים אחד בשנייה, ולכן אין טעם ביותר. פריים מפתח בדיוק כל
+    שתי שניות (g=4, בלי פריימים נוספים בחיתוכים) — כך אפשר לגזור ממנו קטע
+    בלי קידוד נוסף, ושנייה 0 בקטע היא בדיוק השנייה שביקשנו
+    """
+    await _run([
+        "ffmpeg", "-nostdin", "-y", "-i", str(source),
+        "-map", "0:v:0", "-map", f"0:a:{max(0, track)}?", "-sn", "-dn",
+        "-vf", "fps=2,scale=-2:360", "-c:v", "libx264", "-preset", "veryfast",
+        "-crf", "32", "-g", "4", "-sc_threshold", "0", "-bf", "0",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(dst)])
+    return dst
+
+
+async def cut_copy(small: Path, start: float, end: float, dst: Path) -> bytes:
+    """גוזר קטע מהעותק הזעיר. start חייב להיות כפולה של 2."""
+    try:
+        await _run(["ffmpeg", "-nostdin", "-y", "-ss", f"{start:.3f}",
+                    "-i", str(small), "-t", f"{end - start:.3f}",
+                    "-c", "copy", str(dst)], timeout=120)
+        return dst.read_bytes()
+    finally:
+        dst.unlink(missing_ok=True)
+
+
 async def cut_audio(audio: Path, start: float, end: float, dst: Path) -> Path:
     """חותך קטע אודיו לבדיקה חוזרת."""
     await _run([

@@ -11,8 +11,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 
 from . import cleanup, config
 
@@ -44,42 +46,16 @@ async def fix(items: list[tuple[int, str, str]]) -> dict[int, str]:
     """items: (אינדקס, מקור, שורה שבורה). מחזיר אינדקס ← שורה מתוקנת."""
     if not items or not available():
         return {}
-    import httpx
     listing = "\n".join(f"[{i}] מקור: {src}\n[{i}] שבורה: {bad}"
                         for i, src, bad in items)
-    fixed: dict[int, str] = {}
-    last = ""
-    for model in config.GROQ_FIX_MODELS:
-        for key in config.GROQ_API_KEYS:
-            try:
-                async with httpx.AsyncClient(timeout=90) as client:
-                    answer = await client.post(
-                        URL, headers={"Authorization": f"Bearer {key}"},
-                        json={"model": model, "temperature": 0.2,
-                              "response_format": {"type": "json_object"},
-                              "messages": [
-                                  {"role": "system", "content": SYSTEM},
-                                  {"role": "user", "content": listing}]})
-                if answer.status_code in (429, 503):
-                    last = f"{model}: {answer.status_code}"
-                    continue
-                answer.raise_for_status()
-                body = answer.json()["choices"][0]["message"]["content"]
-                parsed = json.loads(body)
-                rows = parsed.get("lines", []) if isinstance(parsed, dict) else []
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    index, text = int(row.get("i", -1)), str(row.get("he", ""))
-                    if any(index == i for i, _, _ in items) and _accept(text):
-                        fixed[index] = text.strip()
-                log.info("Groq (%s) תיקן %d מתוך %d שורות שבורות",
-                         model, len(fixed), len(items))
-                return fixed
-            except Exception as exc:  # noqa: BLE001 — מנסים מפתח/מודל אחר
-                last = f"{model}: {str(exc)[:100]}"
-                continue
-    log.warning("תיקון Groq נכשל בכל המפתחות והמודלים (%s)", last)
+    rows = await _any(0, SYSTEM, listing, time.monotonic() + FIX_PATIENCE)
+    if rows is None:
+        log.warning("תיקון Groq נכשל בכל המפתחות והמודלים")
+        return {}
+    known = {i for i, _, _ in items}
+    fixed = {index: text for index, text in _rows(rows)
+             if index in known and _accept(text)}
+    log.info("Groq תיקן %d מתוך %d שורות שבורות", len(fixed), len(items))
     return fixed
 
 
@@ -104,6 +80,36 @@ def _close(old: str, new: str) -> bool:
     return ratio >= config.GROQ_PROOF_MIN_SIMILARITY or cleanup.has_foreign(old)
 
 
+class Busy(RuntimeError):
+    """מכסה או עומס. after = מתי Groq אמרה שאפשר לחזור."""
+
+    def __init__(self, message: str, after: float) -> None:
+        super().__init__(message)
+        self.after = after
+
+
+# (מודל, מפתח) ← מתי הוא פנוי שוב. לכל מודל ב-Groq מכסה משלו
+_rest: dict[tuple[str, str], float] = {}
+FIX_PATIENCE = 90.0
+
+
+def _after(answer) -> float:
+    """כמה להמתין אחרי 429, לפי הכותרת retry-after של Groq."""
+    try:
+        return max(1.0, float((getattr(answer, "headers", None) or {})
+                              .get("retry-after") or 20.0))
+    except (TypeError, ValueError):
+        return 20.0
+
+
+def _rows(rows) -> list[tuple[int, str]]:
+    out = []
+    for row in rows or []:
+        if isinstance(row, dict) and str(row.get("i", "")).strip().isdigit():
+            out.append((int(str(row["i"]).strip()), str(row.get("he", "")).strip()))
+    return out
+
+
 async def _ask(model: str, key: str, system: str, listing: str) -> list[dict]:
     import httpx
     async with httpx.AsyncClient(timeout=90) as client:
@@ -114,48 +120,83 @@ async def _ask(model: str, key: str, system: str, listing: str) -> list[dict]:
                   "messages": [{"role": "system", "content": system},
                                {"role": "user", "content": listing}]})
     if answer.status_code in (429, 503):
-        raise RuntimeError(f"{model}: {answer.status_code}")
+        raise Busy(f"{model}: {answer.status_code}", _after(answer))
     answer.raise_for_status()
     body = answer.json()["choices"][0]["message"]["content"]
     parsed = json.loads(body)
     return parsed.get("lines", []) if isinstance(parsed, dict) else []
 
 
+async def _any(number: int, system: str, listing: str,
+               until: float) -> list[dict] | None:
+    """שואל את מי שפנוי, וממתין לתורו כשכולם במכסה. None = לא נענה בזמן.
+
+    [GROQ_TWO_QUOTAS] מנה אי-זוגית מתחילה במודל השני, ולכן שתי המכסות
+    עובדות יחד במקום שאחת תישרף והשנייה תחכה. קודם המתנו שתי שניות
+    קבועות אחרי 429, והמנה ויתרה בשקט אחרי סבב אחד על המפתחות
+    """
+    pairs = [(model, key) for key in config.GROQ_API_KEYS
+             for model in config.GROQ_FIX_MODELS]
+    if not pairs:
+        return None
+    turn = number % len(pairs)
+    pairs = pairs[turn:] + pairs[:turn]
+    failures = 0
+    while failures < 2 * len(pairs):
+        now = time.monotonic()
+        free = [pair for pair in pairs if _rest.get(pair, 0.0) <= now]
+        if not free:
+            wait = min(_rest[pair] for pair in pairs) - now
+            if now + wait >= until:
+                return None
+            await asyncio.sleep(wait + 0.2)
+            continue
+        if now >= until:
+            return None
+        model, key = free[0]
+        try:
+            return await asyncio.wait_for(
+                _ask(model, key, system, listing), timeout=until - now)
+        except Busy as exc:
+            _rest[(model, key)] = time.monotonic() + exc.after
+            log.debug("Groq עמוס: %s, חוזר בעוד %.0f שניות", exc, exc.after)
+        except Exception as exc:  # noqa: BLE001 — מפתח/מודל אחר
+            failures += 1
+            _rest[(model, key)] = time.monotonic() + 5.0
+            log.debug("Groq: %s", str(exc)[:100])
+    return None
+
+
 async def proofread(lines: list[str], sources: list[str]) -> dict[int, str]:
     """Groq עובר על כל השורות במנות, ומחזיר רק תיקונים נקודתיים בטוחים."""
     if not lines or not available() or not config.GROQ_PROOFREAD:
         return {}
-    import asyncio
     size = max(20, config.GROQ_PROOF_BATCH)
     batches = [list(range(i, min(i + size, len(lines))))
                for i in range(0, len(lines), size)]
     gate = asyncio.Semaphore(max(1, len(config.GROQ_API_KEYS)) * 2)
     fixed: dict[int, str] = {}
 
+    until = time.monotonic() + config.GROQ_PROOF_TIMEOUT
+    skipped: list[int] = []
+
     async def one(number: int, indices: list[int]) -> None:
         listing = "\n".join(f"[{i}] מקור: {sources[i]}\n[{i}] עברית: {lines[i]}"
                             for i in indices)
-        keys = config.GROQ_API_KEYS
         async with gate:
-            for attempt in range(len(config.GROQ_FIX_MODELS) * len(keys)):
-                model = config.GROQ_FIX_MODELS[attempt // len(keys)]
-                key = keys[(number + attempt) % len(keys)]
-                try:
-                    rows = await _ask(model, key, PROOF_SYSTEM, listing)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("הגהת Groq: %s", str(exc)[:100])
-                    await asyncio.sleep(2)
-                    continue
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    index, text = int(row.get("i", -1)), str(row.get("he", "")).strip()
-                    if (index in indices and text != lines[index]
-                            and _accept(text) and _close(lines[index], text)):
-                        fixed[index] = text
-                return
+            rows = await _any(number, PROOF_SYSTEM, listing, until)
+        if rows is None:
+            skipped.append(number)
+            return
+        for index, text in _rows(rows):
+            if (index in indices and text != lines[index]
+                    and _accept(text) and _close(lines[index], text)):
+                fixed[index] = text
 
     await asyncio.gather(*(one(n, b) for n, b in enumerate(batches)))
+    if skipped:
+        log.warning("הגהת Groq: %d מתוך %d מנות לא נבדקו (מכסה)",
+                    len(skipped), len(batches))
     if fixed:
         sample = " · ".join(f"{lines[i][:25]} ← {fixed[i][:25]}"
                             for i in list(fixed)[:6])
@@ -192,7 +233,6 @@ async def edit(lines: list[str], sources: list[str]) -> dict[int, str]:
     """
     if not lines or not available() or not config.GROQ_EDIT:
         return {}
-    import asyncio
     size = max(20, config.GROQ_EDIT_BATCH)
     batches = [list(range(i, min(i + size, len(lines))))
                for i in range(0, len(lines), size)]
@@ -200,40 +240,37 @@ async def edit(lines: list[str], sources: list[str]) -> dict[int, str]:
     fixed: dict[int, str] = {}
     reasons: dict[int, str] = {}
 
+    until = time.monotonic() + config.GROQ_EDIT_TIMEOUT
+    skipped: list[int] = []
+
     async def one(number: int, indices: list[int]) -> None:
         listing = "\n".join(f"[{i}] מקור: {sources[i]}\n[{i}] עברית: {lines[i]}"
                             for i in indices)
-        keys = config.GROQ_API_KEYS
         async with gate:
-            for attempt in range(len(config.GROQ_FIX_MODELS) * len(keys) * 2):
-                model = config.GROQ_FIX_MODELS[(attempt // len(keys)) % len(config.GROQ_FIX_MODELS)]
-                key = keys[(number + attempt) % len(keys)]
-                try:
-                    rows = await _ask(model, key, EDIT_SYSTEM, listing)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("עריכת Groq: %s", str(exc)[:100])
-                    await asyncio.sleep(3 + attempt)
-                    continue
-                mine = {}
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    index = int(row.get("i", -1)) if str(row.get("i", "")).lstrip("-").isdigit() else -1
-                    text = str(row.get("he", "")).strip()
-                    old = lines[index] if index in indices else ""
-                    if (old and text != old and _accept(text)
-                            and len(text) <= max(len(old) * 1.6, len(old) + 12)):
-                        mine[index] = text
-                        reasons[index] = str(row.get("why", ""))[:60]
-                # תקרה למנה: יותר מדי שינויים = תרגום מחדש, לא עריכה
-                if len(mine) <= max(3, int(len(indices) * config.GROQ_EDIT_MAX_SHARE)):
-                    fixed.update(mine)
-                else:
-                    log.warning("עריכת Groq רצתה לשנות %d מתוך %d שורות במנה — "
-                                "נדחה (זו לא עריכה)", len(mine), len(indices))
-                return
+            rows = await _any(number, EDIT_SYSTEM, listing, until)
+        if rows is None:
+            skipped.append(number)
+            return
+        why = {str(row.get("i", "")).strip(): str(row.get("why", ""))[:60]
+               for row in rows if isinstance(row, dict)}
+        mine = {}
+        for index, text in _rows(rows):
+            old = lines[index] if index in indices else ""
+            if (old and text != old and _accept(text)
+                    and len(text) <= max(len(old) * 1.6, len(old) + 12)):
+                mine[index] = text
+                reasons[index] = why.get(str(index), "")
+        # תקרה למנה: יותר מדי שינויים = תרגום מחדש, לא עריכה
+        if len(mine) <= max(3, int(len(indices) * config.GROQ_EDIT_MAX_SHARE)):
+            fixed.update(mine)
+        else:
+            log.warning("עריכת Groq רצתה לשנות %d מתוך %d שורות במנה — "
+                        "נדחה (זו לא עריכה)", len(mine), len(indices))
 
     await asyncio.gather(*(one(n, b) for n, b in enumerate(batches)))
+    if skipped:
+        log.warning("עריכת Groq: %d מתוך %d מנות לא נבדקו (מכסה)",
+                    len(skipped), len(batches))
     if fixed:
         sample = " · ".join(f"{lines[i][:22]} ← {fixed[i][:22]} ({reasons.get(i, '')})"
                             for i in list(fixed)[:6])

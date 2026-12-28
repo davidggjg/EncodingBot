@@ -243,11 +243,15 @@ async def run(source: Path, work: Path, *, progress: Progress,
         async def on_translate(note: str, fraction: float) -> None:
             await stage.show(fraction, note=note)
 
+        footage = _footage(source, work, track)
+        if footage:
+            background.append(footage)
+
         try:
             lines, notes = await hebrew.build_hebrew(
                 transcript.segments, transcript.language,
                 on_step=on_translate, title=stt_title_hint(source).rstrip("."),
-                measured=measured, research=research)
+                measured=measured, research=research, footage=footage)
         except hebrew.PartialTranslation as exc:
             try:
                 exc.draft = save_draft(source, srt.build_cues(
@@ -330,6 +334,17 @@ async def run(source: Path, work: Path, *, progress: Progress,
                 task.cancel()
 
 
+def _footage(source: Path, work: Path, track: int) -> "asyncio.Task | None":
+    """[WATCH_SCENE] מתחיל להכין את העותק המוקטן, במקביל לתרגום."""
+    if not config.ADDRESSEE_VIDEO:
+        return None
+    task = asyncio.create_task(
+        media.small_copy(source, work / "small.mp4", track))
+    # אם העבודה נפלה לפני שמישהו שאל — שלא יירשם "exception never retrieved"
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return task
+
+
 async def _renumbered(research: "asyncio.Future", moved: dict[int, int]) -> str:
     """מחכה לחקר שרץ ברקע ומתאים את מספרי השורות בו למספור הסופי."""
     notes = await research
@@ -400,6 +415,7 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
             hebrew.numbered_text(segments), "auto", None,
             stt_title_hint(source).rstrip("."),
             budget=config.RESEARCH_EARLY_BUDGET))
+    footage = None
     try:
         # סריקת האודיו — רק לדוברים. כשל כאן אינו מפיל את העבודה: בלי
         # תוויות דובר התרגום עדיין רץ, רק שהמגדר חוזר להישען על ההקשר
@@ -472,11 +488,12 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
         async def on_step(note: str, fraction: float) -> None:
             await progress(f"🇮🇱 מתרגם · {note} · {fraction * 100:.0f}%")
 
+        footage = _footage(source, work, track)
         try:
             lines, _ = await hebrew.build_hebrew(
                 segments, language or "auto", on_step=on_step,
                 title=stt_title_hint(source).rstrip("."), measured=measured,
-                research=research)
+                research=research, footage=footage)
         except hebrew.PartialTranslation as exc:
             exc.draft = save_draft(source, [
                 srt.Cue(index=i + 1, start=cue.start, end=cue.end,
@@ -500,8 +517,9 @@ async def translate_given(source: Path, srt_path: Path, work: Path,
         idiom.remember_ours(lines, source=source.name)
         return target
     finally:
-        if research is not None and not research.done():
-            research.cancel()
+        for task in (research, footage):
+            if task is not None and not task.done():
+                task.cancel()
 
 
 def _carry_speakers(given: list[Segment], heard: list[Segment]) -> int:

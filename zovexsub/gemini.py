@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import random
@@ -11,7 +12,7 @@ import time
 import httpx
 
 from . import config
-from .keypool import KeyPool, shared_budget
+from .keypool import AllKeysBusy, KeyPool, shared_budget
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,18 @@ def _retry_delay(payload: str) -> float:
     """כמה זמן גוגל מבקשת להמתין. היא מחזירה את זה במפורש בתשובה."""
     match = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', payload)
     return float(match.group(1)) if match else 0.0
+
+
+def _until_reset() -> float:
+    """שניות עד חצות בשעון קליפורניה — אז המכסה היומית מתאפסת (התיעוד)."""
+    import datetime as _dt
+    try:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo("America/Los_Angeles")
+    except Exception:  # noqa: BLE001 — אין מאגר אזורי זמן על השרת
+        zone = _dt.timezone(_dt.timedelta(hours=-8))
+    here = _dt.datetime.now(zone)
+    return 86400.0 - (here.hour * 3600 + here.minute * 60 + here.second) + 60.0
 
 
 class GeminiError(RuntimeError):
@@ -127,6 +140,12 @@ async def _resolve(model: str) -> str:
         if model in names:
             _resolved[model] = model
             return model
+        if model in config.GEMINI_STRONG_MODELS:
+            # שם מפורש ברשימה: אין לו תחליף, פשוט עוברים לבא אחריו.
+            # הניחוש שלמטה היה הופך את gemini-helium ל-pro, שאינו חינמי
+            log.info("המודל %s אינו בחשבון — מדלגים עליו", model)
+            _resolved[model] = ""
+            return ""
         candidates = [n for n in names if family in n] or names
         if not candidates:
             return model
@@ -212,8 +231,17 @@ def _spent(name: str) -> bool:
     now = time.monotonic()
     keys = config.GEMINI_API_KEYS
     return bool(keys) and all(
-        (name, key) in _dead or _blocked.get((name, key), 0.0) > now
+        (name, key) in _dead or _is_revoked(key)
+        or _blocked.get((name, key), 0.0) > now
         for key in keys)
+
+
+def _minute_left(name: str) -> float:
+    """כמה שניות עד שהמודל חוזר, אם הוא חסום רק במכסה לדקה. אחרת 0."""
+    now = time.monotonic()
+    left = [_blocked[(name, key)] - now for key in config.GEMINI_API_KEYS
+            if (name, key) not in _dead and _blocked.get((name, key), 0.0) > now]
+    return min(left) if left and min(left) <= LONG_WAIT else 0.0
 
 
 def is_weak(name: str) -> bool:
@@ -223,7 +251,13 @@ def is_weak(name: str) -> bool:
 
 def _chain(model: str) -> list[str]:
     """שרשרת ירידה: המודל שביקשנו, ואחריו החלופות החלשות יותר."""
-    options = [model, config.GEMINI_FALLBACK_MODEL, config.GEMINI_LAST_RESORT_MODEL]
+    options = [model]
+    if model in config.GEMINI_STRONG_MODELS:
+        options += [name for name in config.GEMINI_STRONG_MODELS if name != model]
+        options.append(config.GEMINI_MODEL)
+    else:
+        options += config.GEMINI_STRONG_MODELS
+    options += [config.GEMINI_FALLBACK_MODEL, config.GEMINI_LAST_RESORT_MODEL]
     seen, chain = set(), []
     for name in options:
         if name and name not in seen:
@@ -234,8 +268,9 @@ def _chain(model: str) -> list[str]:
 
 def strong_ready() -> bool:
     """האם יש כרגע מודל טוב שהמכסה שלו לא נגמרה."""
-    return any(not _spent(_resolved.get(name, name))
-               for name in _chain(config.GEMINI_MODEL) if not is_weak(name))
+    real = [_resolved.get(name, name) for name in _chain(config.GEMINI_MODEL)
+            if not is_weak(name)]
+    return any(name and not _spent(name) for name in real)
 
 
 def _transient(message: str) -> bool:
@@ -308,35 +343,63 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
                       chain: list[str] | None = None,
                       trace: dict | None = None) -> dict:
     last_error = "לא ידוע"
-    asked_wait = 0.0
+    # מודל אחד שחסום רק לדקה מספיק כדי שיהיה טעם לחכות, גם אם האחרון
+    # בשרשרת נפל על משהו סופי
+    minute_waits: list[float] = []
 
     if _all_revoked():
         raise GeminiError(REVOKED_MESSAGE)
+    original = body
     web = await client()
     chain = chain or _chain(model)
     now = time.monotonic()
     available = [m for m in chain if _overloaded.get(m, 0.0) <= now]
+    # לחיפוש מכסה נפרדת וקטנה, משותפת לכל המודלים: אין טעם לעבור את כולם
+    searching = bool(body.get("tools"))
+    tried: set[str] = set()
+    asked = 0
     for wanted in (available or chain):
         name = await _resolve(wanted)
-        if _spent(name):
-            last_error = f"{name}: מכסה יומית"
+        # שני שמות יכולים להיות אותו מודל (הכינוי latest)
+        if not name or name in tried:
             continue
+        tried.add(name)
+        if _spent(name):
+            left = _minute_left(name)
+            if left:
+                minute_waits.append(left)
+            last_error = f"{name}: מכסה {'לדקה' if left else 'יומית'}"
+            continue
+        if searching and asked >= 2:
+            break
+        asked += 1
+        # עותק לכל מודל: שדה שמודל אחד דחה לא נעלם גם מהבאים אחריו
+        body = copy.deepcopy(original)
 
         # ארבעה ניסיונות קבועים לא הספיקו לסבב על שבעה מפתחות:
         # המודל ננטש לפני שחלקם בכלל נוסו. התקרה גדלה עם המאגר
         attempt, skipped = 0, 0
-        budget = max(4, 2 * len(config.GEMINI_API_KEYS))
+
+        def usable(key: str, name: str = name) -> bool:
+            return not ((name, key) in _dead or _is_revoked(key)
+                        or _blocked.get((name, key), 0.0) > time.monotonic())
+        budget = max(4, (1 if searching else 2) * len(config.GEMINI_API_KEYS))
         while attempt < budget:
             global _waiting_for_key
             _waited = time.monotonic()
             _waiting_for_key += 1
             try:
-                key = await _pool.wait_for_free()
+                key = await _pool.wait_for_free(usable=usable)
+            except AllKeysBusy:
+                # המכסה נגמרה תוך כדי הסבב: הסיבה כבר רשומה, ואסור לכסות
+                # אותה ב"עמוס" — זה היה שולח להמתין למכסה יומית
+                if not _spent(name):
+                    last_error = f"{name}: כל המפתחות עמוסים"
+                break
             finally:
                 _waiting_for_key -= 1
             tally.quota_wait += time.monotonic() - _waited
-            if (_blocked.get((name, key), 0.0) > time.monotonic()
-                    or (name, key) in _dead or _is_revoked(key)):
+            if not usable(key):
                 # המפתח הזה מיצה את המודל הזה; ננסה מפתח אחר. דילוג
                 # אינו ניסיון — קודם הוא שרף אחד מארבעת הניסיונות
                 # בלי לשלוח בקשה, והמודל ננטש אף שהיה מפתח פנוי
@@ -372,7 +435,7 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
             if resp.status_code == 429:
                 tally.rate_limited += 1
                 # "limit: 0" = המודל חסום לתוכנית הזו, לא עומס רגעי
-                if "limit: 0" in text:
+                if re.search(r"limit: 0\b", resp.text):
                     _dead.add((name, key))
                     log.warning("%s חסום עבור %s — מנסה מפתח אחר",
                                 name, _pool.mask(key))
@@ -385,7 +448,14 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
                     continue
 
                 wait = _retry_delay(resp.text)
-                asked_wait = wait or asked_wait
+                if searching:
+                    # המכסה שנגמרה היא של החיפוש, לא של המודל עצמו
+                    last_error = "מכסת החיפוש"
+                    continue
+                # גוגל מחזירה גם על מכסה יומית "נסה שוב בעוד 30 שניות".
+                # מה שמעיד הוא שם המכסה, ולא זמן ההמתנה
+                if "PerDay" in resp.text:
+                    wait = max(wait, _until_reset())
                 if wait > LONG_WAIT:
                     # מכסה יומית של המפתח הזה במודל הזה. המפתח עצמו
                     # עדיין טוב למודלים אחרים, אז לא מקררים אותו כולו
@@ -395,9 +465,11 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
                     last_error = f"{name}: מכסה יומית"
                     continue
 
-                # הגבלת קצב לדקה: גוגל אומרת כמה להמתין, ואין טעם
-                # לקרר את המפתח הרבה מעבר לזה
-                _pool.penalize(key, wait or 15)
+                # הגבלת קצב לדקה, גם היא של המודל הזה בלבד. קודם המפתח
+                # כולו נכנס לקירור, ולא היה אפשר לפנות בו למודל חזק אחר
+                _blocked[(name, key)] = time.monotonic() + (wait or 15.0)
+                if _pool.shared is not None:
+                    _pool.shared.throttle(time.monotonic())
                 last_error = f"{name}: מכסה לדקה"
                 # קודם ישנו כאן תמיד, גם כשמפתחות אחרים עמדו פנויים.
                 # wait_for_free כבר ממתין רק כשאין אף מפתח זמין
@@ -417,9 +489,11 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
             if resp.status_code == 404:
                 _resolved.pop(wanted, None)
                 refreshed = await _resolve(wanted)
-                if refreshed != name:
+                if refreshed and refreshed != name:
                     name = refreshed
                     continue
+                if wanted in config.GEMINI_STRONG_MODELS:
+                    _resolved[wanted] = ""      # ברשימה אבל לא נגיש: לא חוזרים
                 last_error = f"{name} לא קיים"
                 break
 
@@ -430,6 +504,12 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
                 # מודל ואותו מפתח. אותה גישה כמו נפילת ה-cover
                 # בשליחת וידאו, ששם הצילה את המסירה
                 log.info("%s אינו מכיר thinkingConfig — ממשיכים בלעדיו", name)
+                continue
+
+            if resp.status_code == 403 and re.search(r"\bmodel\b", text, re.I):
+                # הסירוב הוא למודל הזה, לא למפתח: שאר המודלים פתוחים בו
+                _blocked[(name, key)] = time.monotonic() + REVOKE_REST
+                last_error = f"{name} אינו פתוח במפתח"
                 continue
 
             if resp.status_code in (401, 403) or (
@@ -445,18 +525,26 @@ async def _chain_once(model: str, body: dict, *, timeout: float = 300.0,
                 last_error = "מפתח נדחה"
                 continue
 
-            raise GeminiError(f"Gemini HTTP {resp.status_code}: {text}")
+            # בקשה שמודל אחד דחה (שדה, אורך, וידאו) יכולה להתקבל בבא
+            # אחריו. קודם דחייה אחת כאן הפילה את הקריאה כולה
+            last_error = f"Gemini HTTP {resp.status_code}: {text}"
+            break
 
         # אם כל המפתחות מיצו את המודל הזה, אין טעם לבדוק אותו שוב
         if _spent(name):
             log.warning("כל המפתחות מיצו את %s כרגע", name)
+            left = _minute_left(name)
+            if left:
+                minute_waits.append(left)
 
         log.warning("עובר למודל הבא אחרי %s", last_error)
 
     # ההמתנה שגוגל ביקשה עולה עם הכשל, כדי ש-_call יכבד אותה ולא
     # ינחש מספר קבוע
+    if minute_waits and "מכסה לדקה" not in last_error:
+        last_error += " (ויש מודל במכסה לדקה)"
     raise GeminiError(f"כל המודלים נכשלו — {last_error}",
-                      retry_after=asked_wait)
+                      retry_after=min(minute_waits, default=0.0))
 
 
 def _text_of(payload: dict) -> str:
@@ -492,12 +580,26 @@ def _drop_thinking(body: dict) -> bool:
     return False
 
 
+def _video_part(clip: bytes) -> list[dict]:
+    """השדות אומתו מול סכמת ה-API הרשמית (discovery v1beta).
+
+    STATIC במפורש: gemini-helium בוחר אחרת בעצמו איך לצפות, ואנחנו צריכים
+    שכל שנייה בקטע תיכנס, כי לכל שנייה יש שורה"""
+    if not clip:
+        return []
+    import base64
+    return [{"inlineData": {"mimeType": "video/mp4",
+                            "data": base64.b64encode(clip).decode()},
+             "mediaProcessing": "STATIC"}]
+
+
 async def ask_json(system: str, user: str, *, schema: dict | None = None,
                    model: str | None = None, temperature: float = 0.2,
                    thinking: str | None = None, strong: bool = False,
-                   trace: dict | None = None) -> object:
+                   trace: dict | None = None, clip: bytes = b"") -> object:
     """שאלה שהתשובה שלה חייבת להיות JSON תקין.
 
+    clip: קטע וידאו קצר (mp4) שמצורף לפני השאלה.
     strong: לא לרדת למודל החלש בגלל מכסה לדקה. trace["model"] — מי ענה"""
     gen: dict = {"temperature": temperature, "response_mime_type": "application/json",
                  "maxOutputTokens": 65536}
@@ -523,7 +625,7 @@ async def ask_json(system: str, user: str, *, schema: dict | None = None,
         gen["thinkingConfig"] = {"thinkingLevel": level}
     body = {
         "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "contents": [{"role": "user", "parts": _video_part(clip) + [{"text": user}]}],
         "generationConfig": gen,
     }
     for attempt in range(2):

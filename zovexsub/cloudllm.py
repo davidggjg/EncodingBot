@@ -52,10 +52,11 @@ def providers() -> list[Provider]:
             out.append(Provider(f"OpenRouter/{model.split('/')[-1]}",
                                 "https://openrouter.ai/api/v1/chat/completions",
                                 config.OPENROUTER_API_KEYS[0], model))
-    if config.GROQ_API_KEYS and config.GROQ_TRANSLATE_MODEL:
-        out.append(Provider(f"Groq/{config.GROQ_TRANSLATE_MODEL.split('/')[-1]}",
-                            "https://api.groq.com/openai/v1/chat/completions",
-                            config.GROQ_API_KEYS[0], config.GROQ_TRANSLATE_MODEL))
+    for model in (m.strip() for m in config.GROQ_TRANSLATE_MODEL.split(",")):
+        if model and config.GROQ_API_KEYS:
+            out.append(Provider(f"Groq/{model.split('/')[-1]}",
+                                "https://api.groq.com/openai/v1/chat/completions",
+                                config.GROQ_API_KEYS[0], model))
     now = time.monotonic()
     return [p for p in out if _rest.get(p.name, 0.0) <= now]
 

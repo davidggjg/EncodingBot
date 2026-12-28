@@ -158,26 +158,33 @@ class KeyPool:
     def mask(key: str) -> str:
         return f"{key[:6]}…{key[-4:]}" if len(key) > 12 else "key"
 
-    async def acquire(self) -> str:
-        """מחזיר את המפתח הפנוי הבא, או זורק AllKeysBusy."""
+    async def acquire(self, usable=None) -> str:
+        """מחזיר את המפתח הפנוי הבא, או זורק AllKeysBusy.
+
+        usable: סינון של הקורא (למשל "המודל הזה לא נגמר במפתח"). בלעדיו
+        מפתח שאי אפשר להשתמש בו היה נבחר, ומבזבז מקום במכסה לדקה"""
         async with self._lock:
             now = time.monotonic()
             for _ in range(len(self._keys)):
                 key = self._keys[self._i % len(self._keys)]
                 self._i += 1
+                if usable is not None and not usable(key):
+                    continue
                 if self._until.get(key, 0.0) <= now and self._room(key, now):
                     self._charge(key, now)
                     return key
             raise AllKeysBusy(self.name)
 
-    async def wait_for_free(self, timeout: float = 180.0) -> str:
+    async def wait_for_free(self, timeout: float = 180.0, usable=None) -> str:
         """כמו acquire, אבל ממתין עד שמפתח משתחרר."""
         deadline = time.monotonic() + timeout
         while True:
             try:
-                return await self.acquire()
+                return await self.acquire(usable)
             except AllKeysBusy:
-                if time.monotonic() >= deadline:
+                if (time.monotonic() >= deadline or (
+                        usable is not None
+                        and not any(usable(key) for key in self._keys))):
                     raise
                 # ממתינים עד שמשהו באמת משתחרר: או סוף קירור, או
                 # יציאה של בקשה ישנה מחלון הדקה. בלי החישוב השני

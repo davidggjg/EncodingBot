@@ -147,11 +147,14 @@ GROQ_EDIT = os.getenv("GROQ_EDIT", "1") != "0"
 GROQ_EDIT_BATCH = _int("GROQ_EDIT_BATCH", 60)
 GROQ_EDIT_MAX_SHARE = float(os.getenv("GROQ_EDIT_MAX_SHARE") or 0.25)
 GROQ_EDIT_TIMEOUT = float(os.getenv("GROQ_EDIT_TIMEOUT") or 360)
+# שני המודלים חינמיים ב-Groq לצמיתות, ולכל אחד מכסה משלו (הטבלה הרשמית,
+# דצמבר 2026: 10 בקשות לדקה, 100 ביום, 8K אסימונים לדקה — לכל מודל).
+# llama-3.3-70b-versatile נסגר ב-16.8.2026. ה-API הרשמי של OpenAI בתשלום,
+# ולכן אינו בשימוש; gpt-oss רץ אצל Groq בלי תשלום
 GROQ_FIX_MODELS = [m.strip() for m in (os.getenv("GROQ_FIX_MODELS")
-                   or "qwen/qwen3.8-27b,llama-3.3-70b-versatile").split(",")
-                   # בלי מודלים של OpenAI, גם כשהם פתוחים — החלטת בעל הבוט
-                   if m.strip() and not m.strip().startswith("openai/")
-                   ] or ["qwen/qwen3.8-27b"]
+                   or "openai/gpt-oss-120b,qwen/qwen3.8-27b").split(",")
+                   if m.strip() and "llama-3.3-70b" not in m
+                   ] or ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
 # כמה סבלנות לתת לתקלה זמנית אצל הספק לפני שמנסים דרך אחרת
 STT_ATTEMPTS = _int("STT_ATTEMPTS", 10)
 # כמה קטעים לתמלל במקביל. 0 = לפי מספר המפתחות. כל קטע תופס מפתח אחר,
@@ -163,6 +166,22 @@ GEMINI_FALLBACK_STT = (os.getenv("GEMINI_FALLBACK_STT", "1") or "1") not in ("0"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-pro-latest")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-flash-latest")
 GEMINI_LAST_RESORT_MODEL = os.getenv("GEMINI_LAST_RESORT_MODEL", "gemini-flash-lite-latest")
+# [STRONG_CHAIN] המודלים החזקים שגוגל נותנת בחינם. המכסה היא לכל מודל
+# בנפרד (שם המכסה: PerDayPerProjectPerModel), ולכן חמישה מודלים הם חמש
+# מכסות. קודם הבוט הכיר אחד מהם, וכשהוא נגמר ירד ישר ל-flash-lite.
+# הסדר: החזק ביותר ראשון. שם שאינו קיים בחשבון פשוט מדולג
+GEMINI_STRONG_MODELS = [m.strip() for m in (
+    os.getenv("GEMINI_STRONG_MODELS")
+    or "gemini-helium,gemini-4-hydrogen,gemini-3.8-flash,"
+       "gemini-3.6-flash,gemini-3-flash-preview").split(",") if m.strip()]
+# "flash-latest" הוא כינוי שגוגל מזיזה, ובפעם האחרונה שתועד הצביע לחלש
+# שברשימה. .env ישן שמבקש אותו לא ישים אותו לפני כל האחרים
+if GEMINI_MODEL == "gemini-flash-latest" and GEMINI_STRONG_MODELS:
+    GEMINI_MODEL = GEMINI_STRONG_MODELS[0]
+# מי ראשון בכל שלב. הבודק שונה מהמתרגם בכוונה: מודל נוטה לאשר את מה
+# שהוא עצמו כתב (Panickssery ואחרים, NeurIPS 2024). וכך גם המכסות מתחלקות
+REVIEW_MODEL = os.getenv("REVIEW_MODEL") or "gemini-4-hydrogen"
+LIGHT_MODEL = os.getenv("LIGHT_MODEL") or "gemini-3.6-flash"
 # כמה חלונות תרגום במקביל. כל חלון עומד בפני עצמו — ההקשר שלו נלקח
 # מהמקור ולא מתרגום קודם — ולכן אפשר להריץ אותם במקביל
 TRANSLATE_PARALLEL = _int("TRANSLATE_PARALLEL", 0)
@@ -1078,8 +1097,16 @@ ADDRESSEE_HEDGE_AFTER = float(os.getenv("ADDRESSEE_HEDGE_AFTER") or 150)
 # לא. נמדד על אותו סרט: במעבר ל-3.8-flash עם LOW צורות הזכר עלו
 # מ-52 ל-76 בעוד שתי הדמויות נשים. הוא גם 23 קריאות מתוך מאות,
 # ולכן מודל יקר כאן כמעט אינו עולה בזמן
-ADDRESSEE_MODEL = os.getenv("ADDRESSEE_MODEL", "")
+ADDRESSEE_MODEL = os.getenv("ADDRESSEE_MODEL") or "gemini-3.8-flash"
 ADDRESSEE_THINKING = (os.getenv("ADDRESSEE_THINKING") or "HIGH").strip().upper()
+# [WATCH_SCENE] מעבר הפנייה מקבל גם את הסצנה עצמה, תמונה וקול מוקטנים.
+# אל מי פונים לרוב לא כתוב בטקסט, אבל רואים אותו. בלי קריאות נוספות: הקטע
+# מצורף לאותה בקשה. כשאין וידאו, או כשהוא נדחה — הטקסט לבדו, כמו קודם
+ADDRESSEE_VIDEO = os.getenv("ADDRESSEE_VIDEO", "1") != "0"
+# כמה שניות לחכות לעותק המוקטן אם התרגום הסתיים לפניו
+ADDRESSEE_VIDEO_WAIT = float(os.getenv("ADDRESSEE_VIDEO_WAIT") or 240)
+# תקרה לבקשה מוטבעת היא 20MB, ו-base64 מוסיף שליש
+ADDRESSEE_VIDEO_MB = float(os.getenv("ADDRESSEE_VIDEO_MB") or 12)
 # תקרת חיבורים בלקוח המשותף של ג'מיני. שווה למקביליות המקסימלית
 # (PARALLEL_CEILING) ועוד מרווח, כדי שחיבור לא יהיה הצוואר
 # רמת החשיבה של המודל בקריאות JSON. ריק = לא שולחים את השדה כלל,
@@ -1100,11 +1127,16 @@ REVIEW_THINKING = (os.getenv("REVIEW_THINKING") or "HIGH").strip().upper()
 GEMINI_COOLDOWN = float(os.getenv("GEMINI_COOLDOWN") or 50)
 
 
-# תמלול דרך gemini-3.5-transcribe: מודל ASR ייעודי שמחזיר תזמוני מילים
+# תמלול דרך gemini-transcribe-1: מודל ASR ייעודי שמחזיר תזמוני מילים
 # ומי אמר אותן. התזמונים שלו מדויקים במקור, בלי צורך ביישור בדיעבד
 # שם מודל התמלול. היה קבוע בקוד, ונמדד אצל המשתמש שגוגל מחזירה עליו
 # 404 — עכשיו אפשר להחליף בלי עדכון קוד
-GEMINI_STT_MODEL = os.getenv("GEMINI_STT_MODEL") or "gemini-3.5-transcribe"
+GEMINI_STT_MODEL = os.getenv("GEMINI_STT_MODEL") or "gemini-transcribe-1"
+# הדור הקודם: אותה בקשה בדיוק, ולכן הוא הגיבוי כשהחדש אינו בחשבון
+GEMINI_STT_FALLBACK = os.getenv("GEMINI_STT_FALLBACK") or "gemini-3.5-transcribe"
+# חור ארוך מזה (שניות) בתוך חלק נבדק מול ה-VAD: דווח שהמודל החדש מחזיר
+# לפעמים תמלול חלקי בלי שום שגיאה
+GEMINI_STT_HOLE = float(os.getenv("GEMINI_STT_HOLE") or 60)
 GEMINI_STT_API_VERSION = os.getenv("GEMINI_STT_API_VERSION") or "v1beta"
 # בתרגום של קובץ כתוביות שהמשתמש הביא: תמלול מלא של הסרט רק כדי לזהות
 # דוברים (בשביל המגדר). מועיל, אבל כבד — ולכן עם תקרת זמן ואפשרות כיבוי
@@ -1190,9 +1222,11 @@ LOCAL_LLM_SERVICE = os.getenv("LOCAL_LLM_SERVICE") or ""
 # מפתח אחד לכל ספק — מפתחות מכמה חשבונות מפרים את תנאי השימוש
 OPENROUTER_API_KEYS = _keys("OPENROUTER_API_KEYS")
 OPENROUTER_MODELS = [m.strip() for m in (os.getenv("OPENROUTER_MODELS")
-                     or "nvidia/nemotron-3-ultra-550b-a55b:free").split(",") if m.strip()]
+                     or "nvidia/nemotron-3-ultra-550b-a55b:free,"
+                        "z-ai/glm-5.3:free").split(",") if m.strip()]
 # ריק = Groq לא משמש לתרגום (רק לתמלול, כמו קודם)
-GROQ_TRANSLATE_MODEL = os.getenv("GROQ_TRANSLATE_MODEL", "qwen/qwen3.8-27b")
+GROQ_TRANSLATE_MODEL = os.getenv("GROQ_TRANSLATE_MODEL",
+                                 "openai/gpt-oss-120b,qwen/qwen3.8-27b")
 # שורות בבקשה. במכסה של 50 בקשות ביום, בקשה גדולה = יותר סרטים
 CLOUD_CHUNK = _int("CLOUD_CHUNK", 60)
 CLOUD_TIMEOUT = float(os.getenv("CLOUD_TIMEOUT") or 240)

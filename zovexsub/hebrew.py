@@ -15,8 +15,9 @@ import asyncio
 import logging
 import re
 import time
+from pathlib import Path
 
-from . import (cleanup, cloudllm, config, gemini, genderforms, idiom,
+from . import (cleanup, cloudllm, config, gemini, genderforms, idiom, media,
                localllm, memory, qa_checks,
                spelling, studio)
 from .stt import Segment
@@ -214,6 +215,78 @@ he/she על אותה דמות בשורות הסמוכות. פנייה לחיה �
 
 ADDRESSEE_WINDOW = 120   # שורות שנבדקות בקריאה אחת
 ADDRESSEE_CONTEXT = 15   # שורות הקשר לפני ואחרי
+# עם וידאו גם אורך הקטע מוגבל: כמאה אסימונים לשנייה, מול 250K לדקה
+ADDRESSEE_SPAN = 720.0
+
+# [WATCH_SCENE]
+SCENE_NOTE = """מצורף קטע הווידאו של השורות לבדיקה, תמונה וקול. ליד כל שורה
+רשום "בקטע" — הדקה והשנייה בקטע שבהן היא נאמרת. לפני שאתה קובע, הסתכל
+ושמע ברגע הזה: מי מדבר (השפתיים והקול), ואל מי הוא פונה (אל מי הוא מביט,
+מי עונה לו, עם מי הוא בחדר או בטלפון).
+- מה שרואים ושומעים בבירור גובר על ניחוש מהטקסט.
+- מי שנמצא בתמונה אינו בהכרח הנמען: מצלמה מראה לעתים קרובות את המקשיב,
+  ולעתים מישהו שלישי. קבע רק כשברור מי מול מי.
+- לא ברור מהקטע? קבע לפי הטקסט, הדוברים והרצף, ואל תשנה שורה מתוך ספק.
+
+"""
+
+
+def _addressee_starts(segments: list[Segment], indexed: list[int],
+                      watched: bool) -> list[tuple[int, int]]:
+    """גבולות החלונות: לפי מספר שורות, ועם וידאו גם לפי אורך הקטע."""
+    out, start = [], 0
+    while start < len(indexed):
+        stop = min(start + ADDRESSEE_WINDOW, len(indexed))
+        if watched:
+            begin = segments[indexed[start]].start
+            while (stop > start + 1
+                   and segments[indexed[stop - 1]].end - begin > ADDRESSEE_SPAN):
+                stop -= 1
+        out.append((start, stop))
+        start = stop
+    return out
+
+
+async def _scene(small: Path | None, segments: list[Segment],
+                 window: list[int]) -> tuple[bytes, dict[int, str]]:
+    """הקטע של החלון, ולכל שורה מתי היא נאמרת בתוכו. נכשל — בלי וידאו."""
+    if small is None or not window:
+        return b"", {}
+    begin = max(0.0, segments[window[0]].start - 4.0) // 2 * 2
+    end = segments[window[-1]].end + 4.0
+    # כתוביות עם חור ענק (שורה בודדת ארוכה מדי) — לא שווה לשלוח
+    if end - begin > ADDRESSEE_SPAN * 1.5:
+        return b"", {}
+    try:
+        clip = await media.cut_copy(small, begin, end,
+                                    small.with_name(f"scene{window[0]}.mp4"))
+    except Exception as exc:  # noqa: BLE001 — הווידאו הוא תוספת, לא תנאי
+        log.warning("גזירת הסצנה נכשלה (%s) — ממשיכים לפי הטקסט", exc)
+        return b"", {}
+    if not clip or len(clip) > config.ADDRESSEE_VIDEO_MB * 1024 * 1024:
+        log.warning("קטע הסצנה בגודל %.1fMB — ממשיכים לפי הטקסט",
+                    len(clip) / 1048576)
+        return b"", {}
+    at = {}
+    for i in window:
+        second = max(0, int(segments[i].start - begin))
+        at[i] = f"{second // 60:02d}:{second % 60:02d}"
+    return clip, at
+
+
+async def _small_ready(footage) -> Path | None:
+    """העותק המוקטן, אם הוא מוכן או יהיה מוכן בקרוב."""
+    if footage is None:
+        return None
+    try:
+        return await asyncio.wait_for(asyncio.shield(footage),
+                                      timeout=config.ADDRESSEE_VIDEO_WAIT)
+    except asyncio.TimeoutError:
+        log.warning("העותק המוקטן לא הוכן בזמן — מגדר הפנייה לפי הטקסט")
+    except Exception as exc:  # noqa: BLE001 — קובץ קול בלבד, למשל
+        log.info("אין וידאו לצפייה (%s) — מגדר הפנייה לפי הטקסט",
+                 str(exc)[:120])
+    return None
 
 
 async def _hedged(make, after: float, total: float, what: str = ""):
@@ -265,7 +338,7 @@ async def _hedged(make, after: float, total: float, what: str = ""):
 
 
 def _addressee_listing(segments: list[Segment], lines: list[str],
-                       numbers: list[int]) -> str:
+                       numbers: list[int], at: dict[int, str] | None = None) -> str:
     """שורות לתיוג נמען, כשכל שורה נושאת את הדובר שלה.
 
     הרעיון: בלי תווית דובר המודל רואה משפטים בלי לדעת מי אמר כל אחד,
@@ -278,6 +351,8 @@ def _addressee_listing(segments: list[Segment], lines: list[str],
         who = getattr(segments[i], "speaker", "") or "לא ידוע"
         refs = getattr(segments[i], "refs", None) or {}
         extra = "".join(f"\n[{i}] {code}: {text}" for code, text in refs.items())
+        if at and i in at:
+            extra = f"\n[{i}] בקטע: {at[i]}" + extra
         rows.append(f"[{i}] דובר: {who}\n"
                     f"[{i}] מקור: {segments[i].text}{extra}\n"
                     f"[{i}] עברית: {lines[i]}")
@@ -285,7 +360,7 @@ def _addressee_listing(segments: list[Segment], lines: list[str],
 
 
 async def enforce_addressee(segments: list[Segment], lines: list[str], notes: str,
-                            on_step=None) -> list[str]:
+                            on_step=None, footage=None) -> list[str]:
     """קובע לכל שורה אל מי פונים ואוכף את הצורה המתאימה.
 
     מחולק לחלונות שרצים במקביל. קריאה אחת על פרק שלם הייתה צריכה להחזיר
@@ -320,7 +395,9 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
         "required": ["fixes"],
     }
 
-    starts = list(range(0, len(indexed), ADDRESSEE_WINDOW))
+    small = await _small_ready(footage)
+    starts = _addressee_starts(segments, indexed, small is not None)
+    watched = 0
     workers = config.parallel(config.TRANSLATE_PARALLEL, config.GEMINI_API_KEYS)
     gate = asyncio.Semaphore(workers)
     changed = 0
@@ -328,14 +405,14 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
     lock = asyncio.Lock()
     log.info("התאמת מגדר: %d חלונות, עד %d במקביל", len(starts), workers)
 
-    def render(numbers: list[int]) -> str:
-        return _addressee_listing(segments, lines, numbers)
+    def render(numbers: list[int], at: dict[int, str] | None = None) -> str:
+        return _addressee_listing(segments, lines, numbers, at)
 
-    async def one(start: int) -> None:
-        nonlocal changed, done
-        window = indexed[start:start + ADDRESSEE_WINDOW]
+    async def one(start: int, stop: int) -> None:
+        nonlocal changed, done, watched
+        window = indexed[start:stop]
         before = indexed[max(0, start - ADDRESSEE_CONTEXT):start]
-        after = indexed[start + ADDRESSEE_WINDOW:start + ADDRESSEE_WINDOW + ADDRESSEE_CONTEXT]
+        after = indexed[stop:stop + ADDRESSEE_CONTEXT]
 
         near = [segments[i] for i in before + window + after]
         # שורות אולפן אמיתיות שבהן פונים לאשה ולגבר. ההחלטה למי
@@ -343,7 +420,8 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
         # כזאת נשמעת כשמקצוען כותב אותה, ולא כמו ספר לימוד
         guide = REFS_NOTE if any(getattr(segments[i], "refs", None)
                                  for i in window) else ""
-        prompt = guide + pinned_genders(notes, near) + idiom.gender_guide() + f"""מסמך הנחיות:
+        def ask(at: dict[int, str] | None = None) -> str:
+            return guide + pinned_genders(notes, near) + idiom.gender_guide() + f"""מסמך הנחיות:
 ---
 {_cap(notes, 12_000)}
 ---
@@ -355,7 +433,7 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
 {render(after) or "(סוף הסרטון)"}
 
 השורות לבדיקה:
-{render(window)}
+{render(window, at)}
 
 עבור עליהן לפי הסדר וקבע לכל אחת מי הדובר ואל מי הוא פונה. החזר **רק
 את השורות שבהן הצורה לא תאמה את הנמען**, מתוקנות. שורה תקינה לא נכללת
@@ -382,6 +460,9 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                                   * done / max(1, len(indexed)))
 
         async with gate:
+            # בתוך השער: קטע אחד לכל עובד בזיכרון, ולא כל הסרט בבת אחת
+            clip, at = await _scene(small, segments, window)
+            prompt = (SCENE_NOTE if clip else "") + ask(at)
             try:
                 # תקרה לחלון בודד. asyncio.gather ממתין לאיטי שבהם,
                 # ולכן חלון אחד שנתקע בלופ של נסיונות מחזיק את כל
@@ -394,17 +475,22 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                         ADDRESSEE_SYSTEM, prompt, schema=schema,
                         temperature=0.0,
                         model=config.ADDRESSEE_MODEL or None,
-                        thinking=config.ADDRESSEE_THINKING, strong=True),
+                        thinking=config.ADDRESSEE_THINKING, strong=True,
+                        **({"clip": clip} if clip else {})),
                     config.ADDRESSEE_HEDGE_AFTER, config.ADDRESSEE_TIMEOUT,
                     f"מגדר {window[0]}-{window[-1]}")
+                watched += bool(clip)
             except (gemini.GeminiError, asyncio.TimeoutError) as first:
                 # מעבר המגדר הוא התיקון הנראה ביותר בעברית, ולכן הוא
                 # מקבל ניסיון שני ותקרה משלו. נמדד על אותו סרט לפני
                 # ואחרי שהוספתי כאן תקרה אחידה: צורות זכר קפצו מ-14
                 # ל-51 בעוד שתי הדמויות נשים — חלונות שדולגו פשוט
                 # נשארו בלי תיקון מגדר
-                log.warning("חלון התאמת מגדר נכשל (%s) — ניסיון שני",
-                            type(first).__name__)
+                # הניסיון השני בלי הווידאו: אם הוא היה הסיבה, הוא לא יכשיל שוב
+                log.warning("חלון התאמת מגדר נכשל (%s: %s) — ניסיון שני%s",
+                            type(first).__name__, str(first)[:120],
+                            " בלי הווידאו" if clip else "")
+                prompt = ask()
                 try:
                     result = await asyncio.wait_for(
                         gemini.ask_json(ADDRESSEE_SYSTEM, prompt,
@@ -442,8 +528,9 @@ async def enforce_addressee(segments: list[Segment], lines: list[str], notes: st
                               REVIEW_TO + (ADDRESSEE_TO - REVIEW_TO)
                               * done / max(1, len(indexed)))
 
-    await asyncio.gather(*(one(start) for start in starts))
-    log.info("מעבר הנמענים תיקן %d שורות", changed)
+    await asyncio.gather(*(one(start, stop) for start, stop in starts))
+    log.info("מעבר הנמענים תיקן %d שורות · צפה בסצנה ב-%d מתוך %d חלונות",
+             changed, watched, len(starts))
     return lines
 
 
@@ -564,7 +651,7 @@ async def _repair_batch(segments: list[Segment], lines: list[str],
         result = await asyncio.wait_for(gemini.ask_json(
             system,
             f"{listing}\n\n{ask}",
-            schema=schema, temperature=0.0,
+            schema=schema, temperature=0.0, model=config.LIGHT_MODEL,
         ), timeout=config.REPAIR_TIMEOUT)
     except asyncio.TimeoutError:
         log.warning("תיקון האותיות הזרות עבר %.0f שניות — ממשיכים בלעדיו "
@@ -655,7 +742,7 @@ async def repair_spelling(segments: list[Segment], lines: list[str],
             SPELL_SYSTEM,
             f"{listing}\n\nהחזר JSON: {{\"lines\": [{{\"i\": <אינדקס>, "
             f"\"he\": \"<השורה>\"}}]}}",
-            schema=schema, temperature=0.0),
+            schema=schema, temperature=0.0, model=config.LIGHT_MODEL),
             timeout=max(30.0, config.REPAIR_TIMEOUT))
     except (asyncio.TimeoutError, gemini.GeminiError) as exc:
         log.warning("הגהת האיות נכשלה (%s) — ממשיכים בלעדיה", exc)
@@ -743,7 +830,7 @@ async def condense(segments: list[Segment], lines: list[str],
             + _cap(gender_table(notes) or "", 1500),
             f"{listing}\n\nהחזר JSON: {{\"lines\": [{{\"i\": <אינדקס>, "
             f"\"he\": \"<השורה המקוצרת>\"}}]}}",
-            schema=schema, temperature=0.0),
+            schema=schema, temperature=0.0, model=config.LIGHT_MODEL),
             timeout=max(30.0, config.REPAIR_TIMEOUT))
     except (asyncio.TimeoutError, gemini.GeminiError) as exc:
         log.warning("קיצור השורות המהירות נכשל (%s) — ממשיכים בלעדיו", exc)
@@ -999,7 +1086,8 @@ class PartialTranslation(RuntimeError):
 async def build_hebrew(segments: list[Segment], language: str,
                        on_step=None, title: str = "",
                        measured: dict[str, str] | None = None,
-                       research: "asyncio.Future | None" = None
+                       research: "asyncio.Future | None" = None,
+                       footage: "asyncio.Future | None" = None
                        ) -> tuple[list[str], str]:
     """מחזיר את שורות העברית (באורך ובסדר של הסגמנטים) ואת מסמך ההנחיות.
 
@@ -1097,7 +1185,8 @@ async def build_hebrew(segments: list[Segment], language: str,
         if on_step:
             await on_step("מתאים מגדר פנייה", REVIEW_TO)
         lines = await staged("מגדר פנייה",
-                             enforce_addressee(segments, lines, notes, on_step))
+                             enforce_addressee(segments, lines, notes, on_step,
+                                               footage))
 
     # ניקוי ארטיפקטים: ניקוד מוסר ישירות, אותיות זרות נשלחות לתיקון ממוקד
     lines, foreign = cleanup.clean(lines)
@@ -1139,7 +1228,7 @@ async def build_hebrew(segments: list[Segment], language: str,
         try:
             proof = await asyncio.wait_for(
                 groqfix.proofread(lines, [s.text for s in segments]),
-                timeout=config.GROQ_PROOF_TIMEOUT)
+                timeout=config.GROQ_PROOF_TIMEOUT + 10)   # המועד בפנים
             _take_edits(lines, proof)
         except asyncio.TimeoutError:
             log.warning("הגהת Groq עברה %.0f שניות — ממשיכים בלעדיה",
@@ -1153,7 +1242,7 @@ async def build_hebrew(segments: list[Segment], language: str,
         try:
             edits = await asyncio.wait_for(
                 groqfix.edit(lines, [s.text for s in segments]),
-                timeout=config.GROQ_EDIT_TIMEOUT)
+                timeout=config.GROQ_EDIT_TIMEOUT + 10)
             _take_edits(lines, edits)
         except asyncio.TimeoutError:
             log.warning("עריכת Groq עברה %.0f שניות — ממשיכים בלעדיה",
@@ -1912,6 +2001,7 @@ async def _quality_pass(segments: list[Segment], lines: list[str], notes: str,
             result = await asyncio.wait_for(
                 gemini.ask_json(CHECK_SYSTEM, prompt,
                                 schema=_QUALITY_SCHEMA, temperature=0.0,
+                                model=config.REVIEW_MODEL,
                                 thinking=config.REVIEW_THINKING, strong=True),
                 timeout=config.GEMINI_WINDOW_TIMEOUT)
         except (gemini.GeminiError, asyncio.TimeoutError) as exc:
@@ -2073,7 +2163,7 @@ async def speaker_genders(segments: list[Segment], language: str,
             SPEAKER_SYSTEM,
             f"שפת המקור: {language}\n\n{_cap(sample, 60_000, 'מגדר דוברים')}\n\n"
             "לכל דובר: מה מגדרו? התווית היא חלק-אות, וכל תווית היא אדם אחר.",
-            schema=schema, strong=True)
+            schema=schema, strong=True, model=config.ADDRESSEE_MODEL)
     except Exception as exc:  # noqa: BLE001 — נופלים למסמך החקר
         log.warning("זיהוי מגדר הדוברים נכשל (%s) — נשארים על מסמך החקר", exc)
         return gender_table(notes), False

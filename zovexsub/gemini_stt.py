@@ -1,12 +1,15 @@
-"""תמלול דרך gemini-3.5-transcribe — מודל תמלול ייעודי.
+"""תמלול דרך gemini-transcribe-1 — מודל תמלול ייעודי.
 
 למה זה קיים: התזמונים ש-Whisper מחזיר הם ניחוש של המודל וסוטים בסדר
 גודל של שנייה. המודל הזה הוא ASR ייעודי שמחזיר לכל מילה התחלה וסוף
 במילישניות, וגם מי אמר אותה. כלומר שתי הבעיות הגדולות — תזמונים ומגדר
 הפנייה — נפתרות במקור במקום להיות מתוקנות אחר כך.
 
-מגבלה של המודל: כשתזמוני מילים פעילים הוא מקבל עד שלושים דקות אודיו
-לבקשה, ולכן הקובץ נחתך לחלקים עם חפיפה.
+מגבלה של המודל: עם זיהוי דוברים הוא מקבל עד רבע שעה לבקשה (הדור הקודם:
+חצי שעה), ולכן הקובץ נחתך לחלקים של עשר דקות עם חפיפה.
+
+הדור הקודם (gemini-3.5-transcribe) מקבל בדיוק אותה בקשה, ולכן הוא הגיבוי:
+גם כשהחדש אינו בחשבון, וגם כשחלק חזר עם חור במקום דיבור.
 """
 from __future__ import annotations
 
@@ -16,12 +19,15 @@ import time
 from pathlib import Path
 
 from .keypool import AllKeysBusy, KeyPool, shared_budget
-from . import config, media
+from . import config, media, vad
 from .stt import Segment, Transcript, Word
 
 log = logging.getLogger(__name__)
 
-MODEL = config.GEMINI_STT_MODEL
+MODELS = list(dict.fromkeys(
+    m for m in (config.GEMINI_STT_MODEL, config.GEMINI_STT_FALLBACK,
+                # .env שנועץ את הדור הקודם: החדש עדיין זמין לחלק שחזר קטוע
+                "gemini-transcribe-1") if m))
 
 
 class ModelMissing(RuntimeError):
@@ -34,10 +40,15 @@ class ModelMissing(RuntimeError):
 _missing: list[str] = []
 
 
+def _models() -> list[str]:
+    """המודלים שעוד לא התברר שאינם בחשבון, לפי הסדר."""
+    return [m for m in MODELS if m not in _missing]
+
+
 def available() -> bool:
     if not config.GEMINI_API_KEYS or not config.GEMINI_STT:
         return False
-    if _missing:
+    if not _models():
         return False
     try:
         __import__("google.genai")
@@ -102,7 +113,8 @@ def _seconds(value) -> float | None:
         return None
 
 
-def _one_chunk(path: Path, key: str, diarize: bool) -> list[dict]:
+def _one_chunk(path: Path, key: str, diarize: bool,
+               model: str) -> tuple[list[dict], str]:
     """מעלה קטע, מתמלל אותו ומוחק אותו מהשרת של גוגל."""
     from google import genai
 
@@ -115,7 +127,7 @@ def _one_chunk(path: Path, key: str, diarize: bool) -> list[dict]:
     try:
         uploaded = client.files.upload(file=str(path))
         interaction = client.interactions.create(
-            model=MODEL,
+            model=model,
             input=[{"type": "audio", "uri": uploaded.uri,
                     "mime_type": uploaded.mime_type}],
             generation_config=_config(diarize),
@@ -135,14 +147,20 @@ _pool = KeyPool("gemini-stt", config.GEMINI_API_KEYS, cooldown=20.0,
                 shared=shared_budget("gemini", config.GEMINI_RPM_TOTAL))
 
 
-async def _chunk_words(path: Path, diarize: bool) -> tuple[list[dict], bool, str]:
+async def _chunk_words(path: Path, diarize: bool,
+                       avoid: str = "") -> tuple[list[dict], bool, str]:
     """מתמלל קטע אחד, מסובב מפתחות, ומוותר על זיהוי דוברים אם הוא נדחה."""
     loop = asyncio.get_running_loop()
     last = None
     # קודם זה רץ על הרשימה מההתחלה בכל קטע. כשהקטעים רצים במקביל כולם
     # פנו לאותו מפתח ראשון בבת אחת, שרפו אותו, ורק אז התקדמו — בזמן
     # שכל השאר עמדו פנויים. המאגר מסובב ומכבד גם את המכסה לדקה
-    for _ in range(max(1, len(config.GEMINI_API_KEYS))):
+    # ועוד ניסיון אחד לכל מודל: גילוי שמודל חסר אינו כישלון של מפתח
+    for _ in range(max(1, len(config.GEMINI_API_KEYS)) + len(MODELS) - 1):
+        models = _models()
+        if not models:
+            raise ModelMissing("אין מודל תמלול בחשבון")
+        model = next((m for m in models if m != avoid), models[0])
         try:
             key = await _pool.wait_for_free()
         except AllKeysBusy:
@@ -150,7 +168,7 @@ async def _chunk_words(path: Path, diarize: bool) -> tuple[list[dict], bool, str
             break
         try:
             words, tongue = await loop.run_in_executor(
-                None, _one_chunk, path, key, diarize)
+                None, _one_chunk, path, key, diarize, model)
             if words:
                 _pool.report_ok(key)
                 return words, diarize, tongue
@@ -159,10 +177,13 @@ async def _chunk_words(path: Path, diarize: bool) -> tuple[list[dict], bool, str
             last = exc
             text = str(exc).lower()
             if "not_found" in text or ("404" in text and "model" in text):
-                _missing.append(str(exc)[:200])
-                log.error("המודל %s אינו קיים בחשבון — מפסיקים את תמלול "
-                          "ג'ימיני ועוברים מיד ל-Groq. לשינוי: GEMINI_STT_MODEL "
-                          "ב-.env", MODEL)
+                if model not in _missing:
+                    _missing.append(model)
+                    log.error("מודל התמלול %s אינו קיים בחשבון — %s", model,
+                              f"עוברים ל-{_models()[0]}" if _models() else
+                              "עוברים ל-Groq. לשינוי: GEMINI_STT_MODEL ב-.env")
+                if _models():
+                    continue
                 raise ModelMissing(str(exc)) from exc
             # התיעוד מראה זיהוי דוברים יחד עם תזמונים, אבל חלק
             # מהשילובים נדחים. במקרה כזה מוותרים על הדוברים ולא על הכל
@@ -291,6 +312,53 @@ async def _hedged_chunk(path: Path, diarize: bool,
             task.cancel()
 
 
+def _holes(words: list[dict], length: float) -> list[tuple[float, float]]:
+    """קטעים ארוכים בחלק בלי אף מילה, כולל ההתחלה והסוף."""
+    out, last = [], 0.0
+    for word in sorted(words, key=lambda w: w["start"]):
+        if word["start"] - last >= config.GEMINI_STT_HOLE:
+            out.append((last, word["start"]))
+        last = max(last, word["end"])
+    if length - last >= config.GEMINI_STT_HOLE:
+        out.append((last, length))
+    return out
+
+
+async def _unheard(piece: Path, words: list[dict], length: float) -> float:
+    """כמה שניות של דיבור יש בחורים. שקט ומוזיקה אינם חור."""
+    holes = _holes(words, length)
+    if not holes:
+        return 0.0
+    speech = await vad.speech_spans(piece) or []
+    return sum(max(0.0, min(b, stop) - max(a, start))
+               for a, b in speech for start, stop in holes)
+
+
+async def _whole(piece: Path, words: list[dict], length: float,
+                 diarize: bool) -> list[dict]:
+    """[SILENT_CUT] חלק שחזר קטוע מתומלל שוב, במודל השני.
+
+    דווח בפורום של גוגל על gemini-transcribe-1: תשובה תקינה בלי שגיאה,
+    ובה רק חלק מההקלטה. בלי הבדיקה הזאת דקות של דיאלוג פשוט נעלמות
+    """
+    lost = await _unheard(piece, words, length)
+    if lost < config.GEMINI_STT_HOLE / 3:
+        return words
+    log.warning("חלק תמלול חזר קטוע: %.0f שניות דיבור בלי מילים — מתמלל "
+                "אותו שוב", lost)
+    try:
+        # המפתח של המודל הראשון חוזר לתור; avoid בוחר את השני אם יש
+        again, _, _ = await asyncio.wait_for(
+            _chunk_words(piece, diarize, avoid=_models()[0]),
+            timeout=config.GEMINI_STT_TIMEOUT / 2)
+    except Exception as exc:  # noqa: BLE001 — נשארים עם מה שיש
+        log.warning("התמלול החוזר נכשל (%s) — נשארים עם הקיים", exc)
+        return words
+    left = await _unheard(piece, again, length)
+    log.info("התמלול החוזר: נשארו %.0f שניות בלי מילים (היו %.0f)", left, lost)
+    return again if left < lost else words
+
+
 async def transcribe(audio: Path, on_step=None) -> Transcript | None:
     """מתמלל קובץ שלם. מחזיר None אם הספק אינו זמין או נכשל."""
     if not available():
@@ -309,7 +377,8 @@ async def transcribe(audio: Path, on_step=None) -> Transcript | None:
     span = config.GEMINI_STT_CHUNK
     overlap = config.GEMINI_STT_OVERLAP
     starts = [s for s in _range(0.0, total, span - overlap)]
-    log.info("תמלול ג'ימיני: %d חלקים של %.0f דקות", len(starts), span / 60)
+    log.info("תמלול ג'ימיני (%s): %d חלקים של %.0f דקות", _models()[0],
+             len(starts), span / 60)
 
     work = audio.parent / "gstt"
     work.mkdir(parents=True, exist_ok=True)
@@ -355,7 +424,7 @@ async def transcribe(audio: Path, on_step=None) -> Transcript | None:
         if length <= 0.5:
             return
         async with gate:
-            if _missing:
+            if not _models():
                 raise ModelMissing(_missing[0])
             # .flac ולא .wav: cut_audio כותב FLAC, וה-SDK גוזר את
             # mime_type משם הקובץ. סיומת שגויה פירושה שאנחנו מצהירים
@@ -373,6 +442,7 @@ async def transcribe(audio: Path, on_step=None) -> Transcript | None:
                 words, flags[0], found = await asyncio.wait_for(
                     _hedged_chunk(piece, flags[0], took),
                     timeout=config.GEMINI_STT_TIMEOUT)
+                words = await _whole(piece, words, length, flags[0])
             finally:
                 piece.unlink(missing_ok=True)
                 live.pop(index, None)

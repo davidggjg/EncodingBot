@@ -51,6 +51,18 @@ def _isolate() -> None:
     config.GROQ_TRANSLATE_MODEL = ""
     config.FETCH_PROXY, config.FETCH_PROXY_GEO = "", ""
     config.FETCH_PROXY_HOSTS = []
+    # שמות מודלים שב-.env של השרת: הבדיקות על ההתנהגות, לא על הבחירה שלו
+    config.GEMINI_STRONG_MODELS = ["gemini-helium", "gemini-4-hydrogen",
+                                   "gemini-3.8-flash", "gemini-3.6-flash",
+                                   "gemini-3-flash-preview"]
+    config.GEMINI_MODEL = "gemini-pro-latest"
+    config.GEMINI_FALLBACK_MODEL = "gemini-flash-latest"
+    config.GEMINI_LAST_RESORT_MODEL = "gemini-flash-lite-latest"
+    config.REVIEW_MODEL = "gemini-4-hydrogen"
+    config.ADDRESSEE_MODEL = "gemini-3.8-flash"
+    config.LIGHT_MODEL = "gemini-3.6-flash"
+    config.GROQ_FIX_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    config.GROQ_PROOF_BATCH = 100
 
 
 _isolate()
@@ -4226,7 +4238,7 @@ def _addressee_not_skipped():
 
     body = inspect.getsource(hebrew)
     start = body.index("ADDRESSEE_SYSTEM, prompt")
-    chunk = body[start:start + 1600]
+    chunk = body[start:start + 2000]
     assert chunk.count("ADDRESSEE_TIMEOUT") >= 2, "אין ניסיון שני"
     assert "ניסיון שני" in chunk, chunk[:120]
     # והדילוג נשאר אפשרות אחרונה, אחרי שני כשלונות
@@ -5369,9 +5381,13 @@ def _strong_model_returns_after_quota() -> None:
 
     class Pool:
         def __init__(self): self.turn = 0
-        async def wait_for_free(self):
+        shared = None
+        async def wait_for_free(self, usable=None):
             self.turn += 1
-            return ("k1", "k2")[self.turn % 2]
+            keys = [k for k in ("k1", "k2") if usable is None or usable(k)]
+            if not keys:
+                raise gemini.AllKeysBusy("test")
+            return keys[self.turn % len(keys)]
         def penalize(self, *a): pass
         def report_ok(self, *a): pass
         def mask(self, key): return key
@@ -5515,22 +5531,336 @@ def _weak_windows_are_redone() -> None:
         gemini.ask_json, gemini.strong_ready = saved
 
 
-@check("אין מודל של OpenAI בשום ברירת מחדל, וגם לא דרך .env")
-def _no_openai_models() -> None:
-    import importlib
-    import os as _os
-    saved = _os.environ.get("GROQ_FIX_MODELS")
+def _quota_world(answers, keys=("k1", "k2"), listed=None):
+    """גוגל מדומה: answers(model, key, body) ← (קוד, טקסט). מחזיר מריץ ויומן."""
+    import types
+    from zovexsub import gemini, keypool
+    asked, now = [], [1000.0]
+
+    class Reply:
+        def __init__(self, code, text): self.status_code, self.text = code, text
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+
+    class Web:
+        async def post(self, url, headers=None, json=None, timeout=None):
+            model = url.split("/")[-1].split(":")[0]
+            asked.append((model, headers["x-goog-api-key"], json))
+            return Reply(*answers(model, headers["x-goog-api-key"], json))
+
+    async def web(): return Web()
+    async def names(key):
+        return list(listed) if listed is not None else [
+            *config.GEMINI_STRONG_MODELS, "gemini-pro-latest",
+            "gemini-flash-latest", "gemini-flash-lite-latest"]
+    async def nap(seconds): now[0] += max(seconds, 0.01)
+
+    def run(make):
+        fields = ("client", "_list_models", "_pool", "time", "asyncio")
+        saved = [getattr(gemini, f) for f in fields]
+        saved_keys, saved_time = config.GEMINI_API_KEYS, (keypool.time, keypool.asyncio)
+        state = (gemini._blocked, gemini._overloaded, gemini._resolved,
+                 gemini._dead, gemini._revoked)
+        kept = [s.copy() for s in state]
+        clock = types.SimpleNamespace(monotonic=lambda: now[0])
+        slept = types.SimpleNamespace(**{**vars(asyncio), "sleep": nap})
+        gemini.client, gemini._list_models = web, names
+        gemini._pool = keypool.KeyPool("t", list(keys), rpm=0)
+        gemini.time = keypool.time = clock
+        gemini.asyncio = keypool.asyncio = slept
+        config.GEMINI_API_KEYS = list(keys)
+        for s in state: s.clear()
+        try:
+            return asyncio.run(make(gemini))
+        finally:
+            for f, v in zip(fields, saved): setattr(gemini, f, v)
+            keypool.time, keypool.asyncio = saved_time
+            config.GEMINI_API_KEYS = saved_keys
+            for s, k in zip(state, kept): s.clear(); s.update(k)
+    return run, asked, now
+
+
+@check("[STRONG_CHAIN] מכסה יומית במודל חזק אחד ← החזק הבא, ולא flash-lite")
+def _strong_chain_before_weak() -> None:
+    strong = config.GEMINI_STRONG_MODELS
+    assert len(strong) >= 5 and not any("lite" in m or "pro" in m for m in strong)
+    # כך גוגל עונה באמת: מכסה יומית עם "נסה שוב בעוד 30 שניות"
+    daily = ('{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", '
+             '"retryDelay": "30s"} ' + "x" * 500)
+    gone: set[str] = set()
+
+    def answers(model, key, body):
+        if model == "gemini-pro-latest":
+            return 429, "x" * 600 + " limit: 0, model: pro"
+        return (429, daily) if model in gone else (200, "")
+
+    run, asked, now = _quota_world(answers)
+
+    async def flow(gemini):
+        who = []
+        begun = now[0]
+        for spent in range(len(strong) + 1):
+            trace: dict = {}
+            await gemini.ask_json("s", "u", strong=True, trace=trace)
+            who.append(trace["model"])
+            gone.update(strong[:spent + 1])
+            if gone.issuperset(strong):
+                gone.add("gemini-flash-latest")    # כינוי לאחד מהם, אותה מכסה
+        # על מכסה יומית לא ממתינים: היא לא תחזור בעוד דקה
+        assert gemini.is_weak(who[-1]) and now[0] - begun < 10, now[0] - begun
+        # מודל שנגמר להיום לא נשאל שוב, גם אחרי "30 שניות"
+        now[0] += 60
+        before = len(asked)
+        await gemini.ask_json("s", "u", strong=True)
+        again = {m for m, _, _ in asked[before:]} & (gone | {"gemini-pro-latest"})
+        now[0] += 26 * 3600
+        gone.clear()
+        trace = {}
+        await gemini.ask_json("s", "u", strong=True, trace=trace)
+        return who, again, trace["model"]
+
+    who, again, morning = run(flow)
+    assert who[:len(strong)] == strong, who
+    assert not again, again
+    assert morning == strong[0], morning
+
+
+@check("[STRONG_CHAIN] מכסה לדקה חוסמת מודל אחד במפתח, לא את המפתח כולו")
+def _minute_quota_blocks_only_the_model() -> None:
+    strong = config.GEMINI_STRONG_MODELS
+    run, asked, now = _quota_world(
+        lambda m, k, b: (429, '{"retryDelay": "40s"}') if m == strong[0]
+        else (200, ""), keys=("only",))
+
+    async def flow(gemini):
+        trace: dict = {}
+        begun = now[0]
+        await gemini.ask_json("s", "u", model=strong[0], strong=True, trace=trace)
+        return trace["model"], now[0] - begun
+
+    model, waited = run(flow)
+    assert model == strong[1] and waited < 5, (model, waited)
+
+
+@check("[STRONG_CHAIN] מודל שאינו בחשבון מדולג; שדה או קטע שנדחו לא מפילים את הקריאה")
+def _missing_or_refusing_model_is_skipped() -> None:
+    strong = config.GEMINI_STRONG_MODELS
+
+    def answers(model, key, body):
+        gen = body["generationConfig"]
+        if model == strong[1]:
+            return (400, "Unknown thinking level") if "thinkingConfig" in gen else (
+                400, "video is not supported")
+        if model == strong[2] and "thinkingConfig" not in gen:
+            return 500, "החשיבה נעלמה גם מהמודל הבא"
+        return 200, ""
+
+    run, asked, _ = _quota_world(answers, listed=[
+        *strong[1:], "gemini-9.9-pro", "gemini-flash-lite-latest"])
+
+    async def flow(gemini):
+        trace: dict = {}
+        await gemini.ask_json("s", "u", model=strong[0], strong=True,
+                              thinking="HIGH", clip=b"mp4", trace=trace)
+        return trace["model"]
+
+    assert run(flow) == strong[2]
+    assert not any("pro" in m or m == strong[0] for m, _, _ in asked), asked
+    part = asked[-1][2]["contents"][0]["parts"]
+    assert part[0]["inlineData"]["mimeType"] == "video/mp4" and part[1] == {"text": "u"}
+    assert part[0]["mediaProcessing"] == "STATIC"
+
+
+@check("[STRONG_CHAIN] הבודק אינו המודל שתרגם, ומכסת החיפוש לא חוסמת את המודל")
+def _reviewer_is_another_model() -> None:
+    from zovexsub import gemini
+    first = config.GEMINI_STRONG_MODELS[0]
+    assert config.REVIEW_MODEL != first and config.ADDRESSEE_MODEL != first
+    for lead in (config.REVIEW_MODEL, config.ADDRESSEE_MODEL, config.LIGHT_MODEL):
+        chain = gemini._chain(lead)
+        assert chain[0] == lead and gemini.is_weak(chain[-1])
+        assert set(config.GEMINI_STRONG_MODELS) <= set(chain), chain
+    run, asked, _ = _quota_world(
+        lambda m, k, b: (429, '"PerDay" "retryDelay": "30s"') if b.get("tools")
+        else (200, ""))
+
+    async def flow(gemini):
+        try:
+            await gemini._call(first, {"tools": [1], "generationConfig": {}})
+        except gemini.GeminiError:
+            pass
+        return gemini._spent(first)
+
+    assert run(flow) is False
+    assert len(asked) <= 10, len(asked)
+
+
+@check("[GROQ_TWO_QUOTAS] שתי המכסות עובדות יחד, ומה שנבדק לא אובד כשהזמן נגמר")
+def _groq_uses_both_quotas() -> None:
+    from zovexsub import groqfix, cloudllm
+    models = config.GROQ_FIX_MODELS
+    assert len(models) >= 2 and not any("llama-3.3-70b" in m for m in models)
+    # gpt-oss דרך Groq חינמי; ה-API הרשמי של OpenAI בתשלום ואינו בשימוש
+    for name in ("groqfix", "cloudllm", "config", "stt"):
+        text = (Path(config.__file__).parent / f"{name}.py").read_text(encoding="utf-8")
+        assert "api.openai.com" not in text, name
+    used, stuck = [], [False]
+
+    async def ask(model, key, system, listing):
+        used.append(model)
+        if stuck[0] and "[0]" not in listing:
+            raise groqfix.Busy("429", 3600.0)
+        if len(used) == 1:
+            raise groqfix.Busy("429", 0.3)
+        first = int(re.search(r"\[(\d+)\]", listing).group(1))
+        return [{"i": first, "he": "שלום לך חבר"}, "זבל", {"i": "x"}]
+
+    saved = (groqfix._ask, config.GROQ_API_KEYS, config.GROQ_PROOF_TIMEOUT)
+    groqfix._ask, config.GROQ_API_KEYS = ask, ["k"]
+    lines = ["שלום לך חברר"] * 400
     try:
-        for value in ("", "openai/gpt-oss-120b", "openai/gpt-oss-20b,qwen/q"):
-            _os.environ["GROQ_FIX_MODELS"] = value
-            got = importlib.reload(config).GROQ_FIX_MODELS
-            assert got and not any("openai" in m or "gpt" in m for m in got), got
+        groqfix._rest.clear()
+        out = asyncio.run(groqfix.proofread(lines, ["hi"] * 400))
+        assert sorted(out) == [0, 100, 200, 300], out
+        assert set(used) == set(models), used
+        groqfix._rest.clear()
+        stuck[0], config.GROQ_PROOF_TIMEOUT = True, 5.0
+        begun = time.monotonic()
+        out = asyncio.run(groqfix.proofread(lines, ["hi"] * 400))
+        assert sorted(out) == [0] and time.monotonic() - begun < 5, out
     finally:
-        if saved is None:
-            _os.environ.pop("GROQ_FIX_MODELS", None)
-        else:
-            _os.environ["GROQ_FIX_MODELS"] = saved
-        importlib.reload(config)
+        groqfix._ask, config.GROQ_API_KEYS, config.GROQ_PROOF_TIMEOUT = saved
+        groqfix._rest.clear()
+
+
+@check("[WATCH_SCENE] מעבר הפנייה מקבל את הסצנה הנכונה, והזמנים ליד השורות מדויקים")
+def _addressee_watches_the_scene() -> None:
+    import subprocess
+    import tempfile
+    from zovexsub import gemini, media
+    work = Path(tempfile.mkdtemp())
+    film = work / "film.mkv"
+    # הבהירות עולה עם הזמן: מהפריים הראשון בקטע יודעים מאיזו שנייה הוא נגזר
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=black:s=128x72:r=6:d=400,format=gray,"
+                    "geq=lum='mod(T\\,200)+16'",
+                    "-f", "lavfi", "-i", "sine=300:r=16000:d=400",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                    str(film)], check=True)
+    small = asyncio.run(media.small_copy(film, work / "small.mp4"))
+    assert small.stat().st_size < 4 * 1024 * 1024
+
+    def luma(clip: bytes) -> int:
+        path = work / "c.mp4"
+        path.write_bytes(clip)
+        return subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1", "-f",
+             "rawvideo", "-pix_fmt", "gray", "-"], check=True,
+            capture_output=True).stdout[1000]
+
+    segs = _film(160)                         # שורה כל שתי שניות
+    asked, broken = [], [False]
+
+    async def fake(system, prompt, **kw):
+        asked.append((prompt, kw.get("clip")))
+        if broken[0] and kw.get("clip"):
+            raise gemini.GeminiError("video refused")
+        return {"fixes": [{"i": 130, "he": "את באה"}]}
+
+    async def go(footage):
+        return await hebrew.enforce_addressee(
+            segs, ["אתה בא"] * 160, "הנחיות", None, footage)
+
+    async def ready(value):
+        async def give():
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return await go(asyncio.ensure_future(give()))
+
+    saved = gemini.ask_json
+    gemini.ask_json = fake
+    try:
+        assert asyncio.run(ready(small))[130] == "את באה"
+        assert len(asked) == 2 and all(clip for _, clip in asked)
+        prompt, clip = next(a for a in asked if "[159] דובר" in a[0])
+        # החלון השני: שורות 120-159, מהשנייה 240. הקטע מתחיל ב-236
+        # (הבהירות נמתחת מטווח 16-235 לטווח מלא)
+        assert abs(luma(clip) - 36 * 255 / 219) <= 2, luma(clip)
+        assert "[120] בקטע: 00:04" in prompt and "[159] בקטע: 01:22" in prompt
+        assert "[110] בקטע" not in prompt and hebrew.SCENE_NOTE in prompt
+
+        # הווידאו נדחה ← אותו חלון שוב, בלי וידאו ובלי ההוראה להסתכל
+        broken[0] = True
+        asked.clear()
+        assert asyncio.run(ready(small))[130] == "את באה"
+        plain = [p for p, clip in asked if not clip]
+        assert len(plain) == 2 and not any("בקטע" in p for p in plain)
+
+        # קובץ קול, או כשל בהכנה — עובד בדיוק כמו קודם
+        for nothing in (None, media.FFmpegError("no video")):
+            asked.clear()
+            assert asyncio.run(ready(nothing))[130] == "את באה"
+            assert len(asked) == 2 and not any(clip for _, clip in asked)
+    finally:
+        gemini.ask_json = saved
+    # סרט דליל בדיבור: הקטע לא גדל בלי גבול, ואף שורה לא נופלת בין החלונות
+    from zovexsub.stt import Segment
+    sparse = [Segment(index=i, start=i * 30.0, end=i * 30.0 + 2, text="x")
+              for i in range(200)]
+    cuts = hebrew._addressee_starts(sparse, list(range(200)), True)
+    assert [i for a, b in cuts for i in range(a, b)] == list(range(200))
+    assert all(sparse[b - 1].end - sparse[a].start <= hebrew.ADDRESSEE_SPAN
+               for a, b in cuts), cuts
+
+
+@check("[SILENT_CUT] תמלול שחזר קטוע מתומלל שוב, ומודל שחסר מוחלף בדור הקודם")
+def _silent_transcript_cut_is_noticed() -> None:
+    from zovexsub import gemini_stt, vad
+    assert len(gemini_stt.MODELS) >= 2, gemini_stt.MODELS
+    known, new, old = gemini_stt.MODELS[:], "gemini-transcribe-1", "older"
+    calls, state = [], {"missing": False}
+
+    def chunk(path, key, diarize, model):
+        calls.append(model)
+        if model == new and state["missing"]:
+            raise RuntimeError("404 NOT_FOUND model")
+        stop = 200 if model == new else 590
+        return [{"text": "a", "start": float(s), "end": s + 0.5, "speaker": "A"}
+                for s in range(0, stop, 2)], "tr"
+
+    spoken = [[(0.0, 600.0)]]
+    async def speech(path): return spoken[0]
+
+    saved = (gemini_stt._one_chunk, vad.speech_spans, config.GEMINI_API_KEYS,
+             gemini_stt._missing[:], gemini_stt._pool._keys)
+    gemini_stt._one_chunk, vad.speech_spans = chunk, speech
+    config.GEMINI_API_KEYS = ["k"]
+    gemini_stt._pool.replace_keys(["k"])
+
+    async def go():
+        words, _, _ = await gemini_stt._chunk_words(Path("x"), True)
+        return await gemini_stt._whole(Path("x"), words, 600.0, True)
+
+    try:
+        gemini_stt._missing.clear()
+        gemini_stt.MODELS[:] = [new, old]
+        assert asyncio.run(go())[-1]["start"] > 580 and calls == [new, old], calls
+        # אותו חור, אבל בלי דיבור בו (מוזיקה) — לא מתמללים שוב
+        calls.clear()
+        spoken[0] = [(0.0, 200.0)]
+        asyncio.run(go())
+        assert calls == [new], calls
+        # המודל החדש אינו בחשבון: עוברים לישן, ולא מוותרים על ג'ימיני
+        calls.clear()
+        state["missing"] = True
+        assert asyncio.run(go()) and calls == [new, old], calls
+        assert gemini_stt._models() == [old]
+    finally:
+        (gemini_stt._one_chunk, vad.speech_spans, config.GEMINI_API_KEYS) = saved[:3]
+        gemini_stt._missing[:] = saved[3]
+        gemini_stt.MODELS[:] = known
+        gemini_stt._pool.replace_keys(saved[4])
 
 
 @check("קצב הקריאה הוא של מבוגרים, לא של ילדים")
@@ -7587,7 +7917,7 @@ def _():
     assert "↳ קול: אישה" in hebrew._numbered(segs[1:2])
     main_src = inspect.getsource(pipeline)
     assert "voicegender.label(audio, transcript.segments, work)" in main_src
-    assert "measured=measured, research=research)" in main_src
+    assert "measured=measured, research=research, footage=footage)" in main_src
     assert "voicegender.label(audio_path, segments, work)" in main_src
 
 
@@ -7641,7 +7971,8 @@ def _():
     assert "_renumbered(research, moved)" in flow
     given = inspect.getsource(pipeline.translate_given)
     assert given.index("research_notes(") < given.index("gemini_stt.transcribe(")
-    assert "research=research)" in given and "research.cancel()" in given
+    assert "research=research, footage=footage)" in given
+    assert "for task in (research, footage)" in given and "task.cancel()" in given
     assert config.RESEARCH_EARLY_BUDGET > config.RESEARCH_BUDGET
     # תקרה שהועברה גוברת על ברירת המחדל
     assert "budget = budget or config.RESEARCH_BUDGET" in inspect.getsource(hebrew.research_notes)
@@ -8011,7 +8342,8 @@ def _():
         (cloudllm.translate, config.OPENROUTER_API_KEYS, config.GROQ_API_KEYS,
          config.GROQ_TRANSLATE_MODEL) = old[:4]
         cloudllm._rest.clear(); cloudllm._rest.update(old[4])
-    assert calls[0].startswith("OpenRouter") and calls[1].startswith("Groq"), calls
+    assert calls[0].startswith("OpenRouter") and calls[-1].startswith("Groq"), calls
+    assert len(calls) == len(config.OPENROUTER_MODELS) + 1, calls
     assert n == 2 and out[1:3] == ["אני רצינית", "רוצי"] and failed == [], (out, failed)
 
 

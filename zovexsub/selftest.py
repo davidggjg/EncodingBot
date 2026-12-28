@@ -81,7 +81,7 @@ def check_environment() -> None:
 
     from . import align, gemini_stt, vad
     if gemini_stt.available():
-        report(OK, "תמלול", "gemini-3.5-transcribe — תזמונים ודוברים במקור")
+        report(OK, "תמלול", f"{config.GEMINI_STT_MODEL} — תזמונים ודוברים במקור")
     elif config.GEMINI_STT:
         report(WARN, "תמלול", "GEMINI_STT דלוק אבל google-genai לא מותקן")
     else:
