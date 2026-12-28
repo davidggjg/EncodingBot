@@ -53,6 +53,11 @@ FETCH_PROXY = os.getenv("FETCH_PROXY", "").strip()
 # במדינה שלך", היא מנסה שוב פעם אחת דרכו. כל מדינה שבה הסרטון פתוח
 # מתאימה — יוטיוב עצמה מדפיסה את רשימת המדינות. ריק מכבה
 FETCH_PROXY_GEO = os.getenv("FETCH_PROXY_GEO", "").strip()
+# יציאות נוספות לרשת, מופרדות בפסיק, רק לאתרים שהשרת שלהם חוסם או מאט
+# אותנו (NOW). exits.sh בודק יציאות חינמיות וכותב כאן את אלה שעבדו
+FETCH_PROXY_EXTRA = [p.strip() for p in
+                     (os.getenv("FETCH_PROXY_EXTRA") or "").split(",")
+                     if p.strip()]
 FETCH_PROXY_HOSTS = [h.strip().lower().lstrip(".") for h in
                      (os.getenv("FETCH_PROXY_HOSTS") or "").split(",")
                      if h.strip()]

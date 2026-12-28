@@ -80,7 +80,7 @@ def known(url: str) -> Route | None:
         return None
     # הפרוקסי הוחלף ב-.env: הדרך הישנה אינה קיימת יותר
     if route.proxy not in ("", DIRECT, config.FETCH_PROXY,
-                           config.FETCH_PROXY_GEO):
+                           config.FETCH_PROXY_GEO, *config.FETCH_PROXY_EXTRA):
         return None
     return route
 
@@ -95,6 +95,8 @@ def routes(url: str) -> list[Route]:
         ways.append(config.FETCH_PROXY)
     if config.FETCH_PROXY_GEO:
         ways.append(config.FETCH_PROXY_GEO)
+    if _is_now(url):
+        ways += config.FETCH_PROXY_EXTRA
     return [Route(mode, way) for way in ways for mode in MODES]
 
 
@@ -193,6 +195,8 @@ def _named(proxy: str) -> str:
         return "ברירת המחדל"
     if proxy == DIRECT:
         return "ישיר"
+    if proxy in config.FETCH_PROXY_EXTRA:
+        return f"יציאה נוספת {config.FETCH_PROXY_EXTRA.index(proxy) + 1}"
     return "הפרוקסי של חו\"ל" if proxy == config.FETCH_PROXY_GEO else "הפרוקסי"
 
 
@@ -266,7 +270,8 @@ def _exits(url: str, opened: str = "") -> list[str]:
     from . import fetch
     first = config.FETCH_PROXY if fetch.proxied(url) else DIRECT
     return list(dict.fromkeys(x for x in (
-        opened, first, DIRECT, config.FETCH_PROXY, config.FETCH_PROXY_GEO)
+        opened, first, DIRECT, config.FETCH_PROXY, config.FETCH_PROXY_GEO,
+        *config.FETCH_PROXY_EXTRA)
         if x))
 
 

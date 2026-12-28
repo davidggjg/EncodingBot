@@ -51,6 +51,7 @@ def _isolate() -> None:
     config.GROQ_TRANSLATE_MODEL = ""
     config.FETCH_PROXY, config.FETCH_PROXY_GEO = "", ""
     config.FETCH_PROXY_HOSTS = []
+    config.FETCH_PROXY_EXTRA = []
     # שמות מודלים שב-.env של השרת: הבדיקות על ההתנהגות, לא על הבחירה שלו
     config.GEMINI_STRONG_MODELS = ["gemini-helium", "gemini-4-hydrogen",
                                    "gemini-3.8-flash", "gemini-3.6-flash",
@@ -9830,6 +9831,82 @@ def _():
         shutil.rmtree(box, ignore_errors=True)
 
 
+@check("[EXITS] מדידת יציאות: מהירה נשמרת, חסומה לא, ושאר ה-.env לא משתנה")
+def _():
+    import contextlib
+    import http.server
+    import io
+    import os
+    import threading
+    import exits
+    from zovexsub import links, segments
+    box = Path(tempfile.mkdtemp())
+    blob = b"\x47" + b"x" * 200_000
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            time.sleep(0.02)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{server.server_port}"
+    page = "https://www.nowtv.com.tr/X/bolum/1"
+    body = ("#EXTM3U\n" + "".join(f"#EXTINF:1,\n{i}.ts\n" for i in range(5000))
+            + "#EXT-X-ENDLIST\n")
+
+    async def open_page(url, way):
+        if way != "http://h:1":
+            raise links.PageError("אין חיבור לשרת")
+        return root + "/a.m3u8", links.Route("bare", links.DIRECT), body
+
+    async def nothing(*a, **k):
+        return 200, "loc=TR"
+
+    async def resolve(url):
+        return url
+
+    async def stage(url):
+        return "x"
+    kept = []
+    keep = (links.open_page, links._again, links.resolve, exits.stage,
+            exits.save, exits.SECONDS, sys.argv, config.FETCH_PROXY_EXTRA,
+            {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")})
+    try:
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
+        links.open_page, links._again, links.resolve = open_page, nothing, resolve
+        exits.stage, exits.SECONDS = stage, 0.5
+        exits.save = lambda path, good: kept.extend(good)
+        sys.argv = ["exits.py", page, "--try", "http://h:1,http://h:2", "--save"]
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            assert asyncio.run(exits.main()) == 0
+        assert kept == ["http://h:1"], said.getvalue()
+        assert "יציאה נוספת 1 [TR]: 4 חיבורים" in said.getvalue(), said.getvalue()
+        assert "יציאה נוספת 2 [TR]: ❌ אין חיבור" in said.getvalue()
+        env = box / ".env"
+        env.write_text("A=1\nFETCH_PROXY_EXTRA=old\nB=2\n", encoding="utf-8")
+        keep[4](env, ["http://h:1", "http://h:3"])
+        assert env.read_text() == "A=1\nB=2\nFETCH_PROXY_EXTRA=http://h:1,http://h:3\n"
+        keep[4](env, [])
+        assert env.read_text() == "A=1\nB=2\n"
+    finally:
+        (links.open_page, links._again, links.resolve, exits.stage, exits.save,
+         exits.SECONDS, sys.argv, config.FETCH_PROXY_EXTRA) = keep[:8]
+        for k, v in keep[8].items():
+            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        server.shutdown()
+        shutil.rmtree(box, ignore_errors=True)
+
+
 @check("[SEGMENTS] האיכות שנבחרה, מה נשאר ל-yt-dlp, והיציאות של NOW")
 def _():
     from zovexsub import links, segments
@@ -9864,6 +9941,16 @@ def _():
         config.FETCH_PROXY_HOSTS = ["other.com"]
         assert asyncio.run(links.sources(page)) == [
             links.DIRECT, warp, abroad]
+        # יציאות נוספות: רק ל-NOW, והכתובת שלהן לא מגיעה ללוג
+        config.FETCH_PROXY_EXTRA = ["http://u:secret@h:1", "http://h:2"]
+        try:
+            assert asyncio.run(links.sources(page))[-2:] == ["http://u:secret@h:1",
+                                                             "http://h:2"]
+            assert links.Route("origin", "http://h:2") in links.routes(page)
+            assert not any("h:2" in r.proxy for r in links.routes("https://c.x/a"))
+            assert links._named("http://u:secret@h:1") == "יציאה נוספת 1"
+        finally:
+            config.FETCH_PROXY_EXTRA = []
         assert asyncio.run(links.sources("https://tvdiziler.tv/a")) == [""]
         # פניה שנפלה חוזרת, ותשובה של סירוב לא
         real, codes = links._get, [0, 0, 200, 403]
