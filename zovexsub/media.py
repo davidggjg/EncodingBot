@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config, earlyup, weld
+from . import config
 
 log = logging.getLogger(__name__)
 
@@ -1717,28 +1717,8 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
                  index + 1, segments, finished[0])
         return piece
 
-    # [EARLY_UPLOAD] קטעים שהסתיימו נכנסים מיד לקובץ הסופי, והוא עולה
-    # לטלגרם תוך כדי. רק בניסיון הראשון: בשני כבר משהו השתבש
-    welding = None if reuse else weld.start(
-        video, dst, segments, span, duration, fps,
-        config.BURN_CODEC or settings["codec"],
-        await _audio_args(video, track), track, earlyup.current(),
-        lambda: sum(done) / duration if duration > 0 else 0.0)
-
-    async def welded(index: int) -> Path:
-        piece = await one(index)
-        if welding is not None:
-            welding.ready(index, piece)
-        return piece
-
-    try:
-        async with pool.job() as token:
-            pieces = await asyncio.gather(
-                *(welded(i) for i in range(segments)))
-    except BaseException:
-        if welding is not None:
-            await welding.abort("הצריבה לא הושלמה")
-        raise
+    async with pool.job() as token:
+        pieces = await asyncio.gather(*(one(i) for i in range(segments)))
     # מכאן והלאה כשלון משאיר את הקטעים על הדיסק בכוונה: הם תקינים,
     # והניסיון הבא מדלג עליהם במקום לצרוב את כל הסרט מחדש
 
@@ -1758,21 +1738,6 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
 
     if on_progress:
         await on_progress(ASSEMBLE_FROM, "מרכיב")
-
-    if welding is not None and await welding.finish(limit):
-        try:
-            await _verify(welding.out, duration, fps)
-            await _check_codec(welding.out,
-                               config.BURN_CODEC or settings["codec"])
-        except (FFmpegError, OSError) as exc:
-            await welding.abort(f"לא עברה בדיקה: {exc}")
-        else:
-            welding.out.replace(dst)
-            earlyup.current().seal(dst)
-            shutil.rmtree(work, ignore_errors=True)
-            log.info("הצריבה המקבילית הסתיימה, הורכבה תוך כדי: %.0fMB",
-                     dst.stat().st_size / 1024 ** 2)
-            return dst
 
     audio = await _audio_args(video, track)
 

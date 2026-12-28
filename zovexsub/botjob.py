@@ -21,7 +21,7 @@ import weakref
 import zipfile
 from pathlib import Path
 
-from . import (accounts, allowlist, botapi, botmenu, config, credits, earlyup, fastio, fetch, fileid,
+from . import (accounts, allowlist, botapi, botmenu, config, credits, fastio, fetch, fileid,
                fullsize, learn, localbot, media, memory, naming, pipeline, swarm,
                unsent)
 from . import progress as prog
@@ -1703,7 +1703,6 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
     claim(chat_id, work)
     dst = work / f"{source.stem}.he.mp4"
     held = ""
-    early = None
     # [ADMIT] לגלות עכשיו שאין מי שיעלה, ולא אחרי שעה של צריבה. ברקע
     botmenu._detach(accounts.check_delivery(), "בדיקת ערוץ האחסון")
     try:
@@ -1752,9 +1751,7 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
             limit = str(fullsize.CAP_GB)
         if limit.isdigit() and int(limit) > 0:
             profile = f"cap:{int(limit) * 1000}:{profile or 'quality'}"
-        # [EARLY_UPLOAD] הסרט עולה בזמן שהוא נצרב
-        with earlyup.session(bool(config.UPLOAD_VIA_ACCOUNT)) as early, \
-                media.full_size(size_pick != fullsize.SMALL):
+        with media.full_size(size_pick != fullsize.SMALL):
             await media.burn(source, srt_path, dst, on_progress=on_burn,
                              style=style, profile=profile,
                              track=getattr(choice, "track", 0) or 0)
@@ -1863,8 +1860,6 @@ async def _burn_now(chat_id, source: Path, srt_path: Path, work: Path,
         if held:
             await unsent.failed(chat_id, held)
     finally:
-        if early is not None:
-            early.cancel()               # אחרי מסירה זה לא עושה כלום
         release(chat_id)
         # רק התמונה של העבודה הזאת. התמונה של הסרט הבא בתור, אם כבר
         # נשלחה, שייכת לו — קודם היא נמחקה כאן
@@ -2287,11 +2282,7 @@ async def _relay_video(chat_id, dst: Path, info: dict, stream: dict,
     except Exception:  # noqa: BLE001
         who = "?"
     log.info("העלאה: %.2fGB ← חשבון %s (id=%s)", size / 1024 ** 3, which, who)
-    order = await accounts.upload_order(user, which, size)
-    # [EARLY_UPLOAD] החשבון שהסרט כבר אצלו קודם, אם מותר לו הגודל הסופי
-    ahead = earlyup.client_for(dst)
-    order.sort(key=lambda item: ahead is None or item[0] is not ahead[0])
-    for client, name in order:
+    for client, name in await accounts.upload_order(user, which, size):
         if await _relay_with(client, name, chat_id, dst, info, stream,
                              thumb, screen, full_cover, caption):
             return True
@@ -2397,27 +2388,8 @@ async def _relay_with(user, which: str, chat_id, dst: Path, info: dict,
             return None
 
     try:
-        async def finishing(done, total, note: str = "") -> None:
-            await screen.show(
-                f"📤 משלים העלאה · {done / 1048576:.0f}/"
-                f"{total / 1048576:.0f}MB אחרונים · {note}")
-
-        sent = None
-        handle = await earlyup.claim(user, dst, on_progress=finishing)
-        if handle is not None:
-            try:
-                sent = (await with_cover(handle)
-                        or await user.send_file(where, handle, **common))
-                got_size = getattr(getattr(sent, "file", None), "size", size)
-                if got_size and got_size != size:
-                    sent = None
-                    raise RuntimeError(f"התקבלו {got_size} בתים מתוך {size}")
-            except Exception as exc:  # noqa: BLE001 — חלק שפג אצל טלגרם
-                log.warning("ההעלאה המוקדמת לא התקבלה (%s: %s) — מעלה "
-                            "מחדש", type(exc).__name__, exc)
-        if sent is None:
-            handle = await fastio.upload(user, dst, on_progress=on_upload)
-            sent = await with_cover(handle) if handle is not None else None
+        handle = await fastio.upload(user, dst, on_progress=on_upload)
+        sent = await with_cover(handle) if handle is not None else None
         if sent is not None:
             pass
         elif handle is not None:
