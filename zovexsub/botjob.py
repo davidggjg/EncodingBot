@@ -610,20 +610,47 @@ async def _send_extras(chat_id, work: Path) -> None:
             localbot.clear_outbox(item)
 
 
+class Pace:
+    """[PACE] קצב וזמן שנותר, שניהם מחצי הדקה האחרונה.
+
+    נמדד אצל המשתמש: "30% · 3.1MB/s · נותרו 55:24". הקצב היה ממוצע מתחילת
+    ההורדה, והזמן בא מ-yt-dlp שמחשב אותו משלוש השניות האחרונות. אותו
+    ממוצע גם הראה 2.5MB/s על הורדה שכבר עמדה."""
+    WINDOW = 30.0
+
+    def __init__(self) -> None:
+        self.marks: list[tuple[float, float]] = [(time.monotonic(), 0.0)]
+
+    def add(self, done: float, total: float) -> tuple[float, float]:
+        """(בייטים לשנייה, שניות שנותרו או 0 כשאי אפשר לדעת)"""
+        now = time.monotonic()
+        if done < self.marks[-1][1]:
+            # עבר לקובץ הבא (שמע אחרי וידאו) או התחיל מחדש
+            self.marks = [(now, done)]
+            return 0.0, 0.0
+        self.marks.append((now, done))
+        while len(self.marks) > 2 and self.marks[1][0] <= now - self.WINDOW:
+            self.marks.pop(0)
+        since, before = self.marks[0]
+        speed = (done - before) / max(0.1, now - since)
+        left = (total - done) / speed if total > done and speed > 1024 else 0.0
+        return speed, left
+
+
 async def _from_link(choice, work: Path, screen: "Screen") -> Path | None:
     """מוריד מקישור, עם הרזולוציה שנבחרה בכפתורים."""
-    began = time.monotonic()
+    pace = Pace()
 
     async def on_progress(done: float, total: float, eta: float = 0.0,
                           note: str = "") -> None:
-        elapsed = max(0.1, time.monotonic() - began)
+        speed, left = pace.add(done, total)
         parts = [f"{done / 1048576:.0f}MB"]
         if total:
             parts[0] = (f"{done / 1048576:.0f}/{total / 1048576:.0f}MB · "
                         f"{done * 100 / total:.0f}%")
-        parts.append(f"{done / 1048576 / elapsed:.1f}MB/s")
-        if eta > 0:
-            parts.append(f"נותרו {int(eta) // 60}:{int(eta) % 60:02d}")
+        parts.append(f"{speed / 1048576:.1f}MB/s")
+        if left > 0:
+            parts.append(f"נותרו {int(left) // 60}:{int(left) % 60:02d}")
         if note:
             parts.append(note)
         await screen.show("🔗 מוריד · " + " · ".join(parts))

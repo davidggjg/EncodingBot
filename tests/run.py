@@ -9760,6 +9760,33 @@ def _():
         shutil.rmtree(box, ignore_errors=True)
 
 
+@check("[PACE] הקצב והזמן שנותר בהורדה מסכימים, ותקיעה נראית מיד")
+def _():
+    from zovexsub import botjob
+    clock, real = [1000.0], botjob.time.monotonic
+    mb = 1048576
+    try:
+        botjob.time.monotonic = lambda: clock[0]
+        pace, done = botjob.Pace(), 0.0
+        for _step in range(240):                    # 4 דקות ב-3MB/s
+            clock[0] += 1
+            done += 3 * mb
+            speed, left = pace.add(done, 2516 * mb)
+        assert abs(speed / mb - 3) < 0.05, speed
+        assert abs(left - (2516 * mb - done) / speed) < 1, left
+        for _step in range(35):                     # נתקע
+            clock[0] += 1
+            speed, left = pace.add(done, 2516 * mb)
+        assert speed < 0.1 * mb and left == 0, (speed, left)
+        # קובץ השמע מתחיל מאפס: לא קצב שלילי
+        clock[0] += 1
+        assert pace.add(1 * mb, 50 * mb) == (0.0, 0.0)
+        clock[0] += 2
+        assert pace.add(5 * mb, 50 * mb)[0] == 2 * mb
+    finally:
+        botjob.time.monotonic = real
+
+
 @check("[RACE] NOW יורד מהיציאה המהירה, ולא מהראשונה שענתה")
 def _():
     import json
