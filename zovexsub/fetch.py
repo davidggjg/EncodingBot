@@ -701,6 +701,47 @@ async def download(url: str, work: Path, on_progress=None,
     return got
 
 
+async def _renewing(page: str, url: str, work: Path, on_progress=None,
+                    fmt: str = "") -> Path:
+    """[RENEW] רשימת מקטעים מדף, שמתחדשת כשהכתובת מפסיקה לעבוד באמצע.
+
+    נמדד אצל המשתמש (28/12): NOW ירד דרך הפרוקסי, ואחרי 192MB נעצר לתשע
+    דקות. הכתובת חתומה ל-IP, וכשהוא מתחלף כל מקטע מסורב; yt-dlp עבר
+    אחד אחד על כל שאר הסרט, וכישלון רגיל היה מוחק את מה שכבר ירד.
+    כאן נשארים הקבצים החלקיים, מבקשים כתובת חדשה, ו-yt-dlp ממשיך משם
+    """
+    most, idle = 0, 0
+    while True:
+        try:
+            if not url:
+                url = await links.renew(page)
+            route = links.known(url) or links.Route()
+            return await _ytdlp_once(
+                url, work, on_progress, fmt, route.mode, proxy=route.proxy,
+                cookies_ok=route.proxy != (config.FETCH_PROXY_GEO or "-"),
+                steady=True)
+        except StalePlayer:
+            raise
+        except (FetchError, links.PageError) as exc:
+            have = disk_bytes(work)
+            idle = 0 if have > most + 1048576 else idle + 1
+            most = max(most, have)
+            low = str(exc).lower()
+            if (idle >= RENEW_TRIES or "no space" in low
+                    or "אין מקום" in low):
+                raise FetchError(str(exc)) from exc
+            log.warning("[RENEW] ההורדה נקטעה ב-%.0fMB (%s) — כתובת חדשה "
+                        "וממשיכים משם", have / 1048576, str(exc)[:80])
+            if on_progress:
+                try:
+                    await on_progress(have, 0, 0.0, "🔁 הקישור נקטע — ממשיך "
+                                                    "מאותה נקודה…")
+                except Exception:  # noqa: BLE001
+                    pass
+            url = ""
+            await asyncio.sleep(RENEW_PAUSE * idle)
+
+
 async def _download(url: str, work: Path, on_progress=None,
                     fmt: str = "") -> Path:
     if config.COBALT_URL:
@@ -842,6 +883,10 @@ def _note_success() -> None:
 # בדיוק ירד דקות אחר כך בלי שום שינוי — הפרוקסי החינמי פשוט מתנדנד
 PROXY_ROUNDS = 2
 PROXY_PAUSE = 20.0
+# [RENEW] כמה ניסיונות ברצף בלי אף מגה־בייט חדש עד שמוותרים, והמרווח
+RENEW_TRIES = 5
+RENEW_STALL = 25.0
+RENEW_PAUSE = 10.0
 # סימן ל-_browser_args: לעקוף את FETCH_PROXY ולהוריד ישר מהשרת
 DIRECT = links.DIRECT
 
@@ -882,6 +927,8 @@ def _flaky(text: str) -> bool:
 async def _ytdlp(url: str, work: Path, on_progress=None,
                  fmt: str = "") -> Path:
     """כמו _ytdlp_ladder, ובקישור שעובר בפרוקסי — עוד סבב אחרי הפסקה."""
+    if links.page_of(url):
+        return await _renewing(links.page_of(url), url, work, on_progress, fmt)
     rounds = 1 + (PROXY_ROUNDS if proxied(url) else 0)
     for turn in range(rounds):
         try:
@@ -982,8 +1029,11 @@ def _geo_blocked(text: str) -> bool:
 
 async def _ytdlp_once(url: str, work: Path, on_progress=None,
                       fmt: str = "", mode: str = "origin",
-                      proxy: str = "", cookies_ok: bool = True) -> Path:
-    """מוריד את הווידאו הטוב ביותר שנכנס במגבלה, וממזג לקובץ אחד."""
+                      proxy: str = "", cookies_ok: bool = True,
+                      steady: bool = False) -> Path:
+    """מוריד את הווידאו הטוב ביותר שנכנס במגבלה, וממזג לקובץ אחד.
+
+    steady: תקיעה מפילה את הניסיון, ומי שקרא ממשיך משם (_renewing)"""
     if not available():
         raise FetchError("yt-dlp לא מותקן על השרת. התקנה: pip install yt-dlp")
     rest = _breaker_open()
@@ -1013,7 +1063,12 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
         # [NAMING] הקובץ תמיד נקרא source, ולכן השם האמיתי נרשם בצד
         "--print-to-file", "before_dl:%(title)s",
         str(work / naming.ORIGIN_FILE).replace("%", "%%"),
-    ] + (["--cookies", str(cookies)] if cookies else []) + [url]
+    ] + (["--cookies", str(cookies)] if cookies else []) + (
+        # מקטע לעולם לא מדולג: הוא חוזר עד שהשעון שלמטה עוצר הכול.
+        # --abort-on-unavailable-fragments נבדק ונפסל: yt-dlp סוגר את הקובץ
+        # ואז רושם את המקטע שלפני התקלה כגמור, והוא נעלם בהמשך ההורדה
+        ["--fragment-retries", "infinite", "--retries", "infinite",
+         "--retry-sleep", "fragment:2"] if steady else []) + [url]
     log.info("מוריד מקישור: %s", url)
     # איזה מוריד באמת פועל קובע אם ההתקדמות מדווחת מהמוריד או מהדיסק,
     # ובלי השורה הזאת אין דרך לדעת זאת מהלוג
@@ -1030,12 +1085,15 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
     )
 
     # מצב משותף בין המוריד לשעון הדיסק: מתי דווח לאחרונה וכמה בסך הכל
-    seen = {"at": 0.0, "total": 0.0}
+    seen = {"at": 0.0, "total": 0.0, "stuck": 0.0, "hole": 0.0}
 
     async def pump() -> None:
         assert proc.stdout
         async for raw in proc.stdout:
             line = raw.decode("utf-8", "replace").strip()
+            if steady and "skipping fragment" in line.lower():
+                seen["hole"] = 1.0
+                kill_tree(proc)
             if not line.startswith("zx ") or not on_progress:
                 if line and not line.startswith("zx "):
                     log.debug("yt-dlp: %s", line[:120])
@@ -1064,13 +1122,25 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
 
     async def watch() -> None:
         """מדווח מהדיסק כשהמוריד שותק, ומזהה תקיעה אמיתית."""
-        if not on_progress:
+        if not on_progress and not steady:
             return
         grew_at = time.monotonic()
         most = 0
         while proc.returncode is None:
             await asyncio.sleep(config.FETCH_WATCH_EVERY)
             now = time.monotonic()
+            if steady:
+                done = disk_bytes(work)
+                if done != most:
+                    most, grew_at = done, now
+                # אחרי המקטע האחרון נשארת רק האריזה, והיא אינה תקיעה
+                if (now - grew_at > min(RENEW_STALL, config.FETCH_STALL)
+                        and any(work.glob("*.ytdl"))):
+                    seen["stuck"] = now - grew_at
+                    kill_tree(proc)
+                    return
+            if not on_progress:
+                continue
             if now - seen["at"] < config.FETCH_WATCH_EVERY * 2.5:
                 continue        # המוריד מדווח בעצמו — לא מתערבים
             done = disk_bytes(work)
@@ -1097,6 +1167,13 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
         # עצירה, שגיאה או כל יציאה אחרת לפני הסוף: כל העץ מת יחד
         kill_tree(proc)
 
+    if seen["hole"]:
+        # אי אפשר להמשיך מקובץ שחסר בו מקטע באמצע
+        for leftover in work.glob("source.*"):
+            leftover.unlink(missing_ok=True)
+        raise FetchError("חלק מהסרט לא ירד")
+    if seen["stuck"]:
+        raise FetchError(f"האתר הפסיק לשלוח נתונים ({seen['stuck']:.0f} שניות)")
     if proc.returncode != 0:
         stderr = (err or b"").decode("utf-8", "replace")
         # רק חסימה אמיתית מקדמת את המפסק. קישור שגוי או סרטון פרטי הם

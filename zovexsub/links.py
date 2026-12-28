@@ -52,6 +52,7 @@ class PageError(RuntimeError):
 
 _known: dict[str, tuple[Route, float]] = {}
 _pages: dict[str, tuple[str, str, float]] = {}     # דף → (וידאו, שם, מתי)
+_origin: dict[str, str] = {}                       # רשימת HLS → הדף שמסר אותה
 
 
 def _host(url: str) -> str:
@@ -249,16 +250,29 @@ def _in_player(player: str, base: str) -> str:
     return f"https://www.youtube.com/watch?v={tube.group(1)}" if tube else inner
 
 
-def _exits(url: str) -> list[str]:
+def _exits(url: str, opened: str = "") -> list[str]:
     """היציאות לרשת בשמן המלא. "ברירת המחדל" תלויה בשרת, וכאן שני שרתים
-    שונים חייבים לראות אותו IP."""
+    שונים חייבים לראות אותו IP. opened = היציאה שפתחה את הדף, ראשונה:
+    נמדד אצל המשתמש ש-NOW לא עונה לשרת ישירות, רק דרך הפרוקסי."""
     from . import fetch
     first = config.FETCH_PROXY if fetch.proxied(url) else DIRECT
     return list(dict.fromkeys(x for x in (
-        first, DIRECT, config.FETCH_PROXY, config.FETCH_PROXY_GEO) if x))
+        opened, first, DIRECT, config.FETCH_PROXY, config.FETCH_PROXY_GEO)
+        if x))
 
 
-async def _now_video(url: str, page: str) -> str:
+async def renew(page: str) -> str:
+    """כתובת חדשה לאותו דף: הישנה נחתמה ל-IP שכבר התחלף, או פגה."""
+    old = _pages.pop(page, None)
+    if old:
+        forget(old[0])
+    video = await resolve(page)
+    if is_playlist(video) and known(video) is None:
+        await open_playlist(video)
+    return video
+
+
+async def _now_video(url: str, page: str, opened: str = "") -> str:
     """כתובת הווידאו של NOW, אחרי שנפתחה באמת מאותה יציאה שביקשה אותה."""
     # בדפי רשימה ("/bolumler") הנגן מחזיק סרטון אחר לגמרי, בלי שום רמז
     found = re.search(r'\bdata-video-id="(\d+)"', page)
@@ -268,7 +282,7 @@ async def _now_video(url: str, page: str) -> str:
     where = urllib.parse.urlsplit(url)
     ask = f"{where.scheme}://{where.netloc}/ajax/stream"
     why = "אין חיבור לשרת"
-    for way in _exits(url):
+    for way in _exits(url, opened):
         try:
             code, body = await _get(ask, Route("bare", way), referer=url,
                                     form=f"video_id={found.group(1)}")
@@ -292,6 +306,20 @@ async def _now_video(url: str, page: str) -> str:
     raise PageError(f"NOW לא מסר את הסרטון ({why}).")
 
 
+def page_of(video: str) -> str:
+    """הדף שממנו הגיעה הרשימה, כדי לבקש ממנו כתובת חדשה. ריק = אין."""
+    return _origin.get(video, "")
+
+
+def _keep(page: str, video: str, title: str) -> str:
+    _pages[page] = (video, title, time.monotonic())
+    if is_playlist(video):
+        while len(_origin) > 200:
+            _origin.pop(next(iter(_origin)))
+        _origin[video] = page
+    return video
+
+
 async def resolve(url: str) -> str:
     """כתובת הווידאו של דף, או הקישור עצמו כשאינו דף שאנחנו מכירים."""
     if not is_page(url):
@@ -299,17 +327,17 @@ async def resolve(url: str) -> str:
     video, _, at = _pages.get(url, ("", "", 0.0))
     if video and time.monotonic() - at < PAGE_KEEP:
         return video
-    _, page, why = await find(url, lambda t: "<html" in t[:2000].lower(),
-                              modes=("origin",))
+    route, page, why = await find(url, lambda t: "<html" in t[:2000].lower(),
+                                  modes=("origin",))
     if not page:
         site = "NOW" if _is_now(url) else "TvDiziler"
         raise PageError(f"הדף של {site} לא נפתח ({why}).")
     if _is_now(url):
         # פרק שאינו קיים מופנה לדף הבית, ושם אין נגן
-        video, title = await _now_video(url, page), _title(page)
-        _pages[url] = (video, title, time.monotonic())
+        video = await _now_video(url, page, route.proxy)
+        title = _title(page)
         log.info("NOW: %s ← %s", title or "בלי שם", _host(video))
-        return video
+        return _keep(url, video, title)
     players = list(dict.fromkeys(re.findall(r'data-hhs="([^"]+)"', page)))
     if not players:
         raise PageError("אין נגן בדף הזה. שלח קישור לדף של <b>פרק</b> "
@@ -321,8 +349,7 @@ async def resolve(url: str) -> str:
         video = _in_player(player, inner)
         if video:
             title = _title(page)
-            _pages[url] = (video, title, time.monotonic())
             log.info("TvDiziler: %s ← %s", title or "בלי שם", _host(video))
-            return video
+            return _keep(url, video, title)
     raise PageError("הנגן של TvDiziler לא מסר סרטון"
                     + (f" ({why})." if why else ". ייתכן שהאתר השתנה."))

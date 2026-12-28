@@ -9599,9 +9599,11 @@ def _():
         video = asyncio.run(links.resolve(base + "bolum/1"))
         assert video.endswith("ip=" + warp), video
         assert links.known(video) == links.Route("bare", warp)
+        assert links.page_of(video) == base + "bolum/1"
         assert asked == [(warp, "video_id=128911", base + "bolum/1")], asked
         assert links.title_of(base + "bolum/1") == "Sahtekarlar 1. Bölüm"
         # יציאה שהאתר חוסם: עוברים לבאה, ושוב שתי הבקשות יחד
+        assert links._exits(base, links.DIRECT)[0] == links.DIRECT
         links._pages.clear()
         links._known.clear()
         state["blocked"] = (warp,)
@@ -9623,6 +9625,127 @@ def _():
             store.update(old)
         (config.FETCH_PROXY, config.FETCH_PROXY_HOSTS,
          config.FETCH_PROXY_GEO) = was[3:]
+
+
+@check("[RENEW] קישור שמת או נתקע באמצע מתחדש, והסרט יוצא שלם ובלי להתחיל מאפס")
+def _():
+    import collections
+    import http.server
+    import os
+    import subprocess
+    import threading
+    from zovexsub import links
+    box = Path(tempfile.mkdtemp())
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x90:r=25:d=40", "-f", "lavfi", "-i",
+                    "sine=d=40", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-g", "25", "-c:a", "aac", "-f", "hls", "-hls_time", "1",
+                    "-hls_list_size", "0", str(box / "a.m3u8")], check=True)
+    parts = len(list(box.glob("*.ts")))
+    served = collections.Counter()      # מקטע ← כמה פעמים נשלח
+    used = collections.Counter()        # כתובת ← כמה מקטעים כבר מסרה
+    given, notes, free = [0], [], threading.Event()
+    # כתובת 1 מסורבת אחרי 12 מקטעים, 2 משתתקת אחרי 12, והבאות תקינות
+    dead = {"always": False}
+
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            _, token, name = self.path.split("/")
+            if name.endswith(".ts"):
+                used[token] += 1
+                worn = used[token] > 12
+                if dead["always"] or (token == "1" and worn):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if token == "2" and worn:
+                    free.wait(30)
+                    return
+                served[name] += 1
+            data = (box / name).read_bytes()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass                    # המוריד נעצר באמצע, כמתוכנן
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{server.server_port}"
+    names = ("FETCH_PROXY", "FETCH_PROXY_GEO", "FETCH_COOKIES", "COBALT_URL",
+             "FETCH_STALL", "FETCH_WATCH_EVERY", "FETCH_ARIA2")
+    was = {n: getattr(config, n) for n in names}
+    keep = (links.resolve, links._known.copy(), links._pages.copy(),
+            fetch.RENEW_PAUSE, fetch.RENEW_TRIES,
+            {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")})
+    page = "https://www.nowtv.com.tr/X/bolum/1"
+
+    async def resolve(url):
+        if url not in links._pages:
+            given[0] += 1
+            links._keep(url, f"{root}/{given[0]}/a.m3u8", "X 1. Bölüm")
+        return links._pages[url][0]
+
+    async def note(done, total, eta, text=""):
+        notes.append(text)
+
+    def frames(path):
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v", "-f",
+             "framemd5", "-"], capture_output=True, text=True, check=True).stdout
+        return [x.split(",")[-1].strip() for x in out.splitlines()
+                if x[:1] != "#"]
+    try:
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
+        for n in names[:4]:
+            setattr(config, n, "")
+        config.FETCH_STALL, config.FETCH_WATCH_EVERY = 3.0, 0.5
+        fetch.RENEW_PAUSE = 0.05
+        links.resolve = resolve
+        links._known.clear()
+        links._pages.clear()
+        work = box / "w"
+        work.mkdir()
+        got = asyncio.run(fetch.download(page, work, note, "best"))
+        assert given[0] == 3, given                  # שני חידושים, לא יותר
+        lost = {f.name for f in box.glob("*.ts")} - set(served)
+        assert not lost, (lost, parts, sorted(served.values()))
+        # המשיך ולא התחיל מאפס: רק מקטעים שהיו באוויר ירדו שוב
+        assert sum(served.values()) <= parts + 2 * config.FETCH_CONNECTIONS, served
+        # כל תמונה, פעם אחת ובסדר הנכון
+        assert frames(got) == frames(box / "a.m3u8"), len(frames(got))
+        length = asyncio.run(media.duration_seconds(got))
+        assert abs(length - 40) < 0.3, length
+        assert any("ממשיך" in n for n in notes), notes
+        # אתר שמסרב תמיד: נגמר בשגיאה, לא בלולאה ולא בקובץ חלקי
+        dead["always"], fetch.RENEW_TRIES = True, 2
+        links._pages.clear()
+        again = box / "w2"
+        again.mkdir()
+        try:
+            asyncio.run(fetch.download(page, again, None, "best"))
+            raise AssertionError("הורדה חסרה עברה")
+        except fetch.FetchError:
+            pass
+        assert given[0] == 5, given
+    finally:
+        free.set()
+        for n, v in was.items():
+            setattr(config, n, v)
+        links.resolve, fetch.RENEW_PAUSE, fetch.RENEW_TRIES = (
+            keep[0], keep[3], keep[4])
+        for store, old in ((links._known, keep[1]), (links._pages, keep[2])):
+            store.clear()
+            store.update(old)
+        for k, v in keep[5].items():
+            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        server.shutdown()
+        shutil.rmtree(box, ignore_errors=True)
 
 
 @check("[ROUTES] הדרך הבאה לפי התקלה, והורדה שנחסמה עוברת לפרוקסי גם מחוץ לרשימה")
