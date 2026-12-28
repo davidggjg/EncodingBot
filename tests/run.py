@@ -9760,6 +9760,83 @@ def _():
         shutil.rmtree(box, ignore_errors=True)
 
 
+@check("[RACE] NOW יורד מהיציאה המהירה, ולא מהראשונה שענתה")
+def _():
+    import json
+    from zovexsub import links
+    warp, abroad = "socks5://127.0.0.1:1", "http://127.0.0.1:2"
+    page = "https://www.nowtv.com.tr/X/bolum/1"
+    stores = (links._known, links._pages, links._ids, links._prefer, links._origin)
+    was = (links._get, links._pull, links.RACE_SECONDS, config.FETCH_PROXY,
+           config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO,
+           [dict(s) for s in stores], fetch._ytdlp_once, fetch.RENEW_PAUSE)
+    rate, pulled, used = {links.DIRECT: 1, warp: 3}, set(), []
+
+    async def get(url, route, referer="", timeout=0, form=""):
+        way = route.proxy or links.DIRECT
+        if "/ajax/stream" in url:
+            return 200, json.dumps({"video_url": f"https://cdn.x/m.m3u8?ip={way}"})
+        if "m.m3u8" in url:
+            return ((200, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n"
+                     "#EXT-X-STREAM-INF:BANDWIDTH=2\ntop.m3u8\n")
+                    if url.endswith("ip=" + way) else (403, ""))
+        if "top.m3u8" in url:
+            return 200, "#EXTM3U\n" + "".join(f"s{i}.ts\n" for i in range(9000))
+        return 200, '<html><div data-video-id="5"></div></html>'
+
+    async def pull(url, way, seconds):
+        assert url.startswith("https://cdn.x/s"), url
+        pulled.add(way)
+        await asyncio.sleep(0.05)
+        return rate[way]
+
+    async def once(url, work, on_progress=None, fmt="", mode="", proxy="",
+                   cookies_ok=True, steady=0):
+        used.append(proxy)
+        if len(used) in fail:
+            raise fetch.FetchError("נתקע")
+        return Path("x.mp4")
+    fail = ()
+
+    def go():
+        links._pages.clear()
+        links._known.clear()
+        used.clear()
+        pulled.clear()
+
+        async def run():
+            return await fetch._ytdlp(await links.resolve(page), Path("/nowhere"))
+        asyncio.run(run())
+        return used
+    try:
+        for s in stores:
+            s.clear()
+        links._get, links._pull, links.RACE_SECONDS = get, pull, 0.8
+        fetch._ytdlp_once, fetch.RENEW_PAUSE = once, 0
+        config.FETCH_PROXY, config.FETCH_PROXY_GEO = warp, abroad
+        config.FETCH_PROXY_HOSTS = ["other.com"]
+        assert go() == [warp], used                 # ברירת המחדל כאן היא ישיר
+        assert pulled == {links.DIRECT, warp}, pulled       # וחו"ל לא נמדד
+        assert go() == [warp] and not pulled        # התוצאה נזכרת
+        # המהירה מתה פעמיים ברצף: חוזרים ליציאה שפתחה את הדף
+        fail = (1, 2)
+        assert go()[-1] == links.DIRECT, used
+        fail = ()
+        # אף יציאה לא נמדדה: ממשיכים כרגיל ולא נופלים
+        rate[links.DIRECT] = rate[warp] = 0
+        links._prefer.clear()
+        assert go() == [links.DIRECT], used
+        config.FETCH_PROXY = ""
+        assert go() == [links.DIRECT] and not pulled        # אין במה לבחור
+    finally:
+        (links._get, links._pull, links.RACE_SECONDS, config.FETCH_PROXY,
+         config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO) = was[:6]
+        fetch._ytdlp_once, fetch.RENEW_PAUSE = was[7:]
+        for s, old in zip(stores, was[6]):
+            s.clear()
+            s.update(old)
+
+
 @check("[ROUTES] הדרך הבאה לפי התקלה, והורדה שנחסמה עוברת לפרוקסי גם מחוץ לרשימה")
 def _():
     from zovexsub import links

@@ -712,6 +712,8 @@ async def _renewing(page: str, url: str, work: Path, on_progress=None,
     """
     most, idle = 0, 0
     lanes = max(1, config.FETCH_PAGE_CONNECTIONS)
+    if await links.race(page, url, lanes):
+        url = ""
     while True:
         try:
             if not url:
@@ -740,6 +742,8 @@ async def _renewing(page: str, url: str, work: Path, on_progress=None,
                 except Exception:  # noqa: BLE001
                     pass
             url = ""
+            if idle > 1:
+                links.drop_preferred(page)      # המהירה מתה: גם האחרות
             lanes = max(min(4, lanes), lanes // 2)
             await asyncio.sleep(RENEW_PAUSE * idle)
 
