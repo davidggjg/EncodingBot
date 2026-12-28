@@ -9078,8 +9078,68 @@ def _():
     os.close(handle)
 
 
+@check("[CHAPTERS] סרט עם פרקים יוצא שלם, ותמונה שנגמרת לפני הקול לא עוברת")
+def _():
+    import json, os, subprocess, tempfile
+    from zovexsub import localbot, media
+    work = Path(tempfile.mkdtemp())
+    sh = lambda *a: subprocess.run(["ffmpeg", "-v", "error", "-y", *a], check=True)
+    # הפרק האחרון נגמר מעט אחרי הסרט, כמו בקובץ ששבר את הצריבה
+    (work / "ch.txt").write_text(
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=9000\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=9000\nEND=20600\n")
+    film, srt, out = work / "film.mkv", work / "s.srt", work / "o" / "o.mp4"
+    sh("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=20",
+       "-f", "lavfi", "-i", "sine=duration=20", "-i", str(work / "ch.txt"),
+       "-map", "0:v", "-map", "1:a", "-map_chapters", "2", "-c:v", "libx264",
+       "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(film))
+    srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nשלום\n", encoding="utf-8")
+    out.parent.mkdir()
+    keep = (config.BURN_PARALLEL_MIN_MINUTES, config.burn_chunks,
+            config.BURN_CODEC, config.BURN_PRESET, media.log.warning)
+    said = []
+    config.BURN_PARALLEL_MIN_MINUTES, config.burn_chunks = 0, lambda _: 4
+    config.BURN_CODEC, config.BURN_PRESET = "libx264", "ultrafast"
+    media.log.warning = lambda t, *a: said.append(t % a if a else t)
+    try:
+        asyncio.run(media.burn(film, srt, out))
+    finally:
+        (config.BURN_PARALLEL_MIN_MINUTES, config.burn_chunks,
+         config.BURN_CODEC, config.BURN_PRESET, media.log.warning) = keep
+    assert not any("לא עברה" in x or "נכשל" in x for x in said), said
+    info = asyncio.run(media.probe(out))
+    video = next(x for x in info["streams"] if x["codec_type"] == "video")
+    assert abs(int(video["nb_frames"]) - 500) <= 2, video["nb_frames"]
+    # חמש שניות תמונה ועשרים שניות קול: זה מה שנשלח למשתמש
+    short = work / "short.mp4"
+    sh("-t", "5", "-i", str(film), "-i", str(film), "-map", "0:v", "-map",
+       "1:a", "-map_chapters", "-1", "-c", "copy", str(short))
+    try:
+        asyncio.run(media._verify(short, 20.0, 25.0))
+        raise AssertionError("תמונה שנגמרת באמצע עברה")
+    except media.FFmpegError as exc:
+        assert "התמונה נגמרת" in str(exc), exc
+    # התמונה שמונחת לשרת הטלגרם נקראת גם למשתמש אחר
+    was = config.BOT_API_DATA
+    cover = work / "full.jpg"
+    cover.write_bytes(b"x")
+    cover.chmod(0o600)
+    try:
+        config.BOT_API_DATA = str(work / "data")
+        localbot._to_container(cover)
+        staged = localbot._staged[str(cover)][-1]
+        assert staged.stat().st_mode & 0o004, oct(staged.stat().st_mode)
+        localbot.clear_outbox(cover)
+    finally:
+        config.BOT_API_DATA = was
+
+
 def main() -> int:
     failed = 0
+    # ה-.env של השרת נטען גם כאן. הפרוקסי שלו שינה את הדרכים, ובדיקות
+    # תקינות נכשלו רק שם. מי שבודק פרוקסי קובע אותו בעצמו
+    config.FETCH_PROXY, config.FETCH_PROXY_GEO = "", ""
+    config.FETCH_PROXY_HOSTS = []
     for name, fn in CHECKS:
         started = time.monotonic()
         try:

@@ -387,6 +387,13 @@ def _to_container(path: Path) -> str:
         os.link(path, staged)
     except OSError:
         shutil.copy2(path, staged)
+    # שרת הטלגרם רץ כמשתמש אחר. תמונה שנוצרה כקובץ זמני היא 0600, והוא
+    # ענה "can't be opened for reading" על התצוגה החדה של כל סרט
+    for item, mode in ((outbox.parent, 0o755), (outbox, 0o755), (staged, 0o644)):
+        try:
+            item.chmod(item.stat().st_mode & 0o777 | mode)
+        except OSError as exc:
+            log.debug("הרשאות outbox: %s", exc)
     _staged.setdefault(str(path), []).append(staged)
     inside = config.BOT_API_INSIDE.rstrip("/")
     # השרת מפענח %XX בנתיב, ולכן שם עם % או רווח חייב קידוד

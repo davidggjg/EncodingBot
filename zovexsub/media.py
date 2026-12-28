@@ -1563,7 +1563,7 @@ async def _burn_single(video: Path, srt: Path, dst: Path, duration: float,
     fps = await video_fps(video)
     frozen = Frozen(video, duration, fps)
     cmd += await _audio_args(video, track)
-    cmd += ["-movflags", "+faststart", str(dst)]
+    cmd += ["-map_chapters", "-1", "-movflags", "+faststart", str(dst)]
 
     limit = config.burn_timeout(duration)
     log.info("צריבה בתהליך אחד, %d חוטים, תקרת זמן %.0f דקות", threads, limit / 60)
@@ -1798,7 +1798,10 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         # השם הסופי ניתן רק לקטע שהצליח. קטע שנכשל נשאר באורך מלא וקפוא,
         # והניסיון השני דילג עליו כאילו הוא גמור והכניס אותו לסרט
         draft = work / f"draft{index:02d}.mp4"
-        cmd += ["-an", str(draft)]
+        # [CHAPTERS] בלי הפרקים של המקור. כל קטע ירש אותם, והצהיר שהוא
+        # נמשך עד סוף הסרט: ההרכבה שמה את הקטע השני אחרי הסוף, ותיקון
+        # האורך חתך משם. יצא סרט של 2:38 עם שתי דקות של תמונה
+        cmd += ["-an", "-map_chapters", "-1", str(draft)]
 
         async def progress(fraction: float, speed: str) -> None:
             async with lock:
@@ -1882,6 +1885,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             "ffmpeg", "-nostdin", "-y", "-f", "concat", "-safe", "0",
             "-i", str(listing), "-i", str(video),
             "-map", "0:v:0", "-map", f"1:a:{max(0, track)}?", "-c:v", "copy",
+            "-map_chapters", "-1",
         ] + audio + [
             "-movflags", "+faststart", "-shortest", str(dst),
         ], duration, assembling, timeout=limit)
@@ -1899,7 +1903,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         "ההרכבה נפלה, צורבים הכל מחדש" לבין "ההרכבה נפלה, מרכיבים
         אחרת"
         """
-        codec = (settings.get("codec") or "").lower()
+        codec = (config.BURN_CODEC or settings.get("codec") or "").lower()
         bridge = ("hevc_mp4toannexb" if "265" in codec or "hevc" in codec
                   else "h264_mp4toannexb")
         parts = []
@@ -1913,6 +1917,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         await _run_progress([
             "ffmpeg", "-nostdin", "-y", "-i", joined, "-i", str(video),
             "-map", "0:v:0", "-map", f"1:a:{max(0, track)}?", "-c:v", "copy",
+            "-map_chapters", "-1",
         ] + audio + [
             "-movflags", "+faststart", "-shortest", str(dst),
         ], duration, assembling, timeout=limit)
@@ -2001,7 +2006,7 @@ async def repair_length(src: Path, dst: Path, expected: float = 0.0) -> bool:
         return False
     await _run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src),
                 "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
-                "-t", f"{expected:.3f}", "-movflags", "+faststart", str(dst)],
+                "-map_chapters", "-1", "-t", f"{expected:.3f}", "-movflags", "+faststart", str(dst)],
                timeout=3600)
     info = await probe(dst)
     got = float(info.get("format", {}).get("duration", 0) or 0)
@@ -2123,6 +2128,13 @@ async def _verify(result: Path, expected: float,
         got_fps = float(top) / float(bottom or 1)
     except (ValueError, ZeroDivisionError):
         got_fps = 0.0
+    # [CHAPTERS] אורך הקובץ הוא של הרצועה הארוכה ביותר, כלומר של הקול.
+    # סרט עם שתי דקות תמונה ושעתיים וחצי קול עבר כאן ונשלח
+    seen = float(stream.get("duration") or 0)
+    if seen > 0 and seen < expected - max(2.0, expected * 0.01):
+        raise FFmpegError(
+            f"התמונה נגמרת אחרי {seen:.1f} שניות מתוך {expected:.1f} — "
+            "ההרכבה לא תקינה")
     if source_fps > 0 and got_fps > 0 and got_fps < source_fps * 0.9:
         raise FFmpegError(
             f"קצב הפריימים בפלט {got_fps:.3f} במקום {source_fps:.3f} — "
