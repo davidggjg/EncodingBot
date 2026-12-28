@@ -9,12 +9,16 @@
 2. דף של TvDiziler אינו מוכר ל-yt-dlp. הנגן שלו מצביע ליוטיוב או לרשימת
    HLS, והרשימה מסרבת דווקא למי ששולח Referer (נמדד: 403 איתו, 200 בלעדיו).
 
+3. דף של NOW (nowtv.com.tr): הנגן מבקש את כתובת הווידאו בקריאה נפרדת,
+   והיא חתומה לפי ה-IP שביקש. לכן הבקשה וההורדה יוצאות מאותה דרך.
+
 דרך = (כותרות, פרוקסי). הבקשות כאן ב-curl, כי httpx אינו יודע SOCKS.
 """
 from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import re
 import shutil
@@ -91,7 +95,7 @@ def routes(url: str) -> list[Route]:
 
 
 async def _get(url: str, route: Route, referer: str = "",
-               timeout: float = PROBE_WAIT) -> tuple[int, str]:
+               timeout: float = PROBE_WAIT, form: str = "") -> tuple[int, str]:
     """(קוד HTTP, גוף) בדרך אחת. 0 כשלא היה חיבור."""
     from . import fetch
     proxy = {"": config.FETCH_PROXY if fetch.proxied(url) else "",
@@ -106,6 +110,8 @@ async def _get(url: str, route: Route, referer: str = "",
            "-w", "\n%{http_code}", "-A", config.FETCH_UA or "Mozilla/5.0"]
     if proxy:
         cmd += ["--proxy", proxy]
+    if form:
+        cmd += ["--data-raw", form]
     if ref:
         cmd += ["-e", ref]
         if not referer:
@@ -204,9 +210,14 @@ def heights_in(master: str) -> list[int]:
 
 # --- דפים ---------------------------------------------------------------
 
+def _is_now(url: str) -> bool:
+    return bool(re.search(r"(^|\.)nowtv\.com\.tr$", _host(url)))
+
+
 def is_page(url: str) -> bool:
-    """האם זה דף של TvDiziler. הסיומת מתחלפת שם כשהכתובת נחסמת."""
-    return bool(re.search(r"(^|\.)tvdiziler\.[a-z]{2,}$", _host(url)))
+    """דף של TvDiziler או של NOW. הסיומת של TvDiziler מתחלפת כשהיא נחסמת."""
+    return (bool(re.search(r"(^|\.)tvdiziler\.[a-z]{2,}$", _host(url)))
+            or _is_now(url))
 
 
 def title_of(url: str) -> str:
@@ -219,7 +230,9 @@ def _title(page: str) -> str:
     text = html.unescape(match.group(1)) if match else ""
     text = re.sub(r"\s*\|.*$", "", text)
     text = re.sub(r"\s+izle\b.*$", "", text, flags=re.I)
-    return re.sub(r"(\d+)\.\s*Bölüm", r"\1. Bölüm", text).strip()
+    # NOW כותבים "Sahtekarlar Dizisi 1 Bölüm"
+    text = re.sub(r"\s+Dizisi(?=\s+\d+\.?\s*Bölüm)", "", text)
+    return re.sub(r"(\d+)\.?\s*Bölüm", r"\1. Bölüm", text).strip()
 
 
 def _in_player(player: str, base: str) -> str:
@@ -236,6 +249,49 @@ def _in_player(player: str, base: str) -> str:
     return f"https://www.youtube.com/watch?v={tube.group(1)}" if tube else inner
 
 
+def _exits(url: str) -> list[str]:
+    """היציאות לרשת בשמן המלא. "ברירת המחדל" תלויה בשרת, וכאן שני שרתים
+    שונים חייבים לראות אותו IP."""
+    from . import fetch
+    first = config.FETCH_PROXY if fetch.proxied(url) else DIRECT
+    return list(dict.fromkeys(x for x in (
+        first, DIRECT, config.FETCH_PROXY, config.FETCH_PROXY_GEO) if x))
+
+
+async def _now_video(url: str, page: str) -> str:
+    """כתובת הווידאו של NOW, אחרי שנפתחה באמת מאותה יציאה שביקשה אותה."""
+    # בדפי רשימה ("/bolumler") הנגן מחזיק סרטון אחר לגמרי, בלי שום רמז
+    found = re.search(r'\bdata-video-id="(\d+)"', page)
+    if not found or not re.search(r"/\d+(/|$)", urllib.parse.urlsplit(url).path):
+        raise PageError("אין פרק בדף הזה. שלח קישור לדף של <b>פרק</b>, "
+                        "למשל nowtv.com.tr/Sahtekarlar/bolum/1")
+    where = urllib.parse.urlsplit(url)
+    ask = f"{where.scheme}://{where.netloc}/ajax/stream"
+    why = "אין חיבור לשרת"
+    for way in _exits(url):
+        try:
+            code, body = await _get(ask, Route("bare", way), referer=url,
+                                    form=f"video_id={found.group(1)}")
+            answer = json.loads(body) if code == 200 else {}
+            video = (answer.get("video_url") or ""
+                     if isinstance(answer, dict) else "")
+            if not video.startswith(("http://", "https://")):
+                why = (f"HTTP {code}" if code != 200
+                       else "האתר לא מסר כתובת לסרטון")
+                continue
+            if not is_playlist(video):
+                return video
+            for mode in ("bare", "origin"):
+                code, body = await _get(video, Route(mode, way))
+                if code == 200 and body.lstrip().startswith("#EXTM3U"):
+                    remember(video, Route(mode, way))
+                    return video
+            why = f"שרת הווידאו סירב, HTTP {code}"
+        except (asyncio.TimeoutError, OSError, ValueError) as exc:
+            log.debug("NOW: יציאה %s נכשלה: %s", _named(way), exc)
+    raise PageError(f"NOW לא מסר את הסרטון ({why}).")
+
+
 async def resolve(url: str) -> str:
     """כתובת הווידאו של דף, או הקישור עצמו כשאינו דף שאנחנו מכירים."""
     if not is_page(url):
@@ -246,7 +302,14 @@ async def resolve(url: str) -> str:
     _, page, why = await find(url, lambda t: "<html" in t[:2000].lower(),
                               modes=("origin",))
     if not page:
-        raise PageError(f"הדף של TvDiziler לא נפתח ({why}).")
+        site = "NOW" if _is_now(url) else "TvDiziler"
+        raise PageError(f"הדף של {site} לא נפתח ({why}).")
+    if _is_now(url):
+        # פרק שאינו קיים מופנה לדף הבית, ושם אין נגן
+        video, title = await _now_video(url, page), _title(page)
+        _pages[url] = (video, title, time.monotonic())
+        log.info("NOW: %s ← %s", title or "בלי שם", _host(video))
+        return video
     players = list(dict.fromkeys(re.findall(r'data-hhs="([^"]+)"', page)))
     if not players:
         raise PageError("אין נגן בדף הזה. שלח קישור לדף של <b>פרק</b> "

@@ -9553,6 +9553,78 @@ def _():
         shutil.rmtree(box, ignore_errors=True)
 
 
+@check("[NOW] דף פרק של NOW: הכתובת והווידאו מאותה יציאה, ודף רשימה אינו פרק")
+def _():
+    import json
+    from zovexsub import links
+    warp = "socks5://127.0.0.1:1"
+    was = (links._get, links._known.copy(), links._pages.copy(),
+           config.FETCH_PROXY, config.FETCH_PROXY_HOSTS, config.FETCH_PROXY_GEO)
+    base = "https://www.nowtv.com.tr/Sahtekarlar/"
+    page = ('<html><meta property="og:title" content="Sahtekarlar Dizisi 1 '
+            'Bölüm | NOW"/><div data-video-id="128911"></div></html>')
+    asked, state = [], {"home": False, "answer": None, "blocked": ()}
+
+    async def get(url, route, referer="", timeout=0, form=""):
+        exit_ = route.proxy
+        if "/ajax/stream" in url:
+            asked.append((exit_, form, referer))
+            if exit_ in state["blocked"]:
+                return 403, ""
+            return 200, state["answer"] or json.dumps(
+                {"code": 200, "video_url": f"https://cdn.x/a.m3u8?ip={exit_}"})
+        if "cdn.x" in url:
+            # חתום לפי מי שביקש, כמו באתר האמיתי
+            good = url.endswith("ip=" + exit_)
+            return (200, "#EXTM3U\n") if good else (403, "")
+        return 200, ("<html>NOW</html>" if state["home"] else page)
+
+    def refused(link):
+        links._pages.clear()
+        try:
+            asyncio.run(links.resolve(link))
+        except links.PageError as exc:
+            return str(exc)
+        raise AssertionError(f"עבר: {link}")
+    try:
+        links._get = get
+        links._known.clear()
+        links._pages.clear()
+        config.FETCH_PROXY, config.FETCH_PROXY_GEO = warp, ""
+        # האתר ברשימת הפרוקסי ושרת הווידאו לא: ברירת המחדל שלהם שונה
+        config.FETCH_PROXY_HOSTS = ["nowtv.com.tr"]
+        assert links.is_page(base + "bolum/1")
+        assert not links.is_page("https://nowtv.com.tr.evil.com/a/bolum/1")
+        assert not links.is_page("https://notnowtv.com.tr/a/bolum/1")
+        video = asyncio.run(links.resolve(base + "bolum/1"))
+        assert video.endswith("ip=" + warp), video
+        assert links.known(video) == links.Route("bare", warp)
+        assert asked == [(warp, "video_id=128911", base + "bolum/1")], asked
+        assert links.title_of(base + "bolum/1") == "Sahtekarlar 1. Bölüm"
+        # יציאה שהאתר חוסם: עוברים לבאה, ושוב שתי הבקשות יחד
+        links._pages.clear()
+        links._known.clear()
+        state["blocked"] = (warp,)
+        video = asyncio.run(links.resolve(base + "bolum/1"))
+        assert links.known(video) == links.Route("bare", links.DIRECT), video
+        # דף רשימה מחזיק נגן עם סרטון אחר, ופרק שאינו קיים מופנה לדף הבית
+        asked.clear()
+        assert "פרק" in refused(base + "bolumler") and not asked
+        state["home"] = True
+        assert "פרק" in refused(base + "bolum/999") and not asked
+        state["home"] = False
+        for answer in ('{"code":404}', "[]", "<html>", '{"video_url":null}'):
+            state["answer"] = answer
+            assert "NOW" in refused(base + "bolum/1"), answer
+    finally:
+        links._get = was[0]
+        for store, old in ((links._known, was[1]), (links._pages, was[2])):
+            store.clear()
+            store.update(old)
+        (config.FETCH_PROXY, config.FETCH_PROXY_HOSTS,
+         config.FETCH_PROXY_GEO) = was[3:]
+
+
 @check("[ROUTES] הדרך הבאה לפי התקלה, והורדה שנחסמה עוברת לפרוקסי גם מחוץ לרשימה")
 def _():
     from zovexsub import links

@@ -153,6 +153,11 @@ cd /opt/zovexsub/repo && git checkout $(cat /opt/zovexsub/GOOD) && \
 TvDiziler: דף ← `data-hhs` ← נגן ← יוטיוב או m3u8. הרשימה מחזירה 403 למי
 ששולח Referer של האתר, ו-200 בלעדיו.
 
+NOW (`nowtv.com.tr/<סדרה>/bolum/<מספר>`): דף ← `data-video-id` ← POST
+ל-`/ajax/stream` ← m3u8. הכתובת חתומה לפי ה-IP שביקש אותה ותקפה כשלוש שעות,
+לכן `_now_video` מבקש ופותח מאותה יציאה וזוכר אותה להורדה. בדפי רשימה
+(`/bolumler`, `/fragmanlar`) הנגן מחזיק סרטון אחר, ולכן נדרש מספר בכתובת.
+
 ## פרקים בהרכבה [CHAPTERS]
 
 סרט של 2:38 יצא עם שתי דקות תמונה ואחר כך תמונה קפואה, 454MB. למקור היו
