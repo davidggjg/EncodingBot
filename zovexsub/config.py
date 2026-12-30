@@ -476,6 +476,14 @@ UPLOAD_CEILING_MB = _int("UPLOAD_CEILING_MB", 3800)
 # ‏CRF לבד "חסך" על מקור נקי עד רבע מהביטים (1.5GB יצא 697MB). תקרה או
 # פרופיל שנבחרו במפורש גוברים. MATCH_SOURCE=0 מבטל
 MATCH_SOURCE = os.getenv("MATCH_SOURCE", "1") != "0"
+# [THIN] הרצפה של קצב המקור, ל-1080p. מקור של 400MB לסרט שלם נצרב ב-389kbps
+# ויצא מטושטש: מקודד מהיר צריך הרבה יותר ביטים כדי להראות אותה תמונה. נמדד
+# על וידאו אמיתי, דמיון למקור: 389kbps 0.930 · 2500kbps 0.989 · 3500kbps 0.992
+MATCH_FLOOR = {"libx264": _int("MATCH_FLOOR_X264", 2500),
+               "libx265": _int("MATCH_FLOOR_X265", 1200)}
+# מקור HEVC/VP9/AV1 שנצרב ל-H.264 צריך יותר ביטים לאותה תמונה, עד התקרה הזאת
+MATCH_GAIN = float(os.getenv("MATCH_GAIN") or 1.6)
+MATCH_GAIN_UNTIL = _int("MATCH_GAIN_UNTIL", 6000)
 # תקרת רזולוציה. המקור אף פעם לא מוגדל — רק 4K וגבוה מזה יורד ל-1080p,
 # כדי שהצריבה לא תימשך נצח. 0 מבטל כל שינוי רזולוציה.
 BURN_MAX_HEIGHT = _int("BURN_MAX_HEIGHT", 1080)

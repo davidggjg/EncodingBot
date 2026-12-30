@@ -1342,7 +1342,7 @@ async def _settings_for(video: Path, duration: float, height: int,
     if max_height() and height > max_height():
         # המקור מוקטן בצריבה — פחות פיקסלים, פחות ביטים נדרשים
         source *= (max_height() / height) ** 2
-    kbps = int(source)
+    kbps = await _enough_kbps(video, source, height, settings["codec"])
     if config.UPLOAD_LIMIT_MB:
         ceiling = target_cap(duration, config.UPLOAD_CEILING_MB)
         if ceiling and kbps > ceiling:
@@ -1352,6 +1352,40 @@ async def _settings_for(video: Path, duration: float, height: int,
     settings["cap"] = False
     log.info("צריבה בקצב המקור: וידאו %dkbps", settings["video_kbps"])
     return settings
+
+
+async def _enough_kbps(video: Path, source: float, height: int,
+                       codec: str) -> int:
+    """[THIN] קצב המקור, אלא אם הוא נמוך מכדי שהמקודד שלנו ישמור על התמונה.
+
+    קצב זהה אינו איכות זהה: המקור קודד לאט או בקודק יעיל יותר. מקור רגיל
+    (NOW, 2.4Mbps ב-H.264) נשאר בקצב שלו כמעט בדיוק"""
+    codec = config.BURN_CODEC or codec
+    floor = config.MATCH_FLOOR.get(codec)
+    if not floor:
+        return int(source)
+    was, width = "", 0
+    try:
+        main = next((x for x in (await probe(video)).get("streams", [])
+                     if x.get("codec_type") == "video"), {})
+        was, width = main.get("codec_name") or "", int(main.get("width") or 0)
+        height = int(main.get("height") or 0) or height
+    except Exception as exc:  # noqa: BLE001 — בלי פרטים: רצפה לפי הגובה
+        log.warning("קריאת פרטי המקור נכשלה (%s)", exc)
+    height = height or 1080
+    width = width or height * 16 // 9
+    if max_height() and height > max_height():
+        width, height = width * max_height() // height, max_height()
+    # תמונה קטנה צריכה פחות, אבל לא ביחס ישר לשטח
+    scale = min(1.0, (width * height / (1920 * 1080)) ** 0.75)
+    need = max(source, floor * scale)
+    if codec == "libx264" and was in ("hevc", "vp9", "av1"):
+        need = max(need, min(source * config.MATCH_GAIN,
+                             config.MATCH_GAIN_UNTIL * scale))
+    if need > source * 1.02:
+        log.info("[THIN] המקור %s ב-%dkbps — צורבים ב-%dkbps כדי שלא ייצא "
+                 "מטושטש", was or "?", source, need)
+    return int(need)
 
 
 async def source_video_kbps(video: Path, duration: float = 0.0) -> float:

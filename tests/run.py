@@ -3339,6 +3339,45 @@ def _drive_never_blurry():
             media.video_height = real
 
 
+@check("[THIN] מקור דחוס מאוד לא נצרב בקצב שמטשטש, ומקור רגיל נשאר בקצב שלו")
+def _thin_source_keeps_its_picture():
+    from zovexsub import media
+
+    async def info(codec, width=1920, height=1080):
+        return {"streams": [{"codec_type": "video", "codec_name": codec,
+                             "width": width, "height": height}]}
+    real, burn = media.probe, config.BURN_CODEC
+    config.BURN_CODEC = ""
+    ask = lambda kbps, target, *what: (
+        setattr(media, "probe", lambda path: info(*what)),
+        asyncio.run(media._enough_kbps(Path("x"), kbps, 1080, target)))[1]
+    try:
+        assert ask(390, "libx264", "h264") == 2500
+        assert ask(450, "libx265", "hevc") == 1200
+        # מה שכבר טוב לא משתנה
+        assert ask(6000, "libx264", "h264") == 6000
+        assert ask(9000, "libx264", "hevc") == 9000
+        assert ask(2400, "libx265", "hevc") == 2400
+        assert ask(2400, "libx264", "hevc") == 3840
+        # תמונה קטנה לא מקבלת ביטים של 1080p, ורחבה כן נחשבת גדולה
+        assert 400 < ask(200, "libx264", "h264", 640, 360) < 700
+        assert ask(400, "libx264", "h264", 1920, 800) > 1900
+
+        # והקצב הזה מגיע לצריבה עצמה
+        async def low(video, duration=0.0):
+            return 390.0
+        media.probe = lambda path: info("h264")
+        kept, media.source_video_kbps = media.source_video_kbps, low
+        try:
+            chosen = asyncio.run(media._settings_for(Path("x"), 7800, 1080, "fast"))
+        finally:
+            media.source_video_kbps = kept
+        args = media._encoder_args(chosen, 2, 7800.0)
+        assert args[args.index("-b:v") + 1] == "2500k", args
+    finally:
+        media.probe, config.BURN_CODEC = real, burn
+
+
 @check("מכסת ההורדות של דרייב מוסברת, ולא כ\"דווח על באג\"")
 def _drive_quota_explained():
     from zovexsub import fetch
