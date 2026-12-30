@@ -35,6 +35,7 @@ DIRECT = "direct"                 # לעקוף את FETCH_PROXY ולצאת יש�
 KAN = "https://www.kan.org.il/"
 MODES = ("origin", "bare", "kan")
 PROBE_WAIT = 12.0
+HOME_WAIT = 40.0
 # כמה לחכות לדרך מועדפת אחרי שדרך אחרת כבר ענתה
 GRACE = 0.8
 KEEP = 6 * 3600.0
@@ -99,6 +100,19 @@ def _extra() -> list[str]:
     return config.FETCH_PROXY_EXTRA
 
 
+# מה curl אמר בכישלון האחרון דרך הטלפון
+_home_said: list[str] = []
+
+
+def _home_trouble() -> str:
+    """[HOME] הטלפון מחובר והאתר בכל זאת לא נפתח: מה לעשות."""
+    said = _home_said[-1] if _home_said else ""
+    text = (". הטלפון <b>כן</b> מחובר, אבל הבקשה לא עברה דרכו. לרוב אנדרואיד "
+            "הקפיא את Termux ברקע: השאר אותו פתוח על המסך, כבה חיסכון "
+            "בסוללה, ושלח שוב")
+    return text + (f"\n<code>{html.escape(said)}</code>" if said else "")
+
+
 def routes(url: str) -> list[Route]:
     """כל הדרכים, המועדפת ראשונה: ברירת המחדל, הצד השני שלה, חו"ל."""
     from . import fetch
@@ -120,12 +134,15 @@ async def _get(url: str, route: Route, referer: str = "",
     from . import fetch
     proxy = {"": config.FETCH_PROXY if fetch.proxied(url) else "",
              DIRECT: ""}.get(route.proxy, route.proxy)
+    home = bool(proxy) and proxy == config.FETCH_PROXY_HOME
+    if home:
+        timeout = max(timeout, HOME_WAIT)       # הבקשה עוברת דרך הטלפון
     where = urllib.parse.urlsplit(url)
     ref = referer or {"origin": config.FETCH_REFERER
                       or f"{where.scheme}://{where.netloc}/",
                       "kan": KAN}.get(route.mode, "")
     cmd = ["curl", "-sSL", "--compressed", "--max-time", f"{timeout:.0f}",
-           "--connect-timeout", "8", "--max-filesize", str(MAX_TEXT),
+           "--connect-timeout", "20" if home else "8", "--max-filesize", str(MAX_TEXT),
            "--proto", "=http,https", "--proto-redir", "=http,https",
            "-w", "\n%{http_code}", "-A", config.FETCH_UA or "Mozilla/5.0"]
     if proxy:
@@ -138,15 +155,20 @@ async def _get(url: str, route: Route, referer: str = "",
             cmd += ["-H", f"Origin: {ref.rstrip('/')}"]
     proc = await asyncio.create_subprocess_exec(
         *cmd, "--", url, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
+        stderr=asyncio.subprocess.PIPE if home else asyncio.subprocess.DEVNULL)
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout + 3)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout + 3)
     except BaseException:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
         raise
     body, _, code = out.decode("utf-8", "replace").rpartition("\n")
+    if home and err:
+        # בלי זה "לא נפתח" דרך הטלפון לא אמר אם החיבור מת או שהאתר סירב
+        said = " ".join(err.decode("utf-8", "replace").split())[:160]
+        _home_said[:] = [said]
+        log.warning("[HOME] דרך הטלפון, %s: %s", _host(url), said)
     return (int(code) if code.isdigit() else 0), body
 
 
@@ -413,7 +435,9 @@ async def resolve(url: str) -> str:
         site = "NOW" if _is_now(url) else "TvDiziler"
         if why == "אין חיבור לשרת":
             why = "האתר לא עונה לשרת שלנו באף דרך"
-            if _is_now(url) and config.FETCH_PROXY_HOME not in _extra():
+            if _is_now(url) and config.FETCH_PROXY_HOME in _extra():
+                why += _home_trouble()
+            elif _is_now(url):
                 why += (". אפשר להוריד דרך האינטרנט של הטלפון: פתח ב-Termux "
                         "את <code>bash phone.sh</code> ושלח שוב")
         raise PageError(f"הדף של {site} לא נפתח ({why}).")
