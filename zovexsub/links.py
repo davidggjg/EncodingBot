@@ -414,8 +414,8 @@ async def resolve(url: str) -> str:
         if why == "אין חיבור לשרת":
             why = "האתר לא עונה לשרת שלנו באף דרך"
             if _is_now(url) and config.FETCH_PROXY_HOME not in _extra():
-                why += (". אפשר להוריד דרך האינטרנט שלך: פתח במחשב את "
-                        "החיבור לשרת עם <code>-N -R 18090</code> ושלח שוב")
+                why += (". אפשר להוריד דרך האינטרנט של הטלפון: פתח ב-Termux "
+                        "את <code>bash phone.sh</code> ושלח שוב")
         raise PageError(f"הדף של {site} לא נפתח ({why}).")
     if _is_now(url):
         # פרק שאינו קיים מופנה לדף הבית, ושם אין נגן

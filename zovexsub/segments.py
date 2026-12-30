@@ -104,6 +104,10 @@ class Exit:
         self.got = self.renewed = 0
         self.dead = self.why = ""
         self.lock = asyncio.Lock()
+        # [HOME] האינטרנט של המשתמש איטי מקו של שרת
+        self.home = bool(way) and way == config.FETCH_PROXY_HOME
+        self.lanes = (max(1, config.FETCH_HOME_CONNECTIONS) if self.home
+                      else job.lanes)
 
     async def open(self) -> None:
         video, route, body = await links.open_page(self.job.page, self.way)
@@ -151,7 +155,7 @@ class Exit:
             from . import fetch
             proxy = config.FETCH_PROXY if fetch.proxied(self.urls[index]) else ""
         cmd = ["curl", "-sSL", "--connect-timeout", "10",
-               "--max-time", f"{PART_TIMEOUT:.0f}",
+               "--max-time", f"{PART_TIMEOUT * (4 if self.home else 1):.0f}",
                "--speed-limit", str(CRAWL_BYTES),
                "--speed-time", str(CRAWL_SECONDS),
                "--proto", "=http,https", "--proto-redir", "=http,https",
@@ -245,7 +249,7 @@ class Job:
             exit_.bad += 1
             # סירוב הוא כתובת שמתה. ניתוק בודד הוא רק ניתוק
             exit_.why = why
-            if why.startswith("HTTP 4") or exit_.bad >= max(6, self.lanes):
+            if why.startswith("HTTP 4") or exit_.bad >= max(6, exit_.lanes):
                 await exit_.renew(turn, why)
             else:
                 await asyncio.sleep(0.5)
@@ -340,7 +344,8 @@ async def download(page: str, work: Path, on_progress=None,
     job.folder.mkdir(parents=True, exist_ok=True)
     for old in job.folder.iterdir():
         old.unlink(missing_ok=True)
-    lanes = job.lanes
+    home = next((e for e in exits if e.home), None)
+    patience = max(GIVE_UP, config.FETCH_HOME_WAIT) if home else GIVE_UP
     log.info("[SEGMENTS] מוריד %d מקטעים (%.0f דקות), התחיל דרך %s, מנסה גם %s",
              len(job.times), sum(job.times) / 60, first.name,
              " + ".join(e.name for e in exits if e is not first) or "אין")
@@ -353,16 +358,19 @@ async def download(page: str, work: Path, on_progress=None,
             size = sum(job.done.values())
             total = size / len(job.done) * len(job.times) if job.done else 0
             waiting = all(e.lock.locked() or e.dead for e in exits)
+            note = "🔁 מחדש את הקישור" if waiting else ""
+            if waiting and home and config.FETCH_PROXY_HOME not in links._extra():
+                note = "📱 החיבור מהטלפון נותק, מחכה שיחזור"
             try:
                 await on_progress(have, max(total, have) if total else 0, 0.0,
-                                  "🔁 מחדש את הקישור" if waiting else "")
+                                  note)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:        # noqa: BLE001
                 log.debug("דיווח נכשל: %s", exc)
 
-    crew = [asyncio.ensure_future(job.worker(e, n * lanes + i))
-            for n, e in enumerate(exits) for i in range(lanes)]
+    crew = [asyncio.ensure_future(job.worker(e, n * 1000 + i))
+            for n, e in enumerate(exits) for i in range(e.lanes)]
     ticker = asyncio.ensure_future(report())
     try:
         # העובד האחרון שמסיים עוצר גם עותקים מיותרים שעוד באוויר
@@ -372,7 +380,7 @@ async def download(page: str, work: Path, on_progress=None,
                 pending, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
             for task in finished:
                 task.result()
-            if time.monotonic() - job.gained > GIVE_UP:
+            if time.monotonic() - job.gained > patience:
                 break
     finally:
         ticker.cancel()

@@ -9945,6 +9945,92 @@ def _():
         links._known.clear()
 
 
+@check("[HOME] הסים נותק באמצע: הבוט מחכה, ממשיך מאותו מקום, ואז מסיים")
+def _():
+    from zovexsub import links, segments
+    box = Path(tempfile.mkdtemp())
+    phone = {"up": True}
+    asked, notes, most = [], [], [0]
+    names = ("FETCH_PROXY_HOME", "FETCH_HOME_CONNECTIONS", "FETCH_HOME_WAIT")
+    was = {n: getattr(config, n) for n in names}
+    knobs = {n: getattr(segments, n)
+             for n in ("RENEW_PAUSE", "RENEW_LONGEST", "GIVE_UP", "TICK")}
+    keep = [(links, n, getattr(links, n))
+            for n in ("sources", "open_page", "_extra")]
+    keep += [(segments.Exit, "fetch", segments.Exit.fetch),
+             (segments, "_join", segments._join),
+             (media, "duration_seconds", media.duration_seconds)]
+    flying = [0]
+
+    async def sources(url):
+        return ["home"]
+
+    async def open_page(url, way):
+        if not phone["up"]:
+            raise links.PageError("אין חיבור לשרת")
+        body = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n" + "".join(
+            f"#EXTINF:1.0,\n{i}.ts\n" for i in range(40)) + "#EXT-X-ENDLIST\n"
+        return "http://x/a.m3u8", links.Route("bare", "home"), body
+
+    async def part(self, index, copy):
+        flying[0] += 1
+        most[0] = max(most[0], flying[0])
+        await asyncio.sleep(0.01)
+        flying[0] -= 1
+        if len(self.job.done) >= 15 and not notes_down:
+            phone["up"] = False
+            notes_down.append(1)
+            asyncio.get_running_loop().call_later(
+                1.2, lambda: phone.update(up=True))
+        if not phone["up"]:
+            return False, "החיבור נקטע"
+        asked.append(index)
+        self.job.done[index] = 10
+        self.job.gained = time.monotonic()
+        return True, ""
+    notes_down: list[int] = []
+
+    async def note(done, total, eta, text=""):
+        notes.append(text)
+
+    async def join(job, target):
+        target.write_bytes(b"x")
+
+    async def length(path):
+        return 40.0
+    try:
+        config.FETCH_PROXY_HOME = "home"
+        config.FETCH_HOME_CONNECTIONS, config.FETCH_HOME_WAIT = 3, 30
+        segments.RENEW_PAUSE = segments.RENEW_LONGEST = 0.1
+        segments.GIVE_UP, segments.TICK = 0.5, 0.05     # הניתוק ארוך מזה
+        links.sources, links.open_page = sources, open_page
+        links._extra = lambda: ["home"] if phone["up"] else []
+        segments.Exit.fetch, segments._join = part, join
+        media.duration_seconds = length
+        got = asyncio.run(segments.download("https://n/bolum/1", box, note))
+        assert got and got.exists()
+        assert len(set(asked)) == 40 and len(asked) <= 43, len(asked)
+        assert any("הטלפון נותק" in n for n in notes), set(notes)
+        assert most[0] <= 3, most
+        # ובלי הטלפון הסבלנות נשארת קצרה
+        phone["up"], config.FETCH_PROXY_HOME = True, "other"
+        notes_down.clear()
+        (box / "b").mkdir()
+        try:
+            asyncio.run(segments.download("https://n/bolum/1", box / "b", note))
+            raise AssertionError("לא ויתר")
+        except fetch.FetchError as exc:
+            assert "הפסיק למסור" in str(exc), exc
+    finally:
+        for n, v in was.items():
+            setattr(config, n, v)
+        for n, v in knobs.items():
+            setattr(segments, n, v)
+        for place, n, v in keep:
+            setattr(place, n, v)
+        shutil.rmtree(box, ignore_errors=True)
+
+
 @check("[EXITS] מדידת יציאות: מהירה נשמרת, חסומה לא, ושאר ה-.env לא משתנה")
 def _():
     import contextlib

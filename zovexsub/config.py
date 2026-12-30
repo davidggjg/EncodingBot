@@ -53,7 +53,7 @@ FETCH_PROXY = os.getenv("FETCH_PROXY", "").strip()
 # במדינה שלך", היא מנסה שוב פעם אחת דרכו. כל מדינה שבה הסרטון פתוח
 # מתאימה — יוטיוב עצמה מדפיסה את רשימת המדינות. ריק מכבה
 FETCH_PROXY_GEO = os.getenv("FETCH_PROXY_GEO", "").strip()
-# [HOME] האינטרנט של המשתמש. במחשב שלו: ssh -N -R 18090 root@השרת
+# [HOME] האינטרנט של המשתמש, מהטלפון או מהמחשב שלו: bash phone.sh
 # כל עוד החלון פתוח, השרת יכול לצאת דרכו ל-NOW, שחוסם את כתובת השרת.
 # בלי החיבור הפורט סגור, והיציאה פשוט אינה נספרת
 FETCH_PROXY_HOME = os.getenv("FETCH_PROXY_HOME",
@@ -630,6 +630,10 @@ FETCH_CONNECTIONS = _int("FETCH_CONNECTIONS", 8)
 # מקטעים במקביל ברשימה שהגיעה מדף (NOW, TvDiziler), לכל יציאה בנפרד.
 # נמדד אצל המשתמש: 8 חיבורים ל-NOW נתנו 1.2MB/s בקו של 47MB/s
 FETCH_PAGE_CONNECTIONS = _int("FETCH_PAGE_CONNECTIONS", 16)
+# [HOME] דרך הסים: מעט מקטעים במקביל, כדי שכל אחד יספיק לרדת, וסבלנות
+# לניתוקים. קודם 3 דקות בלי קליטה מחקו את כל מה שכבר ירד
+FETCH_HOME_CONNECTIONS = _int("FETCH_HOME_CONNECTIONS", 5)
+FETCH_HOME_WAIT = _int("FETCH_HOME_WAIT", 1800)
 # יוטיוב חוסם הורדות משרתים ודורש התחברות. קובץ עוגיות בפורמט Netscape
 # מחשבון מחובר פותר את זה. ריק = בלי עוגיות
 # רכיבים מרוחקים של yt-dlp לפתרון אתגר ה-JavaScript של יוטיוב.
