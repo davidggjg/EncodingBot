@@ -614,7 +614,10 @@ FETCH_FORMAT = os.getenv(
 # העיקרי על הקצב. ארבעה היה שמרני מדי לקו של עשרות מגה־בייט לשנייה
 # בדרייב לוקחים את הקובץ המקורי (source) ולא את הזרמים שגוגל
 # מקודדת לנגן שלה. ראה _format_for ב-fetch.py
-FETCH_FORMAT_DRIVE = os.getenv("FETCH_FORMAT_DRIVE", "source/best")
+# [DRIVE] כשגוגל חוסמת את המקור, "best" היה עותק הנגן שלה: 360p, בלי שום
+# הודעה. עכשיו מתקבל במקומו רק עותק ברוחב מלא, ואם אין כזה ההורדה נכשלת
+FETCH_FORMAT_DRIVE = os.getenv(
+    "FETCH_FORMAT_DRIVE", "source/bestvideo[width>=1800]+bestaudio")
 FETCH_CONNECTIONS = _int("FETCH_CONNECTIONS", 8)
 # מקטעים במקביל ברשימה שהגיעה מדף (NOW, TvDiziler), לכל יציאה בנפרד.
 # נמדד אצל המשתמש: 8 חיבורים ל-NOW נתנו 1.2MB/s בקו של 47MB/s

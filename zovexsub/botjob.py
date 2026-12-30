@@ -666,6 +666,9 @@ async def _from_link(choice, work: Path, screen: "Screen") -> Path | None:
                       force=True)
     try:
         got = await fetch.download(choice.url, work, on_progress, fmt=want)
+        note = await fetch.drive_note(choice.url, work, got)
+        if note:
+            await localbot.say(choice.chat_id, note)
         await _send_extras(choice.chat_id, work)
         return got
     except fetch.FetchError as exc:

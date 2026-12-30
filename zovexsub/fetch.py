@@ -102,6 +102,32 @@ def _is_youtube(url: str) -> bool:
                ("youtube.com", "youtu.be", "youtube-nocookie.com"))
 
 
+# איזו תבנית ירדה בפועל. ראו drive_note
+FORMAT_FILE = "format-id.txt"
+
+
+async def drive_note(url: str, work: Path, got: Path) -> str:
+    """[DRIVE] מה לומר כשהסרט מדרייב עלול לצאת מטושטש, או "" כשהכול תקין."""
+    if not _is_drive(url):
+        return ""
+    try:
+        used = (work / FORMAT_FILE).read_text(encoding="utf-8").split()
+    except (OSError, ValueError):
+        used = []
+    height = await media.video_height(got)
+    size = f"{got.stat().st_size / 1048576:.0f}MB"
+    log.info("דרייב: תבנית %s, גובה %d, %s", used[-1:] or "?", height, size)
+    if used and used[-1] != "source":
+        return ("⚠️ גוגל לא נתנה את הקובץ המקורי מהדרייב, כנראה בגלל מכסת "
+                f"הורדות. ירד עותק של גוגל ({height}p, {size}), והוא קצת פחות "
+                "חד מהמקור. כדי לקבל את המקור: \"צור עותק\" בדרייב, ולשלוח "
+                "את הקישור לעותק.")
+    if 0 < height < 500:
+        return (f"⚠️ הקובץ שבדרייב עצמו באיכות נמוכה: {height}p, {size}. "
+                "הצריבה לא יכולה לחדד אותו, ולכן הוא ייצא מטושטש.")
+    return ""
+
+
 def _is_drive(url: str) -> bool:
     """האם זה קישור לקובץ בגוגל דרייב."""
     host = urllib.parse.urlsplit(url).netloc.lower()
@@ -1019,6 +1045,8 @@ async def _ytdlp_once(url: str, work: Path, on_progress=None,
         # [NAMING] הקובץ תמיד נקרא source, ולכן השם האמיתי נרשם בצד
         "--print-to-file", "before_dl:%(title)s",
         str(work / naming.ORIGIN_FILE).replace("%", "%%"),
+        "--print-to-file", "before_dl:%(format_id)s",
+        str(work / FORMAT_FILE).replace("%", "%%"),
     ] + (["--cookies", str(cookies)] if cookies else []) + [url]
     log.info("מוריד מקישור: %s", url)
     # איזה מוריד באמת פועל קובע אם ההתקדמות מדווחת מהמוריד או מהדיסק,
@@ -1304,13 +1332,15 @@ def _explain(stderr: str, url: str = "") -> str:
                 "\nואז: systemctl restart zovexsub")
     if _is_drive(url) and ("too many users have viewed" in low
                            or "quota" in low
-                           or "no video formats found" in low):
+                           or "no video formats found" in low
+                           or "requested format is not available" in low):
         # המכסה של דרייב היא על הקובץ ועל בעליו, לא על המוריד. היא
         # חוסמת בדיוק את מסלול הקובץ (source), ולכן yt-dlp נשאר בלי
         # שום תבנית ומדווח "No video formats found" — הודעה שאינה
         # מרמזת על הסיבה האמיתית ושולחת לפתוח באג
-        return ("גוגל דרייב חסמה את הקובץ הזה במכסת הורדות: הוא נצפה "
-                "או הורד יותר מדי בזמן קצר. זה על הקובץ עצמו ועל מי "
+        return ("גוגל דרייב חסמה את הקובץ הזה, כנראה במכסת הורדות: הוא נצפה "
+                "או הורד יותר מדי בזמן קצר. לכל היותר היא מציעה עותק מטושטש, "
+                "ולכן עצרתי במקום לצרוב אותו. זה על הקובץ עצמו ועל מי "
                 "שהעלה אותו, ולא על השרת שלנו — ולכן גם החלפת IP או "
                 "פרוקסי לא תעזור.\n"
                 "שלוש דרכים, מהקלה לכבדה:\n"

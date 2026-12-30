@@ -3289,6 +3289,56 @@ def _drive_takes_source():
     assert fetch._format_for("https://example.com/a.m3u8", "bestaudio") == "bestaudio"
 
 
+@check("[DRIVE] גוגל חסמה את המקור: עותק 360p לא נצרב בשקט")
+def _drive_never_blurry():
+    import yt_dlp
+    from zovexsub import fetch, media
+    link = "https://drive.google.com/file/d/abc123/view"
+
+    def pick(names):
+        """מה yt-dlp בוחר באמת, מהתבניות שדרייב מציעה"""
+        every = {
+            "source": dict(quality=1),
+            "18": dict(width=640, height=360, vcodec="avc1", acodec="mp4a"),
+            "136": dict(width=1280, height=720, vcodec="avc1", acodec="none"),
+            "137": dict(width=1920, height=800, vcodec="avc1", acodec="none"),
+            "140": dict(vcodec="none", acodec="mp4a")}
+        with yt_dlp.YoutubeDL({"quiet": True, "simulate": True,
+                               "format": fetch._format_for(link)}) as ydl:
+            info = {"id": "a", "title": "t", "extractor": "GoogleDrive",
+                    "extractor_key": "GoogleDrive", "webpage_url": link,
+                    "formats": [dict(every[n], format_id=n, ext="mp4",
+                                     url="https://x/" + n) for n in names]}
+            try:
+                return ydl.process_ie_result(info, download=False)["format_id"]
+            except yt_dlp.utils.YoutubeDLError as exc:
+                return str(exc)
+    assert pick(["18", "136", "137", "140", "source"]) == "source"
+    assert pick(["18", "136", "137", "140"]) == "137+140"
+    for few in (["18"], ["18", "136", "140"]):
+        error = pick(few)
+        assert "צור עותק" in fetch._explain(error, link), error
+
+    real = media.video_height
+    with tempfile.TemporaryDirectory() as box:
+        work, got = Path(box), Path(box) / "source.mp4"
+        got.write_bytes(b"x")
+
+        def said(form, height, url=link):
+            async def tall(path):
+                return height
+            media.video_height = tall
+            (work / fetch.FORMAT_FILE).write_text(form + "\n")
+            return asyncio.run(fetch.drive_note(url, work, got))
+        try:
+            assert said("source", 1080) == ""
+            assert "עותק של גוגל" in said("137+140", 800)
+            assert "360p" in said("source", 360)
+            assert said("18", 360, "https://example.com/a.mp4") == ""
+        finally:
+            media.video_height = real
+
+
 @check("מכסת ההורדות של דרייב מוסברת, ולא כ\"דווח על באג\"")
 def _drive_quota_explained():
     from zovexsub import fetch
