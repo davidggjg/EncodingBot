@@ -50,9 +50,14 @@ EOF
   fi
   rm -rf "$BUILD"
 fi
-port=18081; list=""
+# פורט שתפוס בידי תוכנה אחרת אינו שלנו. נמדד אצל המשתמש: 18081 היה תפוס
+taken() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+declare -A PORT
+for z in "${ZONES[@]}"; do drop "$z"; done
+port=18101; list=""
 for z in "${ZONES[@]}"; do
-  drop "$z"
+  while taken "$port"; do port=$((port+1)); done
+  PORT[$z]=$port
   docker run -d --name "zovex-exit-$z" --restart unless-stopped \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     --memory 256m --log-opt max-size=1m -p "127.0.0.1:$port:18080" \
@@ -61,7 +66,7 @@ for z in "${ZONES[@]}"; do
 done
 for _ in $(seq 1 15); do
   up=0
-  for p in 18081 18082 18083; do
+  for p in "${PORT[@]}"; do
     curl -s -o /dev/null -m 4 --proxy "http://127.0.0.1:$p" https://www.cloudflare.com/cdn-cgi/trace && up=$((up+1))
   done
   (( up == 3 )) && break; sleep 2
@@ -71,12 +76,11 @@ cd "$BOT" || exit 1
 OUT="$("$PY" exits.py "$PAGE" --try "$list" --save 2>&1)"; code=$?
 echo "$OUT" | grep -v '^KEEP'
 KEEP="$(echo "$OUT" | sed -n 's/^KEEP//p')"
-port=18081; kept=0
+kept=0
 for z in "${ZONES[@]}"; do
-  if [[ " $KEEP " == *":$port "* ]]; then kept=$((kept+1)); else
+  if [[ " $KEEP " == *":${PORT[$z]} "* ]]; then kept=$((kept+1)); else
     echo "--- $z לא נשמרה:"; docker logs --tail 2 "zovex-exit-$z" 2>&1 | cut -c1-160; drop "$z"
   fi
-  port=$((port+1))
 done
 (( code == 0 )) || sed -i '/^FETCH_PROXY_EXTRA=/d' "$BOT/.env"
 if busy; then

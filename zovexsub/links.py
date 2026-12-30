@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import shutil
+import socket
 import time
 import urllib.parse
 from typing import NamedTuple
@@ -80,9 +81,22 @@ def known(url: str) -> Route | None:
         return None
     # הפרוקסי הוחלף ב-.env: הדרך הישנה אינה קיימת יותר
     if route.proxy not in ("", DIRECT, config.FETCH_PROXY,
-                           config.FETCH_PROXY_GEO, *config.FETCH_PROXY_EXTRA):
+                           config.FETCH_PROXY_GEO, *_extra()):
         return None
     return route
+
+
+def _extra() -> list[str]:
+    """היציאות הנוספות ל-NOW. האינטרנט של המשתמש רק כשהחיבור שלו פתוח."""
+    home = config.FETCH_PROXY_HOME
+    where = urllib.parse.urlsplit(home)
+    if home and where.port:
+        try:
+            socket.create_connection((where.hostname, where.port), 0.3).close()
+            return [home, *config.FETCH_PROXY_EXTRA]
+        except OSError:
+            pass
+    return config.FETCH_PROXY_EXTRA
 
 
 def routes(url: str) -> list[Route]:
@@ -96,7 +110,7 @@ def routes(url: str) -> list[Route]:
     if config.FETCH_PROXY_GEO:
         ways.append(config.FETCH_PROXY_GEO)
     if _is_now(url):
-        ways += config.FETCH_PROXY_EXTRA
+        ways += _extra()
     return [Route(mode, way) for way in ways for mode in MODES]
 
 
@@ -195,6 +209,8 @@ def _named(proxy: str) -> str:
         return "ברירת המחדל"
     if proxy == DIRECT:
         return "ישיר"
+    if proxy == config.FETCH_PROXY_HOME:
+        return "האינטרנט שלך"
     if proxy in config.FETCH_PROXY_EXTRA:
         return f"יציאה נוספת {config.FETCH_PROXY_EXTRA.index(proxy) + 1}"
     return "הפרוקסי של חו\"ל" if proxy == config.FETCH_PROXY_GEO else "הפרוקסי"
@@ -271,7 +287,7 @@ def _exits(url: str, opened: str = "") -> list[str]:
     first = config.FETCH_PROXY if fetch.proxied(url) else DIRECT
     return list(dict.fromkeys(x for x in (
         opened, first, DIRECT, config.FETCH_PROXY, config.FETCH_PROXY_GEO,
-        *config.FETCH_PROXY_EXTRA)
+        *_extra())
         if x))
 
 
@@ -396,8 +412,10 @@ async def resolve(url: str) -> str:
     if not page:
         site = "NOW" if _is_now(url) else "TvDiziler"
         if why == "אין חיבור לשרת":
-            why = ("האתר לא עונה לשרת שלנו, גם לא דרך הפרוקסי. בדפדפן שלך "
-                   "הוא כנראה כן נפתח")
+            why = "האתר לא עונה לשרת שלנו באף דרך"
+            if _is_now(url) and config.FETCH_PROXY_HOME not in _extra():
+                why += (". אפשר להוריד דרך האינטרנט שלך: פתח במחשב את "
+                        "החיבור לשרת עם <code>-N -R 18090</code> ושלח שוב")
         raise PageError(f"הדף של {site} לא נפתח ({why}).")
     if _is_now(url):
         # פרק שאינו קיים מופנה לדף הבית, ושם אין נגן

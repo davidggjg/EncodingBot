@@ -52,6 +52,7 @@ def _isolate() -> None:
     config.FETCH_PROXY, config.FETCH_PROXY_GEO = "", ""
     config.FETCH_PROXY_HOSTS = []
     config.FETCH_PROXY_EXTRA = []
+    config.FETCH_PROXY_HOME = ""
     # שמות מודלים שב-.env של השרת: הבדיקות על ההתנהגות, לא על הבחירה שלו
     config.GEMINI_STRONG_MODELS = ["gemini-helium", "gemini-4-hydrogen",
                                    "gemini-3.8-flash", "gemini-3.6-flash",
@@ -9829,6 +9830,30 @@ def _():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
         server.shutdown()
         shutil.rmtree(box, ignore_errors=True)
+
+
+@check("[HOME] האינטרנט של המשתמש: יציאה ל-NOW רק כשהחיבור פתוח")
+def _():
+    import socket
+    from zovexsub import links
+    page, was = "https://www.nowtv.com.tr/X/bolum/1", config.FETCH_PROXY_HOME
+    door = socket.create_server(("127.0.0.1", 0))
+    home = f"socks5h://127.0.0.1:{door.getsockname()[1]}"
+    try:
+        config.FETCH_PROXY_HOME = home
+        assert home in asyncio.run(links.sources(page))
+        assert links.Route("origin", home) in links.routes(page)
+        assert not any(r.proxy == home for r in links.routes("https://c.x/a"))
+        assert links._named(home) == "האינטרנט שלך"
+        links.remember("https://c.x/a.m3u8", links.Route("bare", home))
+        assert links.known("https://c.x/a.m3u8").proxy == home
+        door.close()
+        assert home not in asyncio.run(links.sources(page))
+        assert links.known("https://c.x/a.m3u8") is None
+    finally:
+        door.close()
+        config.FETCH_PROXY_HOME = was
+        links._known.clear()
 
 
 @check("[EXITS] מדידת יציאות: מהירה נשמרת, חסומה לא, ושאר ה-.env לא משתנה")
