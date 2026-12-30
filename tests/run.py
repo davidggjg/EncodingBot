@@ -9892,6 +9892,24 @@ def _():
         assert kept == ["http://h:1"], said.getvalue()
         assert "יציאה נוספת 1 [TR]: 4 חיבורים" in said.getvalue(), said.getvalue()
         assert "יציאה נוספת 2 [TR]: ❌ אין חיבור" in said.getvalue()
+        # הדף לא נפתח: שורה לכל יציאה, ושום דבר לא נשמר
+        kept.clear()
+
+        async def shut(url):
+            raise links.PageError("לא נפתח")
+
+        async def got(url, route, *a, **k):
+            return (200 if route.proxy == "http://h:2" else 0), ""
+        real, links.resolve, links._get = links._get, shut, got
+        said = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(said):
+                assert asyncio.run(exits.main()) == 1
+        finally:
+            links._get = real
+        assert "יציאה נוספת 1 [TR]: NOW ענה 0 מתוך 4" in said.getvalue(), said.getvalue()
+        assert "יציאה נוספת 2 [TR]: NOW ענה 4 מתוך 4" in said.getvalue()
+        assert not kept
         env = box / ".env"
         env.write_text("A=1\nFETCH_PROXY_EXTRA=old\nB=2\n", encoding="utf-8")
         keep[4](env, ["http://h:1", "http://h:3"])

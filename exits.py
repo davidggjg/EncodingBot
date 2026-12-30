@@ -89,6 +89,25 @@ async def stage(page: str) -> str:
     return "חסום לפי ה-IP, עוד לפני שהאתר רואה איזה דפדפן אנחנו"
 
 
+async def reach(page: str) -> None:
+    """הדף לא נפתח באף דרך: מה כן עובד בכל אחת, במקום שגיאה אחת לכולן."""
+    async def one(way: str) -> str:
+        route = links.Route("origin", way)
+        ask = [links._again(TRACE, links.Route("bare", way))]
+        ask += [links._get(page, route) for _ in range(4)]
+        net, *now = await asyncio.gather(*ask, return_exceptions=True)
+        land = (re.search(r"^loc=(\w\w)", net[1], re.M)
+                if isinstance(net, tuple) else None)
+        codes = [x[0] if isinstance(x, tuple) else 0 for x in now]
+        return (f"{links._named(way)} [{land.group(1) if land else 'אין רשת'}]: "
+                f"NOW ענה {sum(c == 200 for c in codes)} מתוך {len(codes)}"
+                f" (קודים {codes})")
+    lines = await asyncio.gather(stage(page), *(
+        one(w) for w in links._exits(page)))
+    print(f"הדרך הישירה: {lines[0]}")
+    print("\n".join(lines[1:]))
+
+
 def save(path: Path, good: list[str]) -> None:
     lines = (path.read_text(encoding="utf-8").splitlines()
              if path.exists() else [])
@@ -114,6 +133,7 @@ async def main() -> int:
         await links.resolve(args.page)      # מספר הסרטון, פעם אחת לכולן
     except links.PageError as exc:
         print(f"❌ {exc}")
+        await reach(args.page)
         return 1
     ways = links._exits(args.page)
     box = Path(tempfile.mkdtemp(prefix="exits-"))
