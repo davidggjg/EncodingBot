@@ -10440,6 +10440,9 @@ def _pc_world(during=None, token="", worker=True):
         port = probe.getsockname()[1]
     wanted = {"BURN_PARALLEL_MIN_MINUTES": 0, "burn_chunks": lambda _: 8,
               "BURN_CODEC": "libx265", "BURN_PRESET": "ultrafast",
+              # הצריבה מעדכנת את מספר המקומות לפי הליבות. ב-18 ליבות כל
+              # הקטעים התחילו בשרת מיד, ולמחשב לא נשאר מה לקחת
+              "burn_slots": lambda _: 1,
               "PC_PORT": port, "PC_LOST": 6.0,
               "PC_TOKEN_FILE": str(box / "token")}
     was = {n: getattr(config, n) for n in wanted}
@@ -10535,11 +10538,17 @@ def _():
 
 @check("[PC] המחשב נעלם באמצע קטע: השרת משלים אותו והסרט יוצא זהה")
 def _():
+    pulled = []
+
     async def pull_the_plug(farm, crew):
-        while not any(o.held and o.away > 0 for o in farm._offers.values()):
-            await asyncio.sleep(0.02)
-        os.killpg(crew[0].pid, signal.SIGKILL)
+        def busy(_):
+            return any(o.held for o in farm._offers.values())
+        await _pc_first(busy)(farm, crew)
+        if busy(farm):
+            os.killpg(crew[0].pid, signal.SIGKILL)
+            pulled.append(1)
     got = _pc_world(pull_the_plug)
+    assert pulled, got["said"]
     assert got["both"].count("\n") > 500 and got["both"] == got["alone"], \
         got["said"]
 

@@ -442,7 +442,9 @@ if [[ -x "$PY" && -f "$BOT/tests/run.py" ]]; then
     ok "הבדיקות עוברות"
   else
     bad "בדיקות נכשלו — אל תפעיל מחדש עד שזה מטופל"
-    echo "$OUT" | grep -E "^  ✗" | head -8 | sed 's/^/   /'
+    # גם השורה שאחרי: היא אומרת למה, ובלעדיה רואים רק את שם הבדיקה
+    echo "$OUT" | grep -A1 -E "^  ✗" | grep -v '^--$' | head -16 \
+      | cut -c1-400 | sed 's/^/   /'
   fi
 else
   echo "   אין קובץ בדיקות — מדלג"
@@ -473,7 +475,7 @@ if systemctl list-unit-files "$SERVICE.service" >/dev/null 2>&1 && \
     while IFS= read -r file; do
       (( $(stat -c %Y "$file" 2>/dev/null || echo 0) > BOOT )) && \
         NEWEST+="$file"$'\n'
-    done < <(find "$BOT" -name '*.py' 2>/dev/null; \
+    done < <(find "$BOT/" -name '*.py' 2>/dev/null; \
              [[ -f "$ENV_FILE" ]] && echo "$ENV_FILE")
     # ‫גם .env: שינוי הגדרה נכנס לתוקף רק בהפעלה מחדש. נמדד אצל המשתמש —
     # FETCH_PROXY_GEO הוחלף, הסקריפט אמר "הכל מעודכן", והבוט המשיך
