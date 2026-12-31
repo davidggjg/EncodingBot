@@ -10456,7 +10456,18 @@ def _pc_world(during=None, token="", worker=True):
         'Sans Hebrew</string></test><edit name="family" mode="assign" binding='
         '"strong"><string>DejaVu Serif</string></edit></match></fontconfig>')
     os.utime(taste, (1, 1))
+    # והשרת הוא אובונטו 22 מול מחשב עם 24: סדר עדיפויות אחר ב-‎/etc/fonts
+    rules = box / "etc-fonts"
+    if Path("/etc/fonts/conf.d").is_dir():
+        shutil.copytree("/etc/fonts", rules)
+        latin = rules / "conf.d/60-latin.conf"
+        latin.write_text(
+            "<fontconfig><alias><family>sans-serif</family><prefer><family>"
+            "Liberation Mono</family><family>DejaVu Sans Mono</family>"
+            "</prefer></alias></fontconfig>")
+        os.utime(latin, (1, 1))
     home, bundles = os.environ.get("HOME"), pcfarm.BUNDLES
+    paths = os.environ.get("FONTCONFIG_PATH")
     said, crew, told = [], [], {}
 
     def hear(text, *args):
@@ -10479,7 +10490,9 @@ def _pc_world(during=None, token="", worker=True):
                         [sys.executable, str(pcfarm.WORKER)],
                         stdout=(box / "pc.log").open("w"),
                         stderr=subprocess.STDOUT, start_new_session=True,
-                        env={**os.environ, "ZOVEX_PC_PORT": str(port),
+                        env={**{k: v for k, v in os.environ.items()
+                                if k != "FONTCONFIG_PATH"},
+                             "ZOVEX_PC_PORT": str(port),
                              "HOME": str(box), "LANG": "ja_JP.UTF-8",
                              "ZOVEX_PC_TOKEN": token or pcfarm.token(),
                              "ZOVEX_PC_HOME": str(_pc_home()),
@@ -10502,6 +10515,8 @@ def _pc_world(during=None, token="", worker=True):
             setattr(config, name, value)
         pcfarm._token = ""
         os.environ["HOME"] = str(box / "home")
+        if rules.is_dir():
+            os.environ["FONTCONFIG_PATH"] = str(rules)
         pcfarm.BUNDLES = _pc_home() / "server"
         media.log.warning = pcfarm.log.warning = pcfarm.log.info = hear
         asyncio.run(go())
@@ -10524,6 +10539,9 @@ def _pc_world(during=None, token="", worker=True):
         os.environ.pop("HOME")
         if home is not None:
             os.environ["HOME"] = home
+        os.environ.pop("FONTCONFIG_PATH", None)
+        if paths is not None:
+            os.environ["FONTCONFIG_PATH"] = paths
         shutil.rmtree(box, ignore_errors=True)
     done = re.search(r"המחשב צרב (\d+)", "\n".join(said))
     told["by_pc"], told["said"] = int(done.group(1)) if done else 0, said
@@ -10661,7 +10679,7 @@ def _():
     made = (box / "b/etc/fonts.conf").read_text()
     assert re.findall("<dir>(.*?)</dir>", made) == [
         "/p/fonts-system/usr/share/fonts", "/p/fonts-system/root/.fonts",
-        "/p/fonts-system"] and "conf.d</include>" in made, made
+        "/p/fonts-system"] and "<include>/p/etc/conf.d</include>" in made, made
     assert "<dir>/p/fonts-system/opt/f</dir>" in (
         box / "b/etc/conf.d/9.conf").read_text()
     keys = box / "keys"

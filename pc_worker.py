@@ -133,6 +133,12 @@ def fix_fonts(half, place):
                 text = re.sub(r"<dir[^>]*>.*?</dir>|<cachedir[^>]*>.*?"
                               r"</cachedir>|<include[^>]*>/.*?</include>", "",
                               text, flags=re.S).replace("DIR>", "dir>")
+                # שם יחסי נפתח מ-‎/etc/fonts של המחשב, ולא ליד הקובץ שביקש
+                # אותו: אובונטו 24 מעדיפה Noto Sans, ו-22 את DejaVu
+                text = re.sub(
+                    r"(<include(?![^>]*prefix)[^>]*>)\s*([^/~<\s][^<]*?)\s*"
+                    r"</include>", lambda m: f"{m.group(1)}{place}/etc/"
+                    f"{m.group(2)}</include>", text)
                 if path == main_file:
                     text = text.replace("</fontconfig>", "".join(
                         f"<dir>{one}</dir>" for one in hidden(half, place)
@@ -194,6 +200,7 @@ def environment(place):
             if "proxy" not in k.lower() and k != "ZOVEX_PC_TOKEN"
             and not k.startswith(("LC_", "LANG", "XDG_", "FC_", "FONTCONFIG"))}
     kept.update(speech)
+    kept["FONTCONFIG_PATH"] = os.path.join(place, "etc")
     kept["HOME"] = os.path.join(place, "home")
     kept["FONTCONFIG_FILE"] = os.path.join(place, "etc", "fonts.conf")
     return kept

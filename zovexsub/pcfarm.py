@@ -517,7 +517,7 @@ def _bundle_plan() -> tuple[str, dict[str, Path]]:
         inside["fonts-system" + str(path)] = path
     for path in FONTS.iterdir():
         inside["fonts-bot/" + path.name] = path
-    etc = Path("/etc/fonts")
+    etc = Path(os.environ.get("FONTCONFIG_PATH") or "/etc/fonts")
     if etc.is_dir():
         for path in etc.rglob("*.conf"):
             inside["etc/" + str(path.relative_to(etc))] = path.resolve()
@@ -529,7 +529,7 @@ def _bundle_plan() -> tuple[str, dict[str, Path]]:
         for path in mine.rglob("*.conf"):
             inside["home/.config/fontconfig/"
                    + str(path.relative_to(mine))] = path.resolve()
-    stamp = hashlib.sha256(b"2")
+    stamp = hashlib.sha256(b"3")
     for name, path in sorted(inside.items()):
         try:
             info = path.stat()
