@@ -932,6 +932,9 @@ async def main() -> None:
     from . import accounts
     _accounts_task = asyncio.create_task(accounts.start())
     _background.add(_accounts_task)
+    # [PC] הפורט שהמחשב הביתי מגיע אליו דרך pc.sh
+    from . import pcfarm
+    await pcfarm.start()
     # מסלול הבוט: כפתורים, וקריאת הסרטון מהדיסק בלי הורדה. הוא נפרד
     # לגמרי ממסלול חשבון המשתמש, שממשיך לעבוד כרגיל במקביל
     if localbot.available():

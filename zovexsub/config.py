@@ -540,6 +540,13 @@ BURN_PARALLEL_MIN_MINUTES = _int("BURN_PARALLEL_MIN_MINUTES", 3)
 BURN_FROZEN_MAX = float(os.getenv("BURN_FROZEN_MAX") or 3)
 # כמה צריבות מותר להריץ בו-זמנית. מעבר לזה נכנסים לתור
 BURN_JOBS = _int("BURN_JOBS", 2)
+# [PC] הפורט שהמחשב הביתי מגיע אליו דרך pc.sh, כדי לצרוב חלק מהקטעים.
+# פתוח רק ל-127.0.0.1. ‏0 מכבה. ‏PC_LOST: כמה שניות שתיקה עד שהקטעים שלו
+# חוזרים לשרת
+PC_PORT = _int("PC_PORT", 18091)
+PC_LOST = float(os.getenv("PC_LOST") or 45)
+PC_TOKEN_FILE = os.getenv("PC_TOKEN_FILE") or str(
+    Path(__file__).resolve().parent.parent / ".pc-token")
 # בוט: כמה צריבות רצות בבת אחת (השאר מחכות בתור לפי הסדר), וכמה עבודות
 # אפשר לשלוח לפני שהתור מלא
 # [PARALLEL_BURNS] צריבה איכותית — אחת בכל פעם, השאר בתור. צריבות מהירות

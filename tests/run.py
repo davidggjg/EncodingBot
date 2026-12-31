@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -10402,6 +10405,236 @@ def _():
         localbot.clear_outbox(cover)
     finally:
         config.BOT_API_DATA = was
+
+
+_PC_HOME: list[Path] = []
+
+
+def _pc_home() -> Path:
+    """החבילה של השרת גדולה (כל הגופנים), אז היא נפרסת פעם אחת לכל הריצה."""
+    import atexit
+    if not _PC_HOME:
+        _PC_HOME.append(Path(tempfile.mkdtemp(prefix="pc-home-")))
+        atexit.register(shutil.rmtree, _PC_HOME[0], ignore_errors=True)
+    return _PC_HOME[0]
+
+
+def _pc_world(during=None, token="", worker=True):
+    """צורב סרט קצר פעמיים, בלי המחשב ואיתו, ומחזיר מה קרה.
+
+    המחשב הוא pc_worker.py האמיתי בתהליך נפרד, מול הפורט האמיתי"""
+    import socket
+    from zovexsub import pcfarm
+    box = Path(tempfile.mkdtemp())
+    film, srt = box / "film.mkv", box / "s.srt"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "testsrc2=s=640x360:r=24000/1001:d=24", "-f", "lavfi", "-i",
+         "sine=d=24", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48",
+         "-c:a", "aac", str(film)], check=True)
+    srt.write_text("".join(
+        f"{i + 1}\n00:00:{i * 2:02d},100 --> 00:00:{i * 2 + 1:02d},900\n"
+        f"שלום, זו שורה {i + 1}!\n\n" for i in range(12)), encoding="utf-8")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    wanted = {"BURN_PARALLEL_MIN_MINUTES": 0, "burn_chunks": lambda _: 8,
+              "BURN_CODEC": "libx265", "BURN_PRESET": "ultrafast",
+              "PC_PORT": port, "PC_LOST": 6.0,
+              "PC_TOKEN_FILE": str(box / "token")}
+    was = {n: getattr(config, n) for n in wanted}
+    keep = (media._pool, pcfarm._token, media.log.warning, pcfarm.log.warning,
+            pcfarm.log.info)
+    said, crew, told = [], [], {}
+
+    def hear(text, *args):
+        said.append(text % args if args else text)
+
+    def pictures(path):
+        return subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-f",
+             "framemd5", "-"], capture_output=True, text=True).stdout
+
+    async def go():
+        for name in ("alone", "both"):
+            media._pool = media.CorePool(1)
+            (box / name).mkdir()
+            out = box / name / "out.mp4"
+            if name == "both":
+                await pcfarm.start()
+                if worker:
+                    crew.append(subprocess.Popen(
+                        [sys.executable, str(pcfarm.WORKER)],
+                        stdout=(box / "pc.log").open("w"),
+                        stderr=subprocess.STDOUT, start_new_session=True,
+                        env={**os.environ, "ZOVEX_PC_PORT": str(port),
+                             "ZOVEX_PC_TOKEN": token or pcfarm.token(),
+                             "ZOVEX_PC_HOME": str(_pc_home()),
+                             "ZOVEX_PC_SLOTS": "2"}))
+                    if not token:       # מחכים שיהיה מוכן, כדי שהמדידה יציבה
+                        for _ in range(1500):
+                            if "מוכן" in (box / "pc.log").read_text():
+                                break
+                            await asyncio.sleep(0.1)
+                side = asyncio.create_task(during(pcfarm, crew)) \
+                    if during else None
+            await media.burn(film, srt, out)
+            told[name] = pictures(out)
+        if side:
+            side.cancel()
+        told["left"] = (len(pcfarm._burns), len(pcfarm._offers))
+        await pcfarm.stop()
+    try:
+        for name, value in wanted.items():
+            setattr(config, name, value)
+        pcfarm._token = ""
+        media.log.warning = pcfarm.log.warning = pcfarm.log.info = hear
+        asyncio.run(go())
+        for one in crew:
+            if one.poll() is None:
+                one.send_signal(signal.SIGTERM)
+                one.wait(20)
+        told["log"] = (box / "pc.log").read_text() if crew else ""
+        told["home"] = sorted(p.name for p in (_pc_home() / "work").glob("*"))
+        told["mode"] = Path(config.PC_TOKEN_FILE).stat().st_mode & 0o777
+    finally:
+        for one in crew:
+            if one.poll() is None:
+                one.kill()
+        for name, value in was.items():
+            setattr(config, name, value)
+        (media._pool, pcfarm._token, media.log.warning, pcfarm.log.warning,
+         pcfarm.log.info) = keep
+        shutil.rmtree(box, ignore_errors=True)
+    done = re.search(r"המחשב צרב (\d+)", "\n".join(said))
+    told["by_pc"], told["said"] = int(done.group(1)) if done else 0, said
+    return told
+
+
+def _pc_first(enough):
+    """מחזיק את המקום היחיד בשרת עד שהמחשב הספיק, כדי שהמירוץ ביניהם לא
+    יקבע אם הבדיקה עוברת"""
+    async def hold(farm, crew):
+        async with media._pool.job() as mine, media._pool.slot(mine):
+            until = time.monotonic() + 60
+            while not enough(farm) and time.monotonic() < until:
+                await asyncio.sleep(0.05)
+    return hold
+
+
+@check("[PC] המחשב בבית צורב חלק מהקטעים, והסרט יוצא זהה עד התמונה האחרונה")
+def _():
+    got = _pc_world(_pc_first(
+        lambda farm: any(b.by_pc >= 2 for b in farm._burns.values())))
+    assert got["by_pc"] >= 2, (got["by_pc"], got["said"], got["log"])
+    assert got["both"].count("\n") > 500 and got["both"] == got["alone"]
+    assert got["left"] == (0, 0) and got["mode"] == 0o600, got
+    assert not got["home"], got["home"]             # לא נשאר כלום במחשב
+    assert not any("נכשל" in x or "חוזר לשרת" in x for x in got["said"]), got
+
+
+@check("[PC] המחשב נעלם באמצע קטע: השרת משלים אותו והסרט יוצא זהה")
+def _():
+    async def pull_the_plug(farm, crew):
+        while not any(o.held and o.away > 0 for o in farm._offers.values()):
+            await asyncio.sleep(0.02)
+        os.killpg(crew[0].pid, signal.SIGKILL)
+    got = _pc_world(pull_the_plug)
+    assert got["both"].count("\n") > 500 and got["both"] == got["alone"], \
+        got["said"]
+
+
+@check("[PC] ההעלאה נקטעת והמחשב עדיין מחובר: הקטע חוזר מיד, לא אחרי דקות")
+def _():
+    from zovexsub import pcfarm
+    keep, cut = pcfarm._body, []
+
+    async def broken(reader, headers, sink):
+        if "chunked" in headers.get("transfer-encoding", "") and not cut:
+            cut.append(time.monotonic())
+            sink(await reader.read(1000))
+            raise ConnectionError("נקטע")
+        return await keep(reader, headers, sink)
+    pcfarm._body = broken
+    try:
+        got = _pc_world(_pc_first(
+            lambda farm: any(b.by_pc >= 2 for b in farm._burns.values())))
+    finally:
+        pcfarm._body = keep
+    assert cut and time.monotonic() - cut[0] < 60, got["said"]
+    assert got["by_pc"] >= 2 and got["both"] == got["alone"], got["said"]
+
+
+@check("[PC] מחשב שמוציא כתב אחר, קטע חתוך או סיסמה שגויה לא נכנסים לסרט")
+def _():
+    from zovexsub import pcfarm
+    seen = []
+    keep = pcfarm._done
+
+    async def other_font(name, said):
+        if said.get("sums"):
+            seen.append(name)
+            said = {**said, "sums": "0" * 64}
+        await keep(name, said)
+
+    async def cut_short(name, said):
+        offer = pcfarm._offers.get(name)
+        if offer and said.get("ok"):
+            seen.append(name)
+            raw = offer.draft.with_name(f"pc-{name}.part")
+            raw.write_bytes(raw.read_bytes()[:-500])
+        await keep(name, said)
+    try:
+        for trick, words in ((other_font, "תוצאה אחרת"),
+                             (cut_short, "חוזר לשרת")):
+            seen.clear()
+            pcfarm._done = trick
+            got = _pc_world(_pc_first(lambda farm: seen))
+            assert seen and got["by_pc"] == 0, (trick.__name__, got["said"])
+            assert any(words in x for x in got["said"]), got["said"]
+            assert got["both"] == got["alone"]
+    finally:
+        pcfarm._done = keep
+    got = _pc_world(token="f" * 48)
+    assert got["by_pc"] == 0 and got["both"] == got["alone"]
+
+
+@check("[PC] המחשב לא מריץ כל דבר, והמפתח שלו מגיע רק לפורט הזה")
+def _():
+    import importlib.util
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("pcw", root / "pc_worker.py")
+    pc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc)
+    pc.allowed(["-vf", "scale=-2:'min(1080,ih)':flags=lanczos,subtitles="
+                "'piece.srt':fontsdir='fonts':force_style='FontName=Suez One,"
+                "PrimaryColour=&H00FFFFFF'", "pipe:1"])
+    for bad in (["-i", "/etc/passwd", "pipe:1"], ["-y", "/tmp/x"],
+                ["-vf", "movie=secret.mp4", "pipe:1"], ["-an"],
+                ["-i", "http://1.2.3.4/x", "pipe:1"], ["x", "pipe:3", "pipe:1"]):
+        try:
+            pc.allowed(bad)
+            raise AssertionError(f"עבר: {bad}")
+        except ValueError:
+            pass
+    box = Path(tempfile.mkdtemp())
+    keys = box / "keys"
+    keys.write_text("ssh-rsa AAAA owner")           # בלי סוף שורה
+    env = {**os.environ, "ZOVEX_KEYS": str(keys)}
+    try:
+        for name, want in (("ssh-ed25519 AAAAB3 zovex-pc", 0),
+                           ("ssh-ed25519 AAAAB3 zovex-pc", 0),
+                           ('ssh-ed25519 AAAA"; rm zovex-pc', 2)):
+            ran = subprocess.run(["bash", str(root / "pc-door.sh"), "--add",
+                                  "18091", name], env=env, capture_output=True)
+            assert ran.returncode == want, ran
+        rows = keys.read_text().splitlines()
+        assert rows[0] == "ssh-rsa AAAA owner" and len(rows) == 2, rows
+        assert rows[1].startswith(
+            'restrict,port-forwarding,permitopen="127.0.0.1:18091",'
+            'permitlisten="127.0.0.1:1",command="bash '), rows[1]
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
 
 
 def main() -> int:

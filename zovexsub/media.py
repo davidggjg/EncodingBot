@@ -1658,6 +1658,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
     האודיו אינו נוגע בקידוד: הקטעים נצרבים ללא קול, ובסוף מוזג האודיו
     המקורי כמו שהוא. כך אין סיכון להיסט קול בין הקטעים.
     """
+    from . import pcfarm
     from . import srt as srt_tools
 
     work = dst.parent / "parallel"
@@ -1770,6 +1771,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
     finished = [0]
     lock = asyncio.Lock()
     started = time.monotonic()
+    farm = pcfarm.begin(video)      # [PC] None כשהמחשב הביתי לא בשימוש
 
     async def one(index: int) -> Path:
         begin = index * span
@@ -1834,6 +1836,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             except OSError as exc:
                 log.warning("מחיקת הקטע הפגום נכשלה: %s", exc)
 
+        encoder = _encoder_args(settings, threads, duration, video)
         cmd = [
             # בלי התקרה של ffmpeg על תמונות פגומות (שני שלישים): קטע אחד
             # פגום הפיל את כל הצריבה המקבילית. ‏Frozen מחליט על הסרט כולו
@@ -1841,7 +1844,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             "-ss", f"{begin:.3f}", "-t", f"{length + 2 * step:.3f}",
             "-threads", str(threads), "-hwaccel", "auto", "-i", str(video),
             "-vf", filters,
-        ] + _encoder_args(settings, threads, duration, video)
+        ] + encoder
         # בלי faststart: הקטע הוא קובץ ביניים שאיש לא מנגן, והדגל מכריח
         # סיבוב נוסף על כל הקובץ. נמדד כ-1.9 שניות מבוזבזות לכל קטע
         # קצב קבוע לכל קטע, תמיד — לא רק למקור VFR. ההנחה הקודמת
@@ -1853,7 +1856,8 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         #
         # החשש שבגללו נוסף הגייט — ש--fps_mode יפיל את ffmpeg 4.x —
         # כבר נפתר בתוך cfr_args, שבודק את הגרסה ונופל ל--vsync
-        cmd += await cfr_args(fps)
+        steady = await cfr_args(fps)
+        cmd += steady
         # התקרה המדויקת. ‎-t שלמעלה נשאר כגבול פענוח בלבד
         if piece_frames > 0:
             cmd += ["-frames:v", str(piece_frames)]
@@ -1864,8 +1868,18 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
         # נמשך עד סוף הסרט: ההרכבה שמה את הקטע השני אחרי הסוף, ותיקון
         # האורך חתך משם. יצא סרט של 2:38 עם שתי דקות של תמונה
         cmd += ["-an", "-map_chapters", "-1", str(draft)]
+        moved, files = pcfarm.relative(
+            filters, piece_srt, credit if index == 0 else None, _escape)
+        offer = pcfarm.offer(
+            farm, index, begin=begin, length=length, reach=length + 2 * step,
+            threads=threads, filters=moved, files=files,
+            encoder=encoder + steady,
+            frames=piece_frames, fps=fps, heavy=not max_height(), draft=draft)
 
         async def progress(fraction: float, speed: str) -> None:
+            if offer:
+                offer.local = max(offer.local, fraction)
+                fraction = max(fraction, offer.away)
             async with lock:
                 # חסימה ל-1.0 לכל קטע בנפרד. ‎-t הוא גבול פענוח בלבד
                 # ו--frames:v הוא התקרה האמיתית, ולכן ffmpeg מדווח
@@ -1887,14 +1901,25 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
                 await on_progress(
                     min(1.0, sum(done) / duration) * ASSEMBLE_FROM,
                     f"{finished[0]}/{segments} קטעים"
-                    + (f" · {rate:.1f}x" if rate else f" · {speed}"))
+                    + (f" · {rate:.1f}x" if rate else f" · {speed}")
+                    + (f" · 💻 {farm.holding()}"
+                       if farm and farm.holding() else ""))
 
         # ממתין למקום פנוי במכונה. זה מה שמחלק את הליבות בין צריבות
         # מקבילות: קטע שמחכה לא צורך כלום
-        async with pool.slot(token):
-            counts = await _run_progress(cmd, length, progress, timeout=limit)
+        async def encode() -> dict:
+            return await _run_progress(cmd, length, progress, timeout=limit)
+
+        # [PC] המחשב הביתי מתחרה על אותו קטע, והראשון שמסיים קובע
+        beat = asyncio.create_task(follow(offer, progress)) if offer else None
+        try:
+            counts, came = await pcfarm.race(
+                offer, lambda: pool.slot(token), encode)
+        finally:
+            if beat:
+                beat.cancel()
         await frozen.add(begin, length, counts)
-        draft.replace(piece)
+        (came or draft).replace(piece)
         # כאן היה אימות אורך שהוספתי, והוא הוסר.
         #
         # הוא מדד קטעים מיד אחרי הצריבה וזרק שגיאה כשהאורך לא תאם.
@@ -1909,6 +1934,13 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
                  index + 1, segments, finished[0])
         return piece
 
+    async def follow(offer, progress) -> None:
+        """מזיז את הפס גם כשהקטע נצרב רק במחשב."""
+        while True:
+            await asyncio.sleep(5)
+            if offer.held and not offer.here:
+                await progress(offer.away, "")
+
     async with pool.job() as token:
         # קטע שנופל מבטל את האחרים. ‏gather לבדו משאיר אותם רצים, והם
         # תפסו ליבות וכתבו לאותם קבצים בזמן שהניסיון הבא כבר עבד עליהם
@@ -1919,6 +1951,7 @@ async def _burn_parallel(video: Path, srt: Path, dst: Path, duration: float,
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            pcfarm.finish(farm)
     # מכאן והלאה כשלון משאיר את הקטעים על הדיסק בכוונה: הם תקינים,
     # והניסיון הבא מדלג עליהם במקום לצרוב את כל הסרט מחדש
 
