@@ -29,6 +29,8 @@ lock = threading.Lock()
 asking = threading.Lock()
 over = threading.Event()
 leave = [0]
+speech = {}                 # השפה של השרת, משתתפת בבחירת גופן
+new = [True]                # עוד לא נבדקנו מאז ההפעלה
 AGAIN = 3                   # pc.sh מביא הכול מחדש ומפעיל שוב
 totals = {"pieces": 0, "seconds": 0.0}
 
@@ -72,7 +74,11 @@ def bundle():
     status, data = call("GET", "/hello", timeout=300)
     if status != 200:
         raise OSError(f"השרת סירב ({status})")
-    name = json.loads(data)["bundle"]
+    told = json.loads(data)
+    name = told["bundle"]
+    speech.clear()
+    speech.update({k: str(v) for k, v in (told.get("env") or {}).items()
+                   if re.fullmatch(r"LANG|LC_ALL|LC_CTYPE|LANGUAGE|FC_LANG", k)})
     if not re.fullmatch(r"[0-9a-f]{16}", name):
         raise OSError("תשובה לא מוכרת מהשרת")
     place = os.path.join(HOME, name)
@@ -107,23 +113,45 @@ def bundle():
 
 
 def fix_fonts(half, place):
-    """כללי הגופנים של השרת, עם התיקיות שבחבילה במקום אלה של המחשב."""
-    conf = os.path.join(half, "etc", "fonts.conf")
-    os.makedirs(os.path.dirname(conf), exist_ok=True)
-    text = "<fontconfig></fontconfig>"
-    if os.path.isfile(conf):
-        with open(conf, encoding="utf-8") as source:
-            text = source.read()
-    # אותן תיקיות באותו סדר: הסדר קובע איזה גופן ממלא תו חסר
-    text = re.sub(r"<dir>\s*(/[^<]*?)\s*</dir>",
-                  lambda m: f"<DIR>{place}/fonts-system{m.group(1)}</DIR>", text)
-    text = re.sub(r"<dir[^>]*>.*?</dir>|<cachedir[^>]*>.*?</cachedir>|"
-                  r"<include[^>]*>/.*?</include>", "", text, flags=re.S).replace("DIR>", "dir>")
-    text = text.replace("</fontconfig>",
-                        f"<dir>{place}/fonts-system</dir>"
-                        f"<cachedir>{place}/cache</cachedir></fontconfig>")
-    with open(conf, "w", encoding="utf-8") as out:
-        out.write(text)
+    """כללי הגופנים של השרת, עם התיקיות שבחבילה במקום אלה של המחשב.
+
+    אותן תיקיות באותו סדר: הסדר קובע איזה גופן ממלא תו חסר"""
+    system = f"{place}/fonts-system"
+    main_file = os.path.join(half, "etc", "fonts.conf")
+    os.makedirs(os.path.dirname(main_file), exist_ok=True)
+    if not os.path.isfile(main_file):
+        with open(main_file, "w", encoding="utf-8") as out:
+            out.write("<fontconfig></fontconfig>")
+    for top in ("etc", "home"):
+        for folder, _, names in os.walk(os.path.join(half, top)):
+            for name in names:
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8", errors="replace") as source:
+                    text = source.read()
+                text = re.sub(r"<dir>\s*(/[^<]*?)\s*</dir>",
+                              lambda m: f"<DIR>{system}{m.group(1)}</DIR>", text)
+                text = re.sub(r"<dir[^>]*>.*?</dir>|<cachedir[^>]*>.*?"
+                              r"</cachedir>|<include[^>]*>/.*?</include>", "",
+                              text, flags=re.S).replace("DIR>", "dir>")
+                if path == main_file:
+                    text = text.replace("</fontconfig>", "".join(
+                        f"<dir>{one}</dir>" for one in hidden(half, place)
+                        + [system]) + f"<cachedir>{place}/cache</cachedir>"
+                        "</fontconfig>")
+                with open(path, "w", encoding="utf-8") as out:
+                    out.write(text)
+
+
+def hidden(half, place):
+    """תיקיות כמו /root/.fonts. סריקה רגילה מדלגת עליהן, ולכן הן נרשמות
+    בשמן, ובסדר של השרת: ‎.local לפני ‎.fonts"""
+    found = []
+    top = os.path.join(half, "fonts-system")
+    for folder, inner, _ in os.walk(top):
+        found += [os.path.join(place, "fonts-system", os.path.relpath(
+            os.path.join(folder, one), top)) for one in inner
+            if one.startswith(".")]
+    return sorted(found, key=lambda x: (not x.endswith("/.local"), x))
 
 
 def allowed(args):
@@ -163,7 +191,10 @@ def prepare(place, job):
 
 def environment(place):
     kept = {k: v for k, v in os.environ.items()
-            if "proxy" not in k.lower() and k != "ZOVEX_PC_TOKEN"}
+            if "proxy" not in k.lower() and k != "ZOVEX_PC_TOKEN"
+            and not k.startswith(("LC_", "LANG", "XDG_", "FC_", "FONTCONFIG"))}
+    kept.update(speech)
+    kept["HOME"] = os.path.join(place, "home")
     kept["FONTCONFIG_FILE"] = os.path.join(place, "etc", "fonts.conf")
     return kept
 
@@ -171,17 +202,23 @@ def environment(place):
 def probe(place, job):
     """אותן שורות דרך אותו מקודד. השרת משווה את הטביעות לשלו."""
     box = prepare(place, job)
-    sums, why = [], ""
+    said = []
     try:
         for args in job["runs"]:
             ran = subprocess.run(
-                command(place, ["-v", "error"] + allowed(args)), cwd=box,
+                command(place, ["-v", "verbose"] + allowed(args)), cwd=box,
                 env=environment(place), capture_output=True, timeout=180)
+            text = ran.stderr.decode("utf-8", "replace")
             if ran.returncode or not ran.stdout:
-                return {"why": ran.stderr.decode("utf-8", "replace")[-200:]}
-            why = ran.stderr.decode("utf-8", "replace")[-200:]
-            sums.append(hashlib.sha256(ran.stdout).hexdigest())
-        return {"sums": " ".join(sums), "why": why}
+                return {"why": text[-200:]}
+            said.append((ran.stdout, text))
+        return {"lines": [r.split(b",")[-1].strip().decode("ascii", "replace")
+                          for r in said[0][0].splitlines()
+                          if r[:1] not in (b"#", b"")],
+                "fonts": [re.sub(r"/\S*/", "", r.split("fontselect: ", 1)[1])
+                          .strip() for r in said[0][1].splitlines()
+                          if "fontselect: " in r][:200],
+                "head": hashlib.sha256(said[1][0]).hexdigest()}
     finally:
         shutil.rmtree(box, ignore_errors=True)
 
@@ -286,9 +323,11 @@ def work(place, number):
         try:
             with asking:        # רק אחד שואל בכל רגע, והשאר מחכים בתור
                 heavy = number < max(1, int(free_memory() / 3.2))
-                status, data = call("POST", "/take",
-                                    json.dumps({"heavy": heavy, "bundle":
-                                                os.path.basename(place)}), 60)
+                status, data = call("POST", "/take", json.dumps(
+                    {"heavy": heavy, "new": new[0],
+                     "bundle": os.path.basename(place)}), 150)
+                if status == 200:
+                    new[0] = False
             if status == 403:
                 leave[0] = AGAIN        # pc.sh יביא סיסמה חדשה
                 over.set()
@@ -311,16 +350,19 @@ def work(place, number):
                 else piece(place, job)
         except Exception as exc:  # noqa: BLE001 — קטע אחד לא מפיל את השאר
             told = {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
+        verdict = b""
         for _ in range(4):
             try:
-                call("POST", f"/done/{job['id']}", json.dumps(told), 60)
+                _, verdict = call("POST", f"/done/{job['id']}", json.dumps(told), 60)
                 break
             except (OSError, http.client.HTTPException):
                 time.sleep(2)
         else:
             continue
         if job["kind"] == "probe":
-            say("🔤 בדיקת הכתב נשלחה לשרת")
+            why = told.get("why") or json.loads(verdict or b"{}").get("why")
+            say(f"⚠️ התוצאה כאן שונה מהשרת, ולכן הוא צורב לבד: {why}" if why
+                else "🔤 הכתב והמקודד זהים לשרת")
         elif told["ok"]:
             with lock:
                 totals["pieces"] += 1

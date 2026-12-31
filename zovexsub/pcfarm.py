@@ -33,6 +33,7 @@ log = logging.getLogger("zovexsub.pcfarm")
 ROOT = Path(__file__).resolve().parent.parent
 WORKER = ROOT / "pc_worker.py"
 FONTS = ROOT / "fonts"
+BUNDLES = Path(tempfile.gettempdir()) / f"zovex-pc-{os.getuid()}"
 ASK_WAIT = 20.0             # כמה זמן בקשת עבודה ממתינה לפני "אין כלום"
 MAX_TEXT = 4 * 1024 * 1024
 FAILS = 3                   # אחרי כל כך הרבה כישלונות הסרט הזה נשאר בשרת
@@ -89,7 +90,7 @@ class Burn:
         self.id = secrets.token_hex(8)
         self.offers: list[Offer] = []
         self.checked = ""       # "" עוד לא, "asked" נשלח, "ok" / "bad"
-        self.expected = ""
+        self.expected: dict = {}
         self.asked = ""         # מספר הבדיקה. תשובה לבדיקה ישנה לא נחשבת
         self.tries = 0
         self.fails = 0
@@ -261,17 +262,82 @@ def _describe(offer: Offer) -> dict:
                       for n, p in offer.files.items()}, **offer.job}
 
 
-async def _probe_job(burn: Burn) -> dict | None:
-    """שמונה שורות מהסרט על רקע שחור, פעם כתמונה ופעם דרך המקודד.
+def _fonts_used(said: bytes) -> list[str]:
+    """מה libass בחר לכל תו, בלי הנתיבים, כדי שאפשר יהיה להשוות בין מחשבים."""
+    return [re.sub(r"/\S*/", "", row.split("fontselect: ", 1)[1]).strip()
+            for row in said.decode("utf-8", "replace").splitlines()
+            if "fontselect: " in row]
 
-    התמונה חייבת לצאת זהה בשני הצדדים: גופן שחסר במחשב היה מחליף את הכתב
-    באמצע הסרט. וגם כותרות המקודד: קטע עם כותרת אחרת מתחבר בלי שגיאה,
-    ומתנגן כתמונה שבורה, כי הסרט נושא רק את הכותרת הראשונה
+
+def _pictures(said: bytes) -> list[str]:
+    return [r.split(b",")[-1].strip().decode("ascii", "replace")
+            for r in said.splitlines() if r[:1] not in (b"#", b"")]
+
+
+def _difference(mine: dict, theirs: dict) -> str:
+    """"" כשהכול זהה, אחרת מה שונה, במילים."""
+    if theirs.get("lines") != mine["lines"]:
+        got = theirs.get("lines") or []
+        rows = [str(i + 1) for i, one in enumerate(mine["lines"])
+                if i >= len(got) or got[i] != one]
+        here, there = mine["fonts"], theirs.get("fonts") or []
+        text = f"הכתב שונה בשורות {','.join(rows)} מתוך {len(mine['lines'])}"
+        only = [x for x in here if x not in there][:3]
+        other = [str(x) for x in there if x not in here][:3]
+        if only or other:
+            return (f"{text}. בשרת: {' | '.join(only) or '-'}. "
+                    f"במחשב: {' | '.join(other) or '-'}")[:600]
+        return text + ", באותם גופנים"
+    return "" if theirs.get("head") == mine["head"] else "המקודד שונה"
+
+
+async def _make_probe(texts: list[str], filters: str, encoder: list[str],
+                      files: dict) -> tuple[dict, dict] | None:
+    """(העבודה שנשלחת למחשב, התוצאה של השרת). None כשהשרת עצמו נכשל.
+
+    שורות על רקע שחור, פעם כתמונה ופעם דרך המקודד. התמונה חייבת לצאת זהה:
+    גופן אחר היה מחליף את הכתב באמצע הסרט. וגם כותרות המקודד: קטע עם כותרת
+    אחרת מתחבר בלי שגיאה ומתנגן שבור, כי הסרט נושא רק את הכותרת הראשונה
     """
-    from . import srt as srt_tools
-    first = next((o for o in burn.offers if not o.over), None)
-    if first is None:
+    count = len(texts)
+    files = {**files, "piece.srt": "\n\n".join(
+        f"{i + 1}\n00:00:{i:02d},000 --> 00:00:{i + 1:02d},000\n{text}"
+        for i, text in enumerate(texts)) + "\n"}
+    source = ["-f", "lavfi", "-i", f"color=black:s=1280x720:r=1:d={count}",
+              "-vf", filters]
+    codec = encoder[encoder.index("-c:v") + 1]
+    kinds, form = (("32-34", "hevc") if codec == "libx265" else ("7-8", "h264"))
+    runs = [[*source, "-frames:v", str(count), "-f", "framemd5", "pipe:1"],
+            [*source, *encoder, "-frames:v", "8", "-bsf:v",
+             f"filter_units=pass_types={kinds}", "-f", form, "pipe:1"]]
+    box = Path(tempfile.mkdtemp(prefix="pc-probe-"))
+    said = []
+    try:
+        for name, text in files.items():
+            (box / name).write_text(text, encoding="utf-8")
+        (box / "fonts").symlink_to(FONTS)
+        for args in runs:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-v", "verbose", *args, cwd=box,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            said.append(await asyncio.wait_for(proc.communicate(), 120))
+    except (OSError, asyncio.TimeoutError) as exc:
+        log.warning("[PC] בדיקת הכתב לא רצה בשרת: %s", exc)
         return None
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+    if len(said) < 2 or not all(out for out, _ in said):
+        log.warning("[PC] אין למה להשוות את המחשב")
+        return None
+    mine = {"lines": _pictures(said[0][0]), "fonts": _fonts_used(said[0][1]),
+            "head": hashlib.sha256(said[1][0]).hexdigest()}
+    return {"id": secrets.token_hex(8), "kind": "probe", "name": "בדיקת כתב",
+            "runs": runs, "files": files}, mine
+
+
+async def _probe_job(burn: Burn) -> dict | None:
+    """בדיקה לפני כל סרט, על שמונה שורות מתוכו ובסגנון שלו."""
+    from . import srt as srt_tools
     cues = []
     for one in burn.offers:
         try:
@@ -282,47 +348,52 @@ async def _probe_job(burn: Burn) -> dict | None:
     if not cues:
         burn.checked = "ok"
         return None
-    texts = [cues[len(cues) * i // 8].text for i in range(8)]
-    lines = "\n\n".join(
-        f"{i + 1}\n00:00:{i:02d},000 --> 00:00:{i + 1:02d},000\n{text}"
-        for i, text in enumerate(texts)) + "\n"
     rich = max(burn.offers, key=lambda o: len(o.files))
-    files = {n: p.read_text(encoding="utf-8")
-             for n, p in rich.files.items() if n != "piece.srt"}
-    files["piece.srt"] = lines
     out = rich.job["out"]
-    source = ["-f", "lavfi", "-i", "color=black:s=1280x720:r=1:d=8",
-              "-vf", out[out.index("-vf") + 1]]
-    codec = rich.encoder[rich.encoder.index("-c:v") + 1]
-    kinds, form = (("32-34", "hevc") if codec == "libx265" else ("7-8", "h264"))
-    runs = [[*source, "-frames:v", "8", "-f", "framemd5", "pipe:1"],
-            [*source, *rich.encoder, "-frames:v", "8", "-bsf:v",
-             f"filter_units=pass_types={kinds}", "-f", form, "pipe:1"]]
-    box = Path(tempfile.mkdtemp(prefix="pc-probe-"))
     try:
-        for name, text in files.items():
-            (box / name).write_text(text, encoding="utf-8")
-        (box / "fonts").symlink_to(FONTS)
-        said = []
-        for args in runs:
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-nostdin", "-v", "error", *args, cwd=box,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL)
-            text, _ = await asyncio.wait_for(proc.communicate(), 120)
-            said.append(hashlib.sha256(text).hexdigest() if text else "")
-    except (OSError, asyncio.TimeoutError) as exc:
-        log.warning("[PC] בדיקת הכתב לא רצה בשרת: %s", exc)
-        said = [""]
-    finally:
-        shutil.rmtree(box, ignore_errors=True)
-    if not all(said):
-        log.warning("[PC] אין למה להשוות את המחשב, הסרט נצרב רק בשרת")
+        files = {n: p.read_text(encoding="utf-8")
+                 for n, p in rich.files.items() if n != "piece.srt"}
+    except OSError:             # הצריבה הסתיימה בינתיים
         burn.checked = "bad"
         return None
-    burn.expected, burn.asked = " ".join(said), secrets.token_hex(8)
-    return {"id": burn.asked, "kind": "probe", "name": "בדיקת כתב",
-            "runs": runs, "files": files}
+    made = await _make_probe([cues[len(cues) * i // 8].text for i in range(8)],
+                             out[out.index("-vf") + 1], rich.encoder, files)
+    if made is None:
+        burn.checked = "bad"
+        return None
+    job, burn.expected = made
+    burn.asked = job["id"]
+    return job
+
+
+SAMPLE = ["שלום, מה שלומך היום?", "אני לא יודע... אולי מחר!", "- בוא הנה. - לא",
+          "השעה 20:15, קומה 3", '"תגיד לי את האמת", הוא אמר', "Hello, OK?",
+          "♪ ♪ …", "עשינו את זה – סוף סוף"]
+_greeting: dict[str, dict] = {}
+
+
+async def _greet() -> dict | None:
+    """בדיקה מיד כשהמחשב מתחבר, כדי לדעת אם הוא יעזור בלי לחכות לסרט."""
+    from . import media
+    box = Path(tempfile.mkdtemp(prefix="pc-greet-"))
+    try:
+        srt = box / "piece.srt"
+        credit = media.credit_file(box)
+        filters, files = relative(media._video_filters(srt, credit), srt,
+                                  credit, media._escape)
+        made = await _make_probe(
+            SAMPLE, filters,
+            ["-c:v", "libx265", "-preset", "medium", "-crf", "20", "-pix_fmt",
+             "yuv420p", "-x265-params", "pools=2:frame-threads=2"],
+            {n: p.read_text(encoding="utf-8") for n, p in files.items()
+             if n != "piece.srt"})
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+    if made is None:
+        return None
+    _greeting.clear()
+    _greeting[made[0]["id"]] = made[1]
+    return made[0]
 
 
 async def _next_job(heavy_ok: bool, bundle: str = "") -> dict | None:
@@ -450,7 +521,15 @@ def _bundle_plan() -> tuple[str, dict[str, Path]]:
     if etc.is_dir():
         for path in etc.rglob("*.conf"):
             inside["etc/" + str(path.relative_to(etc))] = path.resolve()
-    stamp = hashlib.sha256()
+    # וההגדרות האישיות של מי שמריץ את הבוט, אם יש
+    home = os.environ.get("XDG_CONFIG_HOME") or (
+        os.environ["HOME"] + "/.config" if os.environ.get("HOME") else "")
+    mine = Path(home) / "fontconfig"
+    if home and mine.is_dir():
+        for path in mine.rglob("*.conf"):
+            inside["home/.config/fontconfig/"
+                   + str(path.relative_to(mine))] = path.resolve()
+    stamp = hashlib.sha256(b"2")
     for name, path in sorted(inside.items()):
         try:
             info = path.stat()
@@ -466,7 +545,7 @@ def _make_bundle() -> tuple[str, Path]:
     name, inside = _bundle_plan()
     if _bundle and _bundle[0] == name and _bundle[1].is_file():
         return _bundle
-    place = Path(tempfile.gettempdir()) / f"zovex-pc-{os.getuid()}"
+    place = BUNDLES
     place.mkdir(mode=0o700, exist_ok=True)
     if place.is_symlink() or place.stat().st_uid != os.getuid():
         raise OSError("תיקיית החבילה אינה שלנו")
@@ -625,7 +704,12 @@ async def _handle(reader, writer) -> None:
                 log.warning("[PC] החבילה למחשב לא נבנתה: %s", exc)
                 await _send(writer, 500)
                 return
-            await _send(writer, 200, json.dumps({"bundle": name}).encode())
+            # השפה משתתפת בבחירת גופן לתו חסר
+            speech = {k: os.environ[k] for k in
+                      ("LANG", "LC_ALL", "LC_CTYPE", "LANGUAGE", "FC_LANG")
+                      if k in os.environ}
+            await _send(writer, 200, json.dumps(
+                {"bundle": name, "env": speech}).encode())
         elif method == "GET" and kind == "bundle":
             _, target = await asyncio.to_thread(_make_bundle)
             await _send_file(writer, target, "", False)
@@ -633,8 +717,9 @@ async def _handle(reader, writer) -> None:
             await _send_file(writer, WORKER, "", False)
         elif method == "POST" and kind == "take":
             said = await _text(reader, headers)
-            job = await _next_job(bool(said.get("heavy")),
-                                  str(said.get("bundle") or ""))
+            job = await _greet() if said.get("new") else None
+            job = job or await _next_job(bool(said.get("heavy")),
+                                         str(said.get("bundle") or ""))
             if job is None:
                 await _send(writer, 204)
                 return
@@ -672,7 +757,11 @@ async def _handle(reader, writer) -> None:
             await _take_piece(reader, headers, writer, offer)
         elif method == "POST" and kind == "done" and len(parts) == 2:
             said = await _text(reader, headers)
-            await _send(writer, 200)
+            expected = _greeting.get(parts[1]) or next(
+                (b.expected for b in _burns.values() if b.asked == parts[1]), {})
+            why = (_difference(expected, said)
+                   if expected and said.get("lines") else "")
+            await _send(writer, 200, json.dumps({"why": why}).encode())
             await _done(parts[1], said)
         else:
             await _send(writer, 404)
@@ -686,23 +775,30 @@ async def _handle(reader, writer) -> None:
 
 
 async def _done(name: str, said: dict) -> None:
+    if name in _greeting:
+        why = (_difference(_greeting.pop(name), said) if said.get("lines")
+               else str(said.get("why") or "הבדיקה לא רצה")[:200])
+        if why:
+            log.warning("[PC] המחשב התחבר, אבל התוצאה שלו שונה: %s", why)
+        else:
+            log.info("[PC] המחשב התחבר, והכתב יוצא זהה")
+        return
     burn = next((b for b in _burns.values() if name and b.asked == name), None)
     if burn is not None:
         if burn.checked != "asked":
             return
-        got = str(said.get("sums") or "")
+        got = said.get("lines")
+        why = _difference(burn.expected, said) if got else ""
         burn.tries += 1
-        if got == burn.expected:
+        if got and not why:
             burn.checked = "ok"
             log.info("[PC] המחשב מצטרף לצריבה: הכתב והמקודד יוצאים זהים")
         elif not got and burn.tries < 2:
             burn.checked = ""       # הבדיקה עצמה נפלה, עוד ניסיון אחד
         else:
             burn.checked = "bad"
-            text = got.split(" ")[0] == burn.expected.split(" ")[0]
             log.warning("[PC] המחשב מוציא תוצאה אחרת, הסרט נצרב רק בשרת (%s)",
-                        str(said.get("why") or "")[:200] if not got
-                        else "המקודד שונה" if text else "הכתב שונה")
+                        why or str(said.get("why") or "")[:200])
         return
     offer = _offers.get(name)
     if offer is None or not offer.held:
@@ -747,3 +843,4 @@ async def stop() -> None:
     _seen = 0.0
     _burns.clear()
     _offers.clear()
+    _greeting.clear()

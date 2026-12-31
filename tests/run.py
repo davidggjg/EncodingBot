@@ -10448,6 +10448,15 @@ def _pc_world(during=None, token="", worker=True):
     was = {n: getattr(config, n) for n in wanted}
     keep = (media._pool, pcfarm._token, media.log.warning, pcfarm.log.warning,
             pcfarm.log.info)
+    # לשרת יש הגדרת גופנים אישית, ובמחשב אין אותה: היא חייבת לעבור
+    taste = box / "home/.config/fontconfig/fonts.conf"
+    taste.parent.mkdir(parents=True)
+    taste.write_text(
+        '<fontconfig><match target="pattern"><test name="family"><string>Noto '
+        'Sans Hebrew</string></test><edit name="family" mode="assign" binding='
+        '"strong"><string>DejaVu Serif</string></edit></match></fontconfig>')
+    os.utime(taste, (1, 1))
+    home, bundles = os.environ.get("HOME"), pcfarm.BUNDLES
     said, crew, told = [], [], {}
 
     def hear(text, *args):
@@ -10471,6 +10480,7 @@ def _pc_world(during=None, token="", worker=True):
                         stdout=(box / "pc.log").open("w"),
                         stderr=subprocess.STDOUT, start_new_session=True,
                         env={**os.environ, "ZOVEX_PC_PORT": str(port),
+                             "HOME": str(box), "LANG": "ja_JP.UTF-8",
                              "ZOVEX_PC_TOKEN": token or pcfarm.token(),
                              "ZOVEX_PC_HOME": str(_pc_home()),
                              "ZOVEX_PC_SLOTS": "2"}))
@@ -10491,6 +10501,8 @@ def _pc_world(during=None, token="", worker=True):
         for name, value in wanted.items():
             setattr(config, name, value)
         pcfarm._token = ""
+        os.environ["HOME"] = str(box / "home")
+        pcfarm.BUNDLES = _pc_home() / "server"
         media.log.warning = pcfarm.log.warning = pcfarm.log.info = hear
         asyncio.run(go())
         for one in crew:
@@ -10508,6 +10520,10 @@ def _pc_world(during=None, token="", worker=True):
             setattr(config, name, value)
         (media._pool, pcfarm._token, media.log.warning, pcfarm.log.warning,
          pcfarm.log.info) = keep
+        pcfarm.BUNDLES = bundles
+        os.environ.pop("HOME")
+        if home is not None:
+            os.environ["HOME"] = home
         shutil.rmtree(box, ignore_errors=True)
     done = re.search(r"המחשב צרב (\d+)", "\n".join(said))
     told["by_pc"], told["said"] = int(done.group(1)) if done else 0, said
@@ -10531,6 +10547,8 @@ def _():
         lambda farm: any(b.by_pc >= 2 for b in farm._burns.values())))
     assert got["by_pc"] >= 2, (got["by_pc"], got["said"], got["log"])
     assert got["both"].count("\n") > 500 and got["both"] == got["alone"]
+    assert any("התחבר, והכתב יוצא זהה" in x for x in got["said"]), got["said"]
+    assert "זהים לשרת" in got["log"] and "⚠" not in got["log"], got["log"]
     assert got["left"] == (0, 0) and got["mode"] == 0o600, got
     assert not got["home"], got["home"]             # לא נשאר כלום במחשב
     assert not any("נכשל" in x or "חוזר לשרת" in x for x in got["said"]), got
@@ -10581,9 +10599,10 @@ def _():
     keep = pcfarm._done
 
     async def other_font(name, said):
-        if said.get("sums"):
+        if said.get("lines") and name not in pcfarm._greeting:
             seen.append(name)
-            said = {**said, "sums": "0" * 64}
+            said = {**said, "lines": ["0" * 32, *said["lines"][1:]],
+                    "fonts": ["(Suez One, 700, 0) -> Other", *said["fonts"]]}
         await keep(name, said)
 
     async def cut_short(name, said):
@@ -10601,6 +10620,9 @@ def _():
             got = _pc_world(_pc_first(lambda farm: seen))
             assert seen and got["by_pc"] == 0, (trick.__name__, got["said"])
             assert any(words in x for x in got["said"]), got["said"]
+            if trick is other_font:     # וכתוב מה שונה, ולא רק ששונה
+                assert any("בשורות 1 מתוך 8" in x and "Other" in x
+                           for x in got["said"]), got["said"]
             assert got["both"] == got["alone"]
     finally:
         pcfarm._done = keep
@@ -10627,6 +10649,21 @@ def _():
         except ValueError:
             pass
     box = Path(tempfile.mkdtemp())
+    # גופן בתיקייה נסתרת: סריקה רגילה מדלגת עליו, ולכן התיקייה רשומה בשמה
+    (box / "b/fonts-system/root/.fonts").mkdir(parents=True)
+    (box / "b/etc/conf.d").mkdir(parents=True)
+    (box / "b/etc/fonts.conf").write_text(
+        "<fontconfig><dir>/usr/share/fonts</dir><dir>~/.fonts</dir>"
+        "<include>conf.d</include></fontconfig>")
+    (box / "b/etc/conf.d/9.conf").write_text(
+        "<fontconfig><dir> /opt/f </dir></fontconfig>")
+    pc.fix_fonts(str(box / "b"), "/p")
+    made = (box / "b/etc/fonts.conf").read_text()
+    assert re.findall("<dir>(.*?)</dir>", made) == [
+        "/p/fonts-system/usr/share/fonts", "/p/fonts-system/root/.fonts",
+        "/p/fonts-system"] and "conf.d</include>" in made, made
+    assert "<dir>/p/fonts-system/opt/f</dir>" in (
+        box / "b/etc/conf.d/9.conf").read_text()
     keys = box / "keys"
     keys.write_text("ssh-rsa AAAA owner")           # בלי סוף שורה
     env = {**os.environ, "ZOVEX_KEYS": str(keys)}
