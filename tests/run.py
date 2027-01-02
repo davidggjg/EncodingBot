@@ -7699,6 +7699,11 @@ def _():
     async def fake(video, duration=0.0):
         return rate[0]
     media.source_video_kbps = fake
+    # ההגדרות נקבעות כאן: בשרת ה-.env שונה, והבדיקה נפלה רק שם
+    kept = {k: getattr(config, k) for k in (
+        "MATCH_SOURCE", "BURN_MAX_HEIGHT", "UPLOAD_LIMIT_MB", "UPLOAD_CEILING_MB")}
+    config.MATCH_SOURCE, config.BURN_MAX_HEIGHT = True, 1080
+    config.UPLOAD_LIMIT_MB, config.UPLOAD_CEILING_MB = 0, 3800
 
     def pick(kbps, height=1080, profile="cap:4000:quality", seconds=7200):
         rate[0] = kbps
@@ -7723,10 +7728,18 @@ def _():
         args = media._encoder_args(heavy, 2, 7200.0, src)
         assert "-crf" not in args and args.count("-maxrate") == 1
         assert args[args.index("-b:v") + 1] == f"{top}k"
+        # תקרת העלאה כללית ב-.env לא מקטינה תקרה שנבחרה לסרט, אבל כן חלה בלעדיה
+        config.UPLOAD_LIMIT_MB = config.UPLOAD_CEILING_MB = 1900
+        assert pick(15000)["video_kbps"] == top
+        assert pick(15000, profile="quality")["video_kbps"] == (
+            media.target_cap(7200, 1900))
+        config.UPLOAD_LIMIT_MB = 0
         # קצב מקור לא ידוע: חוזרים ל-CRF עם התקרה, כמו קודם
         assert pick(0)["target_mb"] == 4000
     finally:
         media.source_video_kbps = real
+        for k, v in kept.items():
+            setattr(config, k, v)
 
 
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")

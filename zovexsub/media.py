@@ -1352,7 +1352,8 @@ async def _settings_for(video: Path, duration: float, height: int,
         # תקרה היא שקובעת את הגודל, ואין סיבה לרדת עוד מתחתיה
         source *= (max_height() / height) ** 2
     kbps = await _enough_kbps(video, source, height, settings["codec"])
-    if config.UPLOAD_LIMIT_MB:
+    if config.UPLOAD_LIMIT_MB and not limit_mb:
+        # תקרה שנבחרה לסרט הזה גוברת על התקרה הכללית שב-.env
         ceiling = target_cap(duration, config.UPLOAD_CEILING_MB)
         if ceiling and kbps > ceiling:
             log.info("קצב המקור %dkbps עובר את תקרת ההעלאה — %dkbps", kbps, ceiling)
