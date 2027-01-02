@@ -1313,15 +1313,18 @@ async def burn(video: Path, srt: Path, dst: Path, on_progress=None,
 
 async def _settings_for(video: Path, duration: float, height: int,
                         profile: str = "", on_progress=None) -> dict:
-    """הגדרות הצריבה: הקצב של המקור עצמו — אלא אם נבחרה תקרת גודל.
+    """הגדרות הצריבה: הקצב של המקור עצמו, עד תקרת הגודל אם נבחרה.
 
     בלי שום מדידה מראש. גרסה קודמת קודדה דגימות כדי לכוון CRF, ועל מקור
     1080p x265 זה עמד אצל המשתמש 10 דקות על 0% ("משווה לאיכות המקור").
     עכשיו פשוט קוראים את קצב הווידאו של המקור ומקודדים אליו ישירות
-    (-b:v), עם maxrate גמיש כדי שסצנות קשות יקבלו יותר
+    (-b:v), עם maxrate גמיש כדי שסצנות קשות יקבלו יותר.
+
+    [FILL_CAP] תקרה היא "עד": קצב המקור, ורק העודף נחתך. קודם היא החליפה
+    את קצב המקור ב-CRF 20, שעוצר הרבה לפניה — מקור של 13GB עם "עד 4GB"
+    יצא 2 עד 2.5GB
     """
-    if (profile.startswith("cap:") or not config.MATCH_SOURCE
-            or duration < 60):
+    if not config.MATCH_SOURCE or duration < 60:
         return await _choose_settings(video, duration, height, profile,
                                       on_progress)
     source = 0.0
@@ -1334,13 +1337,19 @@ async def _settings_for(video: Path, duration: float, height: int,
         return await _choose_settings(video, duration, height, profile,
                                       on_progress)
     await _remember_colors(video)
+    limit_mb = 0
+    if profile.startswith("cap:"):
+        _, megabytes, base = (profile.split(":") + ["", ""])[:3]
+        limit_mb = int(megabytes or 0)
+        profile = base if base in config.PROFILES else "quality"
     if profile in config.PROFILES:
         # מהיר/איכותי קובע רק את המקודד והמהירות — הקצב נשאר של המקור
         settings = dict(config.PROFILES[profile])
     else:
         settings = dict(config.profile_for(video.stat().st_size, duration, height))
-    if max_height() and height > max_height():
-        # המקור מוקטן בצריבה — פחות פיקסלים, פחות ביטים נדרשים
+    if max_height() and height > max_height() and not limit_mb:
+        # המקור מוקטן בצריבה — פחות פיקסלים, פחות ביטים נדרשים. כשנבחרה
+        # תקרה היא שקובעת את הגודל, ואין סיבה לרדת עוד מתחתיה
         source *= (max_height() / height) ** 2
     kbps = await _enough_kbps(video, source, height, settings["codec"])
     if config.UPLOAD_LIMIT_MB:
@@ -1348,6 +1357,11 @@ async def _settings_for(video: Path, duration: float, height: int,
         if ceiling and kbps > ceiling:
             log.info("קצב המקור %dkbps עובר את תקרת ההעלאה — %dkbps", kbps, ceiling)
             kbps = ceiling
+    if limit_mb:
+        ceiling = target_cap(duration, limit_mb)
+        log.info("[FILL_CAP] עד %dMB: המקור %dkbps, התקרה %dkbps",
+                 limit_mb, kbps, ceiling)
+        kbps = min(kbps, ceiling)
     settings["video_kbps"] = max(300, kbps)
     settings["cap"] = False
     log.info("צריבה בקצב המקור: וידאו %dkbps", settings["video_kbps"])

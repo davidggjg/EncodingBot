@@ -7686,6 +7686,49 @@ def _():
     assert 'f"cap:{int(limit) * 1000}' in src_text
 
 
+@check("[FILL_CAP] מקור כבד עם תקרה ממלא אותה ולא יוצא בחצי, ומקור קל נשאר כמו שהוא")
+def _():
+    import subprocess
+    import tempfile
+    src = Path(tempfile.mkdtemp()) / "heavy.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=640x360:r=25", "-t", "64", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-b:v", "3M", str(src)], check=True)
+    real, rate = media.source_video_kbps, [0]
+
+    async def fake(video, duration=0.0):
+        return rate[0]
+    media.source_video_kbps = fake
+
+    def pick(kbps, height=1080, profile="cap:4000:quality", seconds=7200):
+        rate[0] = kbps
+        return asyncio.run(media._settings_for(src, seconds, height, profile))
+    try:
+        # 13GB על שעתיים: כ-15Mbps. הפלט אמור לצאת קרוב ל-4GB ולא לעבור
+        top = media.target_cap(7200, 4000)
+        heavy = pick(15000)
+        assert heavy["video_kbps"] == top and heavy["codec"] == "libx265"
+        size = (top + 320) * 1000 / 8 * 7200 / 1024 ** 2
+        assert 3600 < size < 4000, size
+        # מקור 4K שמוקטן ל-1080p עדיין מנצל את התקרה שנבחרה
+        assert pick(15000, 2160)["video_kbps"] == top
+        # בלי תקרה ההקטנה ממשיכה להוריד את הקצב
+        assert pick(15000, 2160, "quality")["video_kbps"] < 4000
+        # מקור קל מהתקרה לא מתנפח אליה
+        assert pick(3000)["video_kbps"] == 3000
+        # הבסיס שנבחר נשמר, והקצב מגיע למקודד בלי maxrate שחונק אותו
+        quick = pick(15000, profile="cap:2000:fast")
+        assert quick["codec"] == "libx264"
+        assert quick["video_kbps"] == media.target_cap(7200, 2000)
+        args = media._encoder_args(heavy, 2, 7200.0, src)
+        assert "-crf" not in args and args.count("-maxrate") == 1
+        assert args[args.index("-b:v") + 1] == f"{top}k"
+        # קצב מקור לא ידוע: חוזרים ל-CRF עם התקרה, כמו קודם
+        assert pick(0)["target_mb"] == 4000
+    finally:
+        media.source_video_kbps = real
+
+
 @check("בדיקה אחרונה: שורות עם אותיות זרות מתוקנות ב-Groq, ותיקון לא נקי נדחה")
 def _():
     import json as _json
